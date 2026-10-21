@@ -616,6 +616,19 @@ class Dsv4Model final : public NativeModel {
     o.set("prefetch_wasted", int64_t(pf_wasted_));
     o.set("prefetch_wait_ms", pf_wait_ms_);
     o.set("flushes", int64_t(flushes_));
+    if (gap_.n[0] + gap_.n[1]) {  // ESPETERO_DS4_GAPS=1: the GPU's idle time after each layer's routing flush (decode)
+      json::Value g = json::Value::object();
+      for (int m = 0; m < 2; ++m) {
+        const std::string k = m ? "miss_" : "hit_";
+        g.set(k + "layers", int64_t(gap_.n[m]));
+        g.set(k + "idle_ms", gap_.idle[m]);      // GPU end of the routing buffer -> GPU start of the next
+        g.set(k + "wake_ms", gap_.wake[m]);      // GPU end -> host notices
+        g.set(k + "host_ms", gap_.host[m]);      // host notices -> next commit (lookups, reads, encoding)
+        g.set(k + "launch_ms", gap_.launch[m]);  // next commit -> its GPU start
+        g.set(k + "read_ms", gap_.read[m]);
+      }
+      o.set("gaps", g);
+    }
     o.set("spec_rounds", spec_rounds_);
     o.set("spec_drafts", spec_drafts_);
     o.set("spec_accepted", spec_accepted_);
@@ -636,6 +649,7 @@ class Dsv4Model final : public NativeModel {
       xc_.read_ms = xc_.read_gb = eng_read_ms_ = gpu_ms_ = wait_ms_ = wake_ms_ = fwd_ms_ = pf_wait_ms_ = 0;
       pf_issued_ = pf_used_ = pf_wasted_ = 0;
       flushes_ = 0;
+      gap_ = Gaps{};
       spec_rounds_ = spec_drafts_ = spec_accepted_ = 0;
       prof_.clear();
       return true;
@@ -686,6 +700,11 @@ class Dsv4Model final : public NativeModel {
   std::map<std::string, std::pair<double, int>> prof_;
   double eng_read_ms_ = 0, gpu_ms_ = 0, wait_ms_ = 0, wake_ms_ = 0, fwd_ms_ = 0;
   uint64_t flushes_ = 0;
+  static constexpr int kHandRows = 16;  // passes up to this many rows hand the routing off (decode)
+  struct Gaps {
+    uint64_t n[2] = {0, 0};  // [layer had misses]
+    double idle[2] = {0, 0}, wake[2] = {0, 0}, host[2] = {0, 0}, launch[2] = {0, 0}, read[2] = {0, 0};
+  } gap_;
   std::vector<int> src_ratio_;  // per KV source: its ratio
 
   // scratch (shared)
@@ -1066,7 +1085,11 @@ class Dsv4Model final : public NativeModel {
     // blocking wait wakes ~0.1-0.3 ms late, 40 times a token);
     // ESPETERO_DS4_SPIN=0 blocks.
     double wait_ms = 0, wake_ms = 0;
+    std::vector<std::array<double, 4>>* cbl = nullptr;  // per command buffer: commit, GPU start, GPU end, host done (s)
+    std::function<void()> before_wait;  // runs before any wait (a handoff layer's host part: the GPU waits for it)
     void submit_wait() {
+      if (before_wait) before_wait();
+      release();
       [e endEncoding];
       Residency::get().commit();
       const double t0 = Enc::host_seconds();
@@ -1095,6 +1118,8 @@ class Dsv4Model final : public NativeModel {
       chained.clear();
       wait_ms += (t1 - t0) * 1000.0;
       wake_ms += std::max(0.0, (t1 - [cb GPUEndTime]) * 1000.0);
+      if (cbl) cbl->push_back({t0, [cb GPUStartTime], [cb GPUEndTime], t1});
+      if (cbs) cbs->push_back(cb);
       ++flushes;
     }
     void flush() {
@@ -1119,6 +1144,45 @@ class Dsv4Model final : public NativeModel {
       e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
       return sent;
     }
+    // Ends the command buffer without waiting (returns it): committed now, or held until
+    // release() (hold: a buffer encoded ahead whose host tables are not filled yet).
+    // A fence keeps the encoders in order (the buffers are untracked; a GPU-side event wait between
+    // buffers costs ~90 us, a fence nothing). The GPU never waits on the host's signal: a buffer
+    // waiting on an event while the host reads experts resumed 0.5-2.7 ms late, and one that
+    // signals an event started 1.6 ms late when it ran the indexer.
+    id<MTLFence> fence = nil;
+    std::vector<id<MTLCommandBuffer>> held;
+    id<MTLCommandBuffer> cut(bool hold = false) {
+      if (!fence) fence = [rt.dev newFence];
+      [e updateFence:fence];
+      [e endEncoding];
+      id<MTLCommandBuffer> done = cb;
+      if (hold) held.push_back(cb);
+      else release(), send(cb);
+      cb = [rt.queue commandBufferWithUnretainedReferences];
+      e = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+      [e waitForFence:fence];
+      return done;
+    }
+    void release() {
+      for (id<MTLCommandBuffer> c : held) send(c);
+      held.clear();
+    }
+    void send(id<MTLCommandBuffer> c) {
+      Residency::get().commit();
+      [c commit];
+      chained.push_back(c);
+      if (cbs) cbs->push_back(c);
+    }
+    // Spins until a committed buffer is done (failing if it failed).
+    void await(id<MTLCommandBuffer> c) {
+      const double t0 = Enc::host_seconds();
+      while ([c status] < MTLCommandBufferStatusCompleted) {
+      }
+      if ([c status] != MTLCommandBufferStatusCompleted) wait_cb(c);
+      wait_ms += (Enc::host_seconds() - t0) * 1000.0;
+    }
+    std::vector<id<MTLCommandBuffer>>* cbs = nullptr;  // every command buffer (gap statistics)
     void wait_cb(id<MTLCommandBuffer> c) {
       [c waitUntilCompleted];
       if ([c status] != MTLCommandBufferStatusCompleted) {
@@ -2090,6 +2154,17 @@ class Dsv4Model final : public NativeModel {
         if (full_rows(l) >= kStreamRows) dense[size_t(l)] = 1, streaming = true;
     Enc2 E(rt_);
     if (profile_ || env_on("ESPETERO_DS4_PROFILE")) E.prof = &prof_;
+    static const bool gaps_on = env_on("ESPETERO_DS4_GAPS");
+    std::vector<std::array<double, 4>> cbl;
+    std::vector<id<MTLCommandBuffer>> cbs_all;
+    struct LayerGap {
+      size_t cb;  // the routing's command buffer in cbs_all
+      long cbl;   // and in cbl (flushed ones), or -1
+      bool miss;
+      double read;
+    };
+    std::vector<LayerGap> lgap;
+    if (gaps_on && !draft && T <= 4) E.cbl = &cbl, E.cbs = &cbs_all;
     {
       const int32_t p[2] = {D, 4};
       E.pipe("ds4_embed");
@@ -2107,11 +2182,106 @@ class Dsv4Model final : public NativeModel {
       E.raw(2, p, 16);
       E.threads(size_t(D), size_t(rn.n), 1, 256);
     }
+    // ---- handoff (decode passes, ESPETERO_DS4_HANDOFF=0: off): the host encodes a layer ahead
+    // and watches each routing's buffer instead of draining the GPU after it; the
+    // shared expert runs while the host looks the experts up, and the next buffer, already
+    // encoded, is committed behind it. The LRU sees the same accesses in the same order.
+    static const bool hand_on = !(std::getenv("ESPETERO_DS4_HANDOFF") && std::atoi(std::getenv("ESPETERO_DS4_HANDOFF")) == 0);
+    const bool hand = hand_on && !draft && !E.prof && dump_dir_.empty() && !std::getenv("ESPETERO_DS4_DUMPX") && T <= kHandRows;
+    struct Pend {
+      int l = -1;
+      id<MTLCommandBuffer> rcb = nil;  // the routing's buffer
+      int r0 = 0, M = 0;
+      bool more = false, predict = false;
+      size_t cbi = 0;  // the routing's command buffer (gap statistics)
+    } pending;
+    // The host's part of a layer's MoE: the routes in SEL_ (rows of fb), the experts' slots
+    // (LRU; misses read here unless the pipelined MoE takes them), the next layer's prefetch.
+    struct Routed {
+      std::vector<int> need, slots, slot_of;
+      std::vector<size_t> pend, waiting;
+    };
+    auto route_host = [&](int l, const std::vector<Blk>& fb, bool pipe, bool more, bool predict, size_t cbi, long cbli) -> Routed {
+      const LayerW& w = LW[size_t(l)];
+      const int K = w.topk, key = draft ? c.L + l : l;
+      Routed o;
+      const int32_t* sel = static_cast<const int32_t*>([SEL_ contents]);
+      static const char* dumpx = std::getenv("ESPETERO_DS4_DUMPX");  // MoE inputs and routes, for routing predictors
+      if (dumpx && !draft) {
+        const std::string b = std::string(dumpx) + "/l" + std::to_string(l);
+        if (FILE* f = std::fopen((b + ".x16").c_str(), "wb")) {  // XF_ rows as fp16
+          std::vector<uint16_t> h(size_t(T) * size_t(D));
+          const float* xf = static_cast<const float*>([XF_ contents]);
+          for (size_t i = 0; i < h.size(); ++i) h[i] = std::bit_cast<uint16_t>(_Float16(xf[i]));
+          std::fwrite(h.data(), 2, h.size(), f);
+          std::fclose(f);
+        }
+        if (FILE* f = std::fopen((b + ".sel").c_str(), "wb")) {
+          std::fwrite(sel, 4, size_t(T) * size_t(K), f);
+          std::fclose(f);
+        }
+      }
+      std::vector<int> used(size_t(w.nE), 0);
+      for (const Blk& bk : fb)
+        for (int i = bk.r0 * K; i < (bk.r0 + bk.M) * K; ++i) {
+          if (sel[i] < 0 || sel[i] >= w.nE) fail("deepseek_v41: bad routing");
+          ++used[size_t(sel[i])];
+        }
+      std::vector<int>& need = o.need;
+      std::vector<int> nrows;
+      for (int e = 0; e < w.nE; ++e)
+        if (used[size_t(e)]) need.push_back(e), nrows.push_back(used[size_t(e)]);
+      if (!dump_dir_.empty())
+        if (FILE* f = std::fopen((dump_dir_ + "/p" + std::to_string(dump_pass_) + "_route" + std::to_string(l) + ".i32").c_str(), "wb")) {
+          std::fwrite(sel, 4, size_t(T * K), f);
+          std::fclose(f);
+        }
+      std::vector<size_t>& pend = o.pend;
+      std::vector<size_t>& waiting = o.waiting;
+      const uint64_t miss0 = xc_.misses;
+      const double read0 = xc_.read_ms;
+      if (E.cbs) lgap.push_back({cbi, cbli, false, 0});
+      o.slots = expert_slots(E, key, w, need, pipe ? &pend : nullptr, &nrows, pipe && streaming ? &waiting : nullptr);
+      if (E.cbs) lgap.back().miss = xc_.misses != miss0, lgap.back().read = xc_.read_ms - read0;
+      if (more) {  // the next layer's experts, read while the GPU works on this one
+        const LayerW& nw = LW[size_t(l + 1)];
+        std::vector<int> nx;
+        if (predict) {
+          std::vector<char> pu(size_t(nw.nE), 0);
+          const int32_t* ps = static_cast<const int32_t*>([PSEL_ contents]);
+          for (int i = 0; i < T * nw.topk; ++i)
+            if (ps[i] >= 0 && ps[i] < nw.nE) pu[size_t(ps[i])] = 1;
+          for (int e = 0; e < nw.nE; ++e)
+            if (pu[size_t(e)]) nx.push_back(e);
+        } else if (full_rows(l + 1) >= 64) {
+          for (int e = 0; e < nw.nE; ++e) nx.push_back(e);
+        }
+        prefetch(key + 1, nw, nx);
+      }
+      o.slot_of.assign(size_t(w.nE), -1);
+      for (size_t i = 0; i < need.size(); ++i) o.slot_of[size_t(need[i])] = o.slots[i];
+      return o;
+    };
+    // The pending handoff layer's host part (its routed experts' buffer and the next one are committed).
+    auto settle = [&](bool hold = true) {  // hold: the current buffer first (it uses the tables)
+      if (pending.l < 0) return;
+      const Pend pd = pending;
+      pending = Pend{};
+      if (hold) E.cut(true);
+      E.await(pd.rcb);
+      std::vector<Blk> fb1(1);
+      fb1[0].r0 = pd.r0, fb1[0].M = pd.M;
+      const Routed o = route_host(pd.l, fb1, false, pd.more, pd.predict, pd.cbi, -1);
+      const LayerW& w = LW[size_t(pd.l)];
+      moe_tables(w, 0, pd.r0, pd.M, o.slot_of, nullptr, 0, std::min(pd.M * w.topk, w.nE));
+      E.release();
+    };
+    if (hand) E.before_wait = [&] { settle(); };
     id<MTLBuffer> prev = mix0_;
     int cur = 0;
     for (int l = 0; l < int(LW.size()); ++l) {
       const LayerW& w = LW[size_t(l)];
-      const int K = w.topk, key = draft ? c.L + l : l;  // the expert cache's layer
+      const int K = w.topk;
       if (streaming) prot_lo_ = std::max(0, l - 1), stream_to(l + kStreamAhead, dense, LW);  // l - 1: its MoE may still run
       std::vector<Blk> fsub, ksub;  // a decoder layer's blocks: rows with outputs, rows with window latents only
       if (dec0 >= 0 && l >= dec0) {
@@ -2186,59 +2356,37 @@ class Dsv4Model final : public NativeModel {
         moe_route(E, w, r0, M);
         if (predict) moe_route_to(E, LW[size_t(l + 1)], r0, M, PSEL_, PRW_);  // the next layer's router on this input
       }
-      E.flush();  // routing on the host
-      const int32_t* sel = static_cast<const int32_t*>([SEL_ contents]);
-      static const char* dumpx = std::getenv("ESPETERO_DS4_DUMPX");  // MoE inputs and routes, for routing predictors
-      if (dumpx && !draft) {
-        const std::string b = std::string(dumpx) + "/l" + std::to_string(l);
-        if (FILE* f = std::fopen((b + ".x16").c_str(), "wb")) {  // XF_ rows as fp16
-          std::vector<uint16_t> h(size_t(T) * size_t(D));
-          const float* xf = static_cast<const float*>([XF_ contents]);
-          for (size_t i = 0; i < h.size(); ++i) h[i] = std::bit_cast<uint16_t>(_Float16(xf[i]));
-          std::fwrite(h.data(), 2, h.size(), f);
-          std::fclose(f);
-        }
-        if (FILE* f = std::fopen((b + ".sel").c_str(), "wb")) {
-          std::fwrite(sel, 4, size_t(T) * size_t(K), f);
-          std::fclose(f);
-        }
-      }
-      std::vector<int> used(size_t(w.nE), 0);
-      for (const Blk& bk : fb)
-        for (int i = bk.r0 * K; i < (bk.r0 + bk.M) * K; ++i) {
-          if (sel[i] < 0 || sel[i] >= w.nE) fail("deepseek_v41: bad routing");
-          ++used[size_t(sel[i])];
-        }
-      std::vector<int> need, nrows;
-      for (int e = 0; e < w.nE; ++e)
-        if (used[size_t(e)]) need.push_back(e), nrows.push_back(used[size_t(e)]);
-      if (!dump_dir_.empty())
-        if (FILE* f = std::fopen((dump_dir_ + "/p" + std::to_string(dump_pass_) + "_route" + std::to_string(l) + ".i32").c_str(), "wb")) {
-          std::fwrite(sel, 4, size_t(T * K), f);
-          std::fclose(f);
-        }
       // long passes overlap the misses' reads with the experts' GPU work (ESPETERO_DS4_PIPE=0: off)
       static const bool pipe_on = !(std::getenv("ESPETERO_DS4_PIPE") && std::atoi(std::getenv("ESPETERO_DS4_PIPE")) == 0);
       const bool pipe = pipe_on && !draft && Tf >= 256;
-      std::vector<size_t> pend, waiting;
-      const std::vector<int> slots = expert_slots(E, key, w, need, pipe ? &pend : nullptr, &nrows, pipe && streaming ? &waiting : nullptr);
-      if (more) {  // the next layer's experts, read while the GPU works on this one
-        const LayerW& nw = LW[size_t(l + 1)];
-        std::vector<int> nx;
-        if (predict) {
-          std::vector<char> pu(size_t(nw.nE), 0);
-          const int32_t* ps = static_cast<const int32_t*>([PSEL_ contents]);
-          for (int i = 0; i < T * nw.topk; ++i)
-            if (ps[i] >= 0 && ps[i] < nw.nE) pu[size_t(ps[i])] = 1;
-          for (int e = 0; e < nw.nE; ++e)
-            if (pu[size_t(e)]) nx.push_back(e);
-        } else if (full_rows(l + 1) >= 64) {
-          for (int e = 0; e < nw.nE; ++e) nx.push_back(e);
-        }
-        prefetch(key + 1, nw, nx);
+      if (hand && fb.size() == 1 && fb[0].M <= gemm_min_ && !pipe) {
+        // ---- handoff: this buffer (the last layer's routed experts, this layer's attention and
+        // routing) was encoded while the GPU ran the last layer; it goes once the host has filled
+        // the last layer's tables, then this layer's shared expert, which the GPU runs while the
+        // host looks this layer's experts up.
+        id<MTLCommandBuffer> rcb = E.cut(true);
+        settle(false);
+        E.release();
+        const size_t cbi = cbs_all.size() - 1;
+        moe_shared(E, w, fb[0].r0, fb[0].M);
+        E.cut();
+        const int r0 = fb[0].r0, M = fb[0].M;
+        XTab t = moe_tab_layout(0, M, 0);  // the tables' places; settle() fills them
+        t.ao += size_t(r0) * size_t(K), t.A = M * K, t.G = std::min(M * K, w.nE);
+        moe_routed(E, w, t);
+        hc_post(E, mixF_[cur], r0, M);
+        pending = Pend{l, rcb, r0, M, more, predict, cbi};
+        prev = mixF_[cur];
+        cur ^= 1;
+        continue;
       }
-      std::vector<int> slot_of(size_t(w.nE), -1);
-      for (size_t i = 0; i < need.size(); ++i) slot_of[size_t(need[i])] = slots[i];
+      E.flush();  // routing on the host (settles a pending handoff layer first)
+      Routed rt = route_host(l, fb, pipe, more, predict, cbs_all.size() - 1, long(cbl.size()) - 1);
+      const std::vector<int>& need = rt.need;
+      const std::vector<int>& slots = rt.slots;
+      const std::vector<int>& slot_of = rt.slot_of;
+      std::vector<size_t>& pend = rt.pend;
+      std::vector<size_t>& waiting = rt.waiting;
       if (!pipe) {
         // ---- phase 3: shared and routed experts, per block
         for (size_t ci = 0; ci < fb.size(); ++ci) {
@@ -2339,6 +2487,18 @@ class Dsv4Model final : public NativeModel {
       return;
     }
     E.end();
+    for (size_t i = 0; i < lgap.size(); ++i) {  // GPU idle from each routing's end to the next layer's routing buffer
+      const LayerGap& g = lgap[i];
+      const size_t b = i + 1 < lgap.size() ? lgap[i + 1].cb : cbs_all.size() - 1;
+      const int m = g.miss;
+      ++gap_.n[m];
+      for (size_t j = g.cb; j < b; ++j) gap_.idle[m] += ([cbs_all[j + 1] GPUStartTime] - [cbs_all[j] GPUEndTime]) * 1e3;
+      gap_.read[m] += g.read;
+      if (g.cbl >= 0 && size_t(g.cbl) + 1 < cbl.size()) {  // flushed: where the time went
+        const auto &x = cbl[size_t(g.cbl)], &y = cbl[size_t(g.cbl) + 1];
+        gap_.wake[m] += (x[3] - x[2]) * 1e3, gap_.host[m] += (y[0] - x[3]) * 1e3, gap_.launch[m] += (y[1] - y[0]) * 1e3;
+      }
+    }
     gpu_ms_ += E.gpu_ms;
     wait_ms_ += E.wait_ms, wake_ms_ += E.wake_ms;
     flushes_ += uint64_t(E.flushes);
@@ -2655,15 +2815,52 @@ class Dsv4Model final : public NativeModel {
   void moe_experts(Enc2& E, const LayerW& w, int ci, int r0, int M, const std::vector<int>& slot_of,
                    const std::vector<char>* subset = nullptr, bool shared = true, id<MTLBuffer> Yb = nil, size_t ybo = 0,
                    int par = 0) {
+    moe_shared(E, w, r0, M, shared, Yb, ybo);
+    const XTab t = moe_tables(w, ci, r0, M, slot_of, subset, par);
+    if (t.A == 0) return;
+    moe_routed(E, w, t, Yb, ybo);
+  }
+
+  // The MoE input rows rounded for the experts (XQ_), and the shared expert into the target rows.
+  void moe_shared(Enc2& E, const LayerW& w, int r0, int M, bool shared = true, id<MTLBuffer> Yb = nil, size_t ybo = 0) {
     const Cfg& c = c_;
-    const int D = c.D, IE = c.IE, K = w.topk;
-    id<MTLBuffer> Yt = Yb ? Yb : Y_;
+    const int D = c.D, IE = c.IE;
     quant_copy(E, XF_, size_t(r0) * size_t(D) * 4, D, XQ_, 0, D, M, D);
     if (shared) {
       gemv8(E, w.sh13, XQ_, D, SG_, 2 * IE, M);  // gate | up in one matrix
       swiglu_q(E, SG_, 0, SG_, size_t(IE) * 4, 2 * IE, SH_, IE, M, IE, nil, 0);
-      gemv8(E, w.sh2, SH_, IE, Yt, D, M, 0, ybo);
+      gemv8(E, w.sh2, SH_, IE, Yb ? Yb : Y_, D, M, 0, ybo);
     }
+  }
+
+  // The routed experts' tables of a sub-chunk: assignments grouped by expert.
+  struct XGroup {
+    uint32_t part, pad;
+    uint64_t off;
+    int32_t a0, n;
+  };
+  struct XTab {
+    int A = 0, G = 0, M = 0;  // assignments, expert groups (dispatched), rows
+    size_t ao = 0, go = 0, to = 0;
+    int nt[3] = {0, 0, 0};
+    bool tiled = false;
+  };
+  XTab moe_tab_layout(int ci, int M, int par) const {
+    XTab t;
+    t.M = M;
+    t.ao = size_t(par) * size_t(T_) * size_t(c_.K);
+    t.go = (size_t(par) * size_t(nsub_cap_) + size_t(ci)) * size_t(2 * c_.E) * sizeof(XGroup);
+    t.to = (size_t(par) * size_t(nsub_cap_) + size_t(ci)) * size_t(tile_cap_) * 8;
+    t.tiled = M > gemm_min_;
+    return t;
+  }
+  // Fills the tables from the routing in SEL_ / RW_ (host). pad: dispatched groups (> the
+  // experts used: empty groups, a handoff layer's fixed grid; 0: as many as used).
+  XTab moe_tables(const LayerW& w, int ci, int r0, int M, const std::vector<int>& slot_of, const std::vector<char>* subset, int par,
+                  int pad = 0) {
+    const int K = w.topk;
+    XTab t = moe_tab_layout(ci, M, par);
+    t.ao += size_t(r0) * size_t(K);
     // assignments of the sub-chunk grouped by expert (tables at this sub-chunk's offsets)
     const int32_t* sel = static_cast<const int32_t*>([SEL_ contents]) + size_t(r0) * size_t(K);
     const float* rw = static_cast<const float*>([RW_ contents]) + size_t(r0) * size_t(K);
@@ -2672,13 +2869,13 @@ class Dsv4Model final : public NativeModel {
     for (int a = 0; a < M * K; ++a)
       if (!subset || (*subset)[size_t(sel[a])]) order.push_back(a);
     const int A = int(order.size());
+    t.A = A;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sel[a] < sel[b]; });
-    const size_t ao = size_t(r0) * size_t(K) + size_t(par) * size_t(T_) * size_t(c.K);
-    int32_t* xr = static_cast<int32_t*>([xrow_ contents]) + ao;
-    float* ws = static_cast<float*>([wsc_ contents]) + ao;
-    int32_t* am = static_cast<int32_t*>([amap_ contents]) + ao;
+    int32_t* xr = static_cast<int32_t*>([xrow_ contents]) + t.ao;
+    float* ws = static_cast<float*>([wsc_ contents]) + t.ao;
+    int32_t* am = static_cast<int32_t*>([amap_ contents]) + t.ao;
     for (int a = 0; a < M * K; ++a) am[a] = -1;
-    if (A == 0) return;
+    if (A == 0) return t;
     std::vector<int> need, start;
     for (int a = 0; a < A; ++a) {
       const int src = order[size_t(a)];
@@ -2689,33 +2886,36 @@ class Dsv4Model final : public NativeModel {
       am[src] = a;
     }
     start.push_back(A);
-    struct XGroup {
-      uint32_t part, pad;
-      uint64_t off;
-      int32_t a0, n;
-    };
-    const size_t go = (size_t(par) * size_t(nsub_cap_) + size_t(ci)) * size_t(2 * c.E) * sizeof(XGroup);
-    XGroup* grp = reinterpret_cast<XGroup*>(static_cast<uint8_t*>([XGRP_ contents]) + go);
+    XGroup* grp = reinterpret_cast<XGroup*>(static_cast<uint8_t*>([XGRP_ contents]) + t.go);
     for (size_t i = 0; i < need.size(); ++i) {
       const int sl = slot_of[size_t(need[i])];
       grp[i] = XGroup{uint32_t(xc_.part(sl)), 0, uint64_t(xc_.offset(sl)), start[i], start[i + 1] - start[i]};
     }
+    t.G = std::max(int(need.size()), pad);
+    for (int i = int(need.size()); i < t.G; ++i) grp[i] = XGroup{0, 0, 0, A, 0};
     // Many rows: the GEMM over tiles of 64, 32 or 16 rows of a group (tile lists per
     // size); a few (decode): the grouped GEMV.
-    int nt[3] = {0, 0, 0};
-    const size_t to = (size_t(par) * size_t(nsub_cap_) + size_t(ci)) * size_t(tile_cap_) * 8;
     int32_t* tl[3];
-    for (int q = 0; q < 3; ++q) tl[q] = reinterpret_cast<int32_t*>(static_cast<uint8_t*>([XTILE_ contents]) + to) + 2 * q * (tile_cap_ / 3);
-    const bool tiled = M > gemm_min_;
-    if (tiled)
+    for (int q = 0; q < 3; ++q) tl[q] = reinterpret_cast<int32_t*>(static_cast<uint8_t*>([XTILE_ contents]) + t.to) + 2 * q * (tile_cap_ / 3);
+    if (t.tiled)
       for (size_t i = 0; i < need.size(); ++i) {
         const int n = start[i + 1] - start[i];
         for (int q = 0; q < n;) {
           const int rem = n - q, cls = rem > 32 ? 0 : rem > 16 ? 1 : 2, bm = 64 >> cls;
-          tl[cls][2 * nt[cls]] = int32_t(i), tl[cls][2 * nt[cls] + 1] = q, ++nt[cls];
+          tl[cls][2 * t.nt[cls]] = int32_t(i), tl[cls][2 * t.nt[cls] + 1] = q, ++t.nt[cls];
           q += bm;
         }
       }
+    return t;
+  }
+
+  // The routed experts of a sub-chunk's tables (t) added to the target rows.
+  void moe_routed(Enc2& E, const LayerW& w, const XTab& t, id<MTLBuffer> Yb = nil, size_t ybo = 0) {
+    const Cfg& c = c_;
+    const int D = c.D, IE = c.IE, K = w.topk, M = t.M, A = t.A;
+    id<MTLBuffer> Yt = Yb ? Yb : Y_;
+    const size_t ao = t.ao, go = t.go, to = t.to;
+    const bool tiled = t.tiled;
     struct {
       int N, K, xs, ys;
       uint64_t wbytes, sbytes;
@@ -2725,7 +2925,7 @@ class Dsv4Model final : public NativeModel {
       const int rows = xp.mode == 0 ? 2 * xp.N : xp.N;
       static const char* names[3] = {"ds4_xgemm", "ds4_xgemm32", "ds4_xgemm16"};
       for (int q = 0; q < 3 && tiled; ++q) {
-        if (!nt[q]) continue;
+        if (!t.nt[q]) continue;
         E.pipe(names[q]);
         for (int b = 0; b < 3; ++b) E.set(b, xc_.bufs[size_t(std::min<int>(b, int(xc_.bufs.size()) - 1))]);
         E.set(3, XGRP_, go);
@@ -2734,7 +2934,7 @@ class Dsv4Model final : public NativeModel {
         E.set(6, xrow_, ao * 4);
         E.bytes(7, xp);
         E.set(8, XTILE_, to + size_t(2 * q * (tile_cap_ / 3)) * 4);
-        E.groups(size_t(rows / 64), size_t(nt[q]), 1, 128);
+        E.groups(size_t(rows / 64), size_t(t.nt[q]), 1, 128);
       }
       if (!tiled) {
         // two rows per simdgroup (ds4_xgemv_b): 345 -> 419 GB/s gate/up, 236 -> 328 GB/s down; ESPETERO_DS4_XGEMV1=1: one
@@ -2748,7 +2948,7 @@ class Dsv4Model final : public NativeModel {
         E.set(5, Y);
         E.set(6, xrow_, ao * 4);
         E.bytes(7, q);
-        E.groups(size_t((rows + q.nrow_tg - 1) / q.nrow_tg), need.size(), 1, 256);
+        E.groups(size_t((rows + q.nrow_tg - 1) / q.nrow_tg), size_t(t.G), 1, 256);
       }
     };
     xgemv(XQ_, XG_);
