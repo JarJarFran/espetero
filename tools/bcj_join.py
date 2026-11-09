@@ -13,6 +13,7 @@ the readout is the distribution over those options. Candidate generation costs
   bcj_join.py --url http://127.0.0.1:8080 --synthetic 96 48 --block-size 32 --out DIR
   bcj_join.py --url URL --beir scifact/ --limit-queries 100 --limit-docs 512 --block-size 48 --out DIR
   bcj_join.py --url URL --beir scifact/ --mode pairwise --limit-queries 30 --limit-docs 128 --out DIR
+  bcj_join.py --url URL --beir scifact/ --block-size 32 --tag-labels --permute-labels --out DIR
 
 Modes: bcj (default) and pairwise, the forest pairwise baseline: one document
 is the root, up to --fields queries are its boolean leaves. Both rank every
@@ -217,12 +218,19 @@ def run_bcj(a, docs, queries, out):
         labels = [f"L{k}" for k in range(n_labels)] if a.dry_run else probe_labels(a, n_labels)
         a.labels_used = labels
     for bi, block in enumerate(blocks):
-        tags = labels[: len(block)] if labels else [str(k + 1) for k in range(len(block))]
+        canon = labels[: len(block)] if labels else [str(k + 1) for k in range(len(block))]
+        tags = list(canon)  # tags[k]: the tag of the document at block position k
+        if a.permute_labels:
+            # Ablation: each block hands its labels to its documents in a random
+            # order (seeded per block), so a prior over the label alphabet and a
+            # prior over the block position pull apart. The choices keep the
+            # canonical order, so each answer label still names its own document.
+            random.Random(f"{a.seed}:{bi}").shuffle(tags)
         lines = [doc_line(tags[k], docs[di], a.doc_chars) for k, di in enumerate(block)]
         context = ("Labeled" if labels else "Numbered") + " documents:\n\n" + "\n\n".join(lines)
         if len(context) > 100000:
             sys.exit(f"block {bi}: context of {len(context)} characters exceeds the API's 100,000; lower --block-size or --doc-chars")
-        choices = tags + (["none"] if none else [])
+        choices = canon + (["none"] if none else [])
         for gi, group in enumerate(chunks(list(range(len(queries))), a.fields)):
             schema = {}
             for qi in group:
@@ -258,7 +266,7 @@ def run_bcj(a, docs, queries, out):
                     v = tags[k]
                     s = lp[v] - lp_none if lp_none is not None else lp[v]
                     best = max(best, lp[v])
-                    scores[q["id"]][docs[di]["id"]] = (s, pr[v], bi, k, lp[v])
+                    scores[q["id"]][docs[di]["id"]] = (s, pr[v], bi, k, lp[v], v)
                 if lp_none is not None:
                     has_gold = any(docs[di]["id"] in q["gold"] for di in block)
                     none_obs.append((has_gold, best - lp_none))  # "some document matches" score
@@ -266,7 +274,8 @@ def run_bcj(a, docs, queries, out):
                                "p_none": pr.get("none")}
         with lock:
             costs.append(c)
-            out.write(json.dumps({"mode": "bcj", "tag_labels": bool(labels), "block": bi, "group": gi, "block_docs": [docs[di]["id"] for di in block],
+            out.write(json.dumps({"mode": "bcj", "tag_labels": bool(labels), "permute_labels": bool(a.permute_labels), "block": bi, "group": gi,
+                                  "block_docs": [docs[di]["id"] for di in block], "tags": tags,
                                   "queries": [queries[qi]["id"] for qi in group], "wall_s": round(wall, 3), "cost": c,
                                   "parsed": parsed}) + "\n")
             out.flush()
@@ -463,6 +472,9 @@ def main():
     ap.add_argument("--from", dest="from_dir", metavar="DIR", help="verify: the bcj run whose top-k to re-score")
     ap.add_argument("--top-k", type=int, default=5, help="verify: candidates per query")
     ap.add_argument("--dry-run", action="store_true", help="plan the requests and exit")
+    ap.add_argument("--permute-labels", action="store_true",
+                    help="with --tag-labels: each block hands its labels to its documents in a random order (seeded per block); "
+                         "ablation that separates a prior over the labels from a prior over the block positions")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--beir", metavar="DIR", help="BEIR dataset directory (corpus.jsonl, queries.jsonl, qrels/test.tsv)")
     src.add_argument("--synthetic", nargs=2, type=int, metavar=("N_DOCS", "N_QUERIES"))
@@ -505,6 +517,8 @@ def main():
         if a.predicate.startswith("Which numbered document provides scientific"):
             a.predicate = "Which numbered document describes the same company as the following statement?"
             a.pair_predicate = "Does the document describe the same company as the following statement?"
+    if a.permute_labels and not a.tag_labels:
+        sys.exit("--permute-labels needs --tag-labels")
     if a.tag_labels:
         if a.mode != "bcj":
             sys.exit("--tag-labels: bcj mode only")
@@ -522,7 +536,7 @@ def main():
             ranked = sorted(scores[q["id"]].items(), key=lambda kv: -kv[1][0])
             f.write(json.dumps({"query": q["id"], "gold": sorted(q["gold"]),
                                 "ranked": [{"doc": d, "score": round(v[0], 4), "p": round(v[1], 5), "block": v[2], "pos": v[3],
-                                            "logprob": round(v[4], 4)}
+                                            "logprob": round(v[4], 4), **({"label": v[5]} if len(v) > 5 else {})}
                                            for d, v in ranked]}) + "\n")
     m = metrics(scores, queries, docs)
     m_raw = metrics(scores, queries, docs, key=4) if a.mode == "bcj" and not a.no_none else None
@@ -541,6 +555,7 @@ def main():
                "none_option": (not a.no_none) if a.mode == "bcj" else None,
                "layout": a.layout if a.mode == "bcj" else None,
                "tag_labels": a.tag_labels if a.mode == "bcj" else None, "labels": getattr(a, "labels_used", None),
+               "permute_labels": a.permute_labels if a.mode == "bcj" else None,
                "temperature": a.temperature,
                "metrics": m, "metrics_raw_logprob": m_raw, "cost": cost}
     if a.mode == "verify":
