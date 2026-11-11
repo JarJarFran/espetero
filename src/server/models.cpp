@@ -238,10 +238,12 @@ std::vector<Tensor> read_safetensors(const FileRef& file, const ReadFn& read) {
 // bits / group of an MLX module (config "quantization" overrides by module path).
 struct Quant {
   int bits = 0, group = 0;  // 0: not quantized
+  bool eq = false;          // "mode": "eq*" (espetero quantize): codes and scales held as stored
 };
 
 struct MlxQuant {
   int bits = 0, group = 64;
+  bool eq = false;  // any module in EQ
   std::map<std::string, Quant> overrides;
   std::set<std::string> plain;  // modules the config keeps unquantized (false)
   Quant of(const std::string& module) const {
@@ -262,7 +264,11 @@ MlxQuant mlx_quant(const json::Value& config) {
   const json::Object& o = qz->as_object();
   for (size_t i = 0; i < o.size(); ++i) {
     const json::Value& v = o.vals[i];
-    if (v.is_object()) q.overrides[o.keys[i]] = {int(v.get_int("bits", q.bits)), int(v.get_int("group_size", q.group))};
+    if (v.is_object()) {
+      const bool eq = v.get_string("mode", mode).rfind("eq", 0) == 0;  // eq, eqc (codebook), eqv (vectors)
+      q.overrides[o.keys[i]] = {int(v.get_int("bits", q.bits)), int(v.get_int("group_size", q.group)), eq};
+      q.eq = q.eq || eq;
+    }
     else if (v.is_bool() && !v.as_bool()) q.plain.insert(o.keys[i]);
   }
   (void)mode;
@@ -284,6 +290,7 @@ std::string mlx_quant_label(const json::Value& config, const MlxQuant& q) {
     return dt.empty() ? "unquantized" : dt;
   }
   const std::string mode = qz ? qz->get_string("mode", "affine") : "affine";
+  if (q.eq) return "EQ";
   if (mode != "affine") return mode;
   std::set<int> bits = {q.bits};
   for (const auto& [k, v] : q.overrides)
@@ -887,6 +894,12 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
   // Spark: Hugging Face, MLX and EQ checkpoints all use the model.* names (gemma_load.h).
   const bool spark = f.geo.spark;
   bool embed_quantized = false;
+  // Flash-Next: a layer's routed experts stay on the SSD, unless they are EQ
+  // (espetero quantize: .super / .vq_lo stacks, or a second EQV stack
+  // switch_mlp_b), which load resident (qwen4_load.h). Counted per layer
+  // once every tensor is read.
+  std::map<std::string, std::pair<int64_t, int64_t>> q4_experts;  // layer prefix -> its experts' GPU, file bytes
+  std::set<std::string> q4_eq;                // layer prefixes whose experts are EQ
   for (const std::string& s : shards) {
     const FileRef* r = size_of(s);
     if (!r) throw std::runtime_error(s + ": listed in model.safetensors.index.json but missing");
@@ -896,8 +909,8 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
       const std::string mod = module_of(t.name);
       const Quant mq = q.bits ? q.of(mod) : Quant{};
       const bool code = mq.bits && t.dtype == "U32" && ends_with(t.name, ".weight");
-      if (code && gpu_bits(mq.bits) != mq.bits) bytes = bytes * gpu_bits(mq.bits) / mq.bits;  // 2- and 3-bit codes widen to bytes
-      if (mq.bits && mq.group == 128 && (ends_with(t.name, ".scales") || ends_with(t.name, ".biases")))
+      if (code && !mq.eq && gpu_bits(mq.bits) != mq.bits) bytes = bytes * gpu_bits(mq.bits) / mq.bits;  // 2- and 3-bit codes widen to bytes
+      if (mq.bits && !mq.eq && mq.group == 128 && (ends_with(t.name, ".scales") || ends_with(t.name, ".biases")))
         bytes *= 2;  // group 128 is split in two groups of 64 (exact)
       if (starts_with(t.name, "language_model.model.embed_tokens.") ||
           starts_with(t.name, "backbone.language_model.embed_tokens.") ||
@@ -935,8 +948,15 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
           continue;
         }
         f.mtp += bytes;
-      } else if (f.geo.q4 && (contains(t.name, ".switch_mlp.") || contains(t.name, ".ngram_embedding."))) {
-        f.streamed += t.bytes;  // read from the SSD (expert cache, n-gram rows)
+      } else if (f.geo.q4 && contains(t.name, ".ngram_embedding.")) {
+        f.streamed += t.bytes;  // read from the SSD (n-gram rows)
+        continue;
+      } else if (f.geo.q4 && (contains(t.name, ".switch_mlp.") || contains(t.name, ".switch_mlp_b."))) {
+        const std::string layer = t.name.substr(0, t.name.find(".switch_mlp"));
+        q4_experts[layer].first += bytes;
+        q4_experts[layer].second += t.bytes;
+        if (contains(t.name, ".switch_mlp_b.") || ends_with(t.name, ".super") || ends_with(t.name, ".vq_lo"))
+          q4_eq.insert(layer);
         continue;
       }
       if (starts_with(t.name, "vision_tower.") || starts_with(t.name, "backbone.visual.") ||
@@ -947,6 +967,9 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
       f.weights += bytes;
     }
   }
+  for (const auto& [layer, b] : q4_experts)
+    if (q4_eq.count(layer)) f.weights += b.first;
+    else f.streamed += b.second;
   if (tied && !lm_head) f.weights += embed_bytes;  // the LM head: a GEMM-layout copy of the embedding
   f.base = f.weights;
   f.has_mtp = own_mtp && !f.geo.q4;

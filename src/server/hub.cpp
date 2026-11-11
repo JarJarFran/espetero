@@ -412,6 +412,12 @@ void check_before_download(const Ref& ref, const ResolveOptions& opt, const Repo
         if (it != heads.end() && off == 0 && len <= int64_t(it->second.size())) return it->second.substr(0, size_t(len));
         return read_range(info, p, off, len);
       });
+      // Flash-Next: a repository has no drafter directory beside it, so the engine drafts with the file's
+      // own mtp.* head (footprint_local's rule).
+      if (fp.geo.q4 && fp.mtp > 0) {
+        fp.has_mtp = true;
+        fp.weights += fp.mtp;
+      }
     }
   } catch (const Error&) {
     throw;

@@ -535,6 +535,27 @@ static void test_footprints() {
   CHECK(models::footprint_local(fn, "", "none").weights == 2000 && !models::footprint_local(fn, "", "none").has_mtp);
   n = models::need(f, models::Plan{});
   CHECK(n.pools >= int64_t(3e9));  // 3 GB of slots + KV by default (model.mm)
+  // EQ experts (.super, .vq_lo, a second EQV stack switch_mlp_b) load resident; MLX ones stay on
+  // the SSD, layer by layer; the file's own mtp.* head drafts.
+  // 3-bit EQ codes (mode eqc) are read as stored, not widened to bytes like MLX's.
+  const std::string fe = g_root + "/models/flash-eq/Next-EQ";
+  json::Value qe = q4;
+  json::Value eqc = json::parse("{\"bits\": 3, \"group_size\": 16, \"mode\": \"eqc\"}");
+  json::Value quant = json::parse("{\"bits\": 4, \"group_size\": 64}");
+  quant.set("language_model.model.layers.0.mlp.switch_mlp.gate_proj", eqc);
+  qe.set("quantization", quant);
+  write(fe + "/config.json", json::dump(qe));
+  write(fe + "/model.safetensors",
+        safetensors({{"language_model.model.embed_tokens.weight", {"U32", 1000}},
+                     {"language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight", {"U32", 50000}},
+                     {"language_model.model.layers.0.mlp.switch_mlp.gate_proj.super", {"F16", 1000}},
+                     {"language_model.model.layers.1.mlp.switch_mlp.gate_proj.weight", {"U32", 30000}},
+                     {"language_model.model.layers.2.mlp.switch_mlp.gate_proj.vq_lo", {"U8", 3000}},
+                     {"language_model.model.layers.2.mlp.switch_mlp_b.gate_proj.vq_lo", {"U8", 2000}},
+                     {"language_model.model.layers.3.ple.ple_embedding.ngram_embedding.shards.0.weight", {"U32", 70000}},
+                     {"mtp.layers.0.mlp.switch_mlp.up_proj.weight", {"U32", 900}}}));
+  f = models::footprint_local(fe);
+  CHECK(f.geo.q4 && f.streamed == 30000 + 70000 && f.weights == 1000 + 1000 + 56000 + 900 && f.mtp == 900);
 
   // GGUF: the model, the projector next to it and the MTP head in MTP/.
   const std::string gd = g_root + "/models/qwen3.5/Small-GGUF";
@@ -659,10 +680,29 @@ static void test_recommend() {
   CHECK(p && p->entry->bits == 4 && p->context == 16384);
   CHECK(!pick(24, "Qwen3.8-27B") && pick(24, "Qwen3.5-9B") && pick(24, "Qwen3.5-9B")->entry->bits == 8);
   CHECK(!pick(8, "Qwen3.5-9B") && pick(8, "Qwen3.5-0.8B"));
-  // At one width an MTP file at 16384 beats one without MTP at the plan's context (16 GB: 9B Q4_K_M).
+  // 16 GB: a 6-bit file at 16384 (EQD6, the one 6-bit file small enough) before the 4-bit MTP file.
   p = pick(16, "Qwen3.5-9B");
-  CHECK(p && p->entry->id == "unsloth/Qwen3.5-9B-MTP-GGUF:Q4_K_M" && p->context == 16384 && p->full_context &&
-        p->full_context->id == "mlx-community/Qwen3.5-9B-4bit");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen3.5-9B-EQD6" && p->context == 16384 && !p->full_context &&
+        p->with_vision && p->with_vision->id == "mlx-community/Qwen3.5-9B-4bit");
+  // EQ files come first at their width; they are text only, so the pick names the best file with vision.
+  p = pick(36, "Qwen3.6-35B-A3B");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen3.6-35B-A3B-EQ4DHB" && p->entry->footprint.has_mtp &&
+        !p->entry->footprint.has_vision && p->with_vision && p->with_vision->id == "mlx-community/Qwen3.6-35B-A3B-4bit");
+  p = pick(48, "Qwen3.6-35B-A3B");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen3.6-35B-A3B-EQ6H" && p->with_vision &&
+        p->with_vision->id == "mlx-community/Qwen3.6-35B-A3B-6bit");
+  p = pick(36, "Qwen3.8-27B");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen3.8-27B-EQD6" && p->context == 16384 && p->with_vision);
+  // Flash-Next EQ: experts in memory, the n-gram table on the SSD.
+  p = pick(128, "Qwen3.8-Flash-Next");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen3.8-Flash-Next-EQ-FNX4H" && p->entry->footprint.streamed == int64_t(32e9) &&
+        p->with_vision && p->with_vision->id == "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp");
+  p = pick(96, "Qwen3.8-Flash-Next");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen3.8-Flash-Next-EQ-MIX408");
+  models::Plan text_only;
+  text_only.vision = false;
+  for (const models::Recommendation& r : models::recommend(models::mac_with_ram(36), text_only, none))
+    CHECK(!r.with_vision);
   // Every pick fits; no file of a wider tier fits at the plan's context.
   for (double ram : {8.0, 16.0, 24.0, 32.0, 36.0, 48.0, 64.0, 96.0, 128.0, 192.0})
     for (const models::Recommendation& r : models::recommend(models::mac_with_ram(ram), models::Plan{}, none)) {
@@ -679,19 +719,23 @@ static void test_recommend() {
   const models::Mac m16 = models::mac_with_ram(16);
   const std::string t = models::recommendations_text(m16, models::recommend(m16, models::Plan{}, have), false);
   CHECK_MSG(contains(t, "Models that fit a Mac with 16 GB of RAM (11.5 GB for the GPU), best first:"), t);
-  CHECK_MSG(contains(t, "\n  unsloth/Qwen3.5-9B-MTP-GGUF:Q4_K_M --context 16384 ") &&
-                contains(t, "without MTP, at the full context: mlx-community/Qwen3.5-9B-4bit (downloaded)\n") &&
+  CHECK_MSG(contains(t, "\n  Franjarjar/Qwen3.5-9B-EQD6 --context 16384 ") &&
+                contains(t, "with images: mlx-community/Qwen3.5-9B-4bit (downloaded)\n") &&
                 !contains(t, "also downloaded: mlx-community/Qwen3.5-9B-4bit") &&
                 contains(t, "also downloaded: mlx-community/Qwen3.5-0.8B-4bit"), t);
   const std::string t2 = models::recommendations_text(m16, models::recommend(m16, models::Plan{}, [](const std::string& id) {
     return id == "unsloth/Qwen3.5-4B-MTP-GGUF:Q8_0";
   }), false);
   CHECK_MSG(contains(t2, "\n* unsloth/Qwen3.5-4B-MTP-GGUF:Q8_0 ") && contains(t2, "* in the Hugging Face cache already."), t2);
+  const models::Mac m36 = models::mac_with_ram(36);
+  const std::string t3 = models::recommendations_text(m36, models::recommend(m36, models::Plan{}, none), false);
+  CHECK_MSG(contains(t3, "Franjarjar/Qwen3.6-35B-A3B-EQ4DHB ") && contains(t3, ", text only\n") &&
+                contains(t3, "with images: mlx-community/Qwen3.6-35B-A3B-4bit\n"), t3);
   CHECK(contains(models::recommendations_text(models::mac_with_ram(2), {}, false), "No model of the table fits a Mac with 2 GB"));
   // The catalog's files of the same model are alternatives; finetunes and other sizes are not.
   std::vector<models::Alternative> a = models::catalog_alternatives("mlx-community/Qwen3.8-27B-8bit");
-  CHECK(a.size() == 5 && a.back().model == "mlx-community/Qwen3.8-27B-4bit");
-  CHECK(models::catalog_alternatives("lmstudio-community/Qwen3.8-27B-MLX-8bit").size() == 6);
+  CHECK(a.size() == 6 && a.back().model == "mlx-community/Qwen3.8-27B-4bit");
+  CHECK(models::catalog_alternatives("lmstudio-community/Qwen3.8-27B-MLX-8bit").size() == 7);
   CHECK(models::catalog_alternatives("Qwen3.5-2B-4bit").size() == 6 && models::catalog_alternatives("Qwen3.5-2B-4bit")[0].model.find("2B") != std::string::npos);
   CHECK(models::catalog_alternatives("acme/Tuned-Qwen3.8-27B-abliterated").empty());
 }

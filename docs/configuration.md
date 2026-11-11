@@ -98,14 +98,18 @@ answers the check as a Mac with 16 GB would, to see what another Mac can run.
 
 `espetero recommend` answers which model to run on this Mac from a
 table of public repositories of the supported families with their sizes on
-the Hub: Qwen3.8-Flash-Next (oQ4e build; recommended where at least half of
-its 69 GB of experts fit in memory), Qwen3.8-27B, Qwen3.6-35B-A3B and the
-Qwen3.5 9B, 4B, 2B and 0.8B, as MLX (mlx-community, lmstudio-community) and
-GGUF (unsloth) files. For each model it prints the best file that fits:
-8-bit, then 6-bit, then 4-bit (an MTP GGUF before an MLX file without a
-head at the same width, except for the MoE, whose MLX files are the
-measured ones), at the plan's `--context` or 16384, and 8192 only as a last
-resort. Files already in the Hugging Face cache are marked, and other
+the Hub: Qwen3.8-Flash-Next (EQ fnx4h and mix408 with their experts in
+memory, and the oQ4e build, recommended where at least half of its 69 GB of
+experts fit in memory), Qwen3.8-27B, Qwen3.6-35B-A3B and the Qwen3.5 9B,
+4B, 2B and 0.8B, as MLX (mlx-community, lmstudio-community), GGUF (unsloth)
+and EQ (Franjarjar, Espetero's own format) files. For each model it prints
+the best file that fits: 8-bit, then 6-bit, then 4-bit (at one width a file
+with an MTP head first, then EQ files, then the others; the MoE's MLX files
+before its GGUF files, as the measured ones), at the plan's `--context` or
+16384, and 8192 only as a last resort. EQ files are text only: under an EQ
+pick, while the plan keeps vision, a `with images:` line names the model's
+best file with a vision tower that fits. Qwen3.5-9B's eqd5 counts as 4-bit,
+eqd6 as 6-bit. Files already in the Hugging Face cache are marked, and other
 downloaded files of the same model that fit are named. `--all` lists every
 file with what it needs; `--ram-gb N` answers for a Mac with N GB of RAM
 and macOS's default GPU limit; `--context`, `--slots`, `--memory-gb` and the

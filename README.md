@@ -76,9 +76,19 @@ Same protocol as above (greedy, thinking off, 16 parallel slots, 40K context, no
 
 Espetero has a quantization format of its own, **EQ** ([docs/eq.md](docs/eq.md)): 3-, 4-, 5-, 6- and 8-bit codes with an int8 scale per 16 inputs and an fp16 scale per 256, the 16 inputs of a scale chosen so that each GPU lane needs one scale per step, and optional 16- or 8-entry codebooks. `espetero quantize` converts a Hugging Face BF16 checkpoint without Python ([docs/quantize.md](docs/quantize.md)):
 
+The files of the table are on Hugging Face ([Franjarjar](https://huggingface.co/Franjarjar)), and `espetero recommend` proposes them where they fit. They are text only (no vision tower): `recommend` names the model's best file with images under an EQ pick.
+
+| Model | EQ files (`--model`) |
+|:--|:--|
+| Qwen3.6-35B-A3B (with MTP head) | `Franjarjar/Qwen3.6-35B-A3B-EQ3DHB`, `Franjarjar/Qwen3.6-35B-A3B-EQ4DHB`, `Franjarjar/Qwen3.6-35B-A3B-EQ6H` |
+| Qwen3.8-27B | `Franjarjar/Qwen3.8-27B-EQD6` |
+| Qwen3.5-9B | `Franjarjar/Qwen3.5-9B-EQD4M`, `Franjarjar/Qwen3.5-9B-EQD4L`, `Franjarjar/Qwen3.5-9B-EQD5`, `Franjarjar/Qwen3.5-9B-EQD6` |
+| Spark-X2.6-4B | `Franjarjar/Spark-X2.6-4B-EQ-C3`, `Franjarjar/Spark-X2.6-4B-EQ-C4` |
+| Qwen3.8-Flash-Next (experts in memory, the 32 GB n-gram table on the SSD) | `Franjarjar/Qwen3.8-Flash-Next-EQ-FNX4H` (with MTP head; 128 GB Macs), `Franjarjar/Qwen3.8-Flash-Next-EQ-MIX408` (96 GB with macOS's default GPU limit) |
+
 ```bash
-build/espetero quantize --model ~/models/Qwen3.6-35B-A3B --preset eq4dhb --out ~/models/Qwen3.6-35B-A3B-EQ4DHB   # from the BF16 checkpoint
-build/espetero serve --model ~/models/Qwen3.6-35B-A3B-EQ4DHB
+espetero serve --model Franjarjar/Qwen3.6-35B-A3B-EQ4DHB   # downloaded into the Hugging Face cache the first time
+build/espetero quantize --model ~/models/Qwen3.6-35B-A3B --preset eq4dhb --out ~/models/Qwen3.6-35B-A3B-EQ4DHB   # your own, from the BF16 checkpoint
 ```
 
 Against the GGUF and MLX files of about the same size, every file run by the same Espetero build. KLD is the mean per-token KL divergence to the BF16 model with fp32 activations over 123K tokens of WikiText-2 and code (lower is better); the change is the paired difference over the 62 reference windows with its 95 % bootstrap interval. Bits per weight are read from the file headers, over all parameters, without the MTP head. Decode: batch 1, a 128-token context, wall-clock tokens/s.
@@ -96,7 +106,7 @@ Against the GGUF and MLX files of about the same size, every file run by the sam
 | Spark-X2.6-4B | c3 | 5.21 | **0.0255** | MLX 4-bit | 4.50 | 0.2376 | −89 % [−91, −88] | | 83 vs **99** |
 | | c4 | 5.67 | **0.0173** | official Q4_K_M¹ | 6.19 | 0.0707 | −76 % [−78, −73] | | |
 | Qwen3.8-Flash-Next (MoE)² | `fnx4h` | 5.10 | **0.031** | oQ4e-mtp | 4.58 | 0.117 | −74 % [−77, −71] | 51 vs **58** | |
-| | mix408 (64 GB Macs) | 3.31 | **0.095** | oQ4e-mtp | 4.58 | 0.117 | −19 % [−27, −9] | 44 | |
+| | mix408 (64 GB Macs with a raised GPU limit) | 3.31 | **0.095** | oQ4e-mtp | 4.58 | 0.117 | −19 % [−27, −9] | 44 | |
 
 EQ3DHB and EQ4DHB are 0.03 bits per weight larger than their rivals; the others are as large or smaller. EQ6H is calibrated with router-weighted expert statistics over a broader text ([docs/quantize.md](docs/quantize.md)). ¹ Espetero does not run Spark GGUF files: that row is the file dequantized into the fp32 reference. ² 96K tokens of WikiText-2, code and chat at a 4K context, decode at a 4K context; bits per weight without the n-gram table that is read from the SSD. ³ Mixed calibration (prose, Wikipedia, C/C++ and chat) and `--enc-opts schur6,refit` ([docs/quantize.md](docs/quantize.md#encoder-options)); decode measured on the same layout converted without them (the bytes read per token are the same). EQ's lead is quality per bit among the formats that decode at memory bandwidth on M1–M4: unsloth's UD files, llama.cpp's K-quants, MLX (including DWQ: the 4-bit DWQ of the 35B has 72 % more KLD than EQ4X at about the same size) and AutoRound GGUF files. EXL3 has lower KLD per bit on Qwen3.8-27B above ~5.5 bits and on Flash-Next (measured in fp32 emulation), but its Metal port decodes slower: on the M1 Max EQ's 27B file decodes 35 % faster than EXL3 at 6.5 bits. At short contexts Spark's MLX 4-bit file decodes faster than c3 in the same engine (c3 reads 16 % more bytes). EQ does not yet beat unsloth's files on Qwen3.8-27B at 4 and 5 bits; those presets are not listed.
 
@@ -117,15 +127,17 @@ Before downloading or loading a model, Espetero checks that it fits this Mac: on
 
 | Mac memory | Best model | Also good |
 |:--|:--|:--|
-| 8 GB | `mlx-community/Qwen3.5-2B-8bit` | `unsloth/Qwen3.5-0.8B-MTP-GGUF:Q8_0` |
-| 16 GB | `mlx-community/Qwen3.5-9B-4bit` | `unsloth/Qwen3.5-4B-MTP-GGUF:Q8_0` |
+| 8 GB | `unsloth/Qwen3.5-2B-MTP-GGUF:Q8_0 --context 16384` | `unsloth/Qwen3.5-0.8B-MTP-GGUF:Q8_0` |
+| 16 GB | `Franjarjar/Qwen3.5-9B-EQD6 --context 16384` (text only) | `unsloth/Qwen3.5-4B-MTP-GGUF:Q8_0` |
 | 24 GB | `unsloth/Qwen3.5-9B-MTP-GGUF:Q8_0` | |
-| 32 GB | `mlx-community/Qwen3.8-27B-4bit --context 16384` | `unsloth/Qwen3.5-9B-MTP-GGUF:Q8_0` |
-| 36 GB | `mlx-community/Qwen3.8-27B-4bit` | `mlx-community/Qwen3.6-35B-A3B-4bit` (MoE, several times faster) |
-| 48 GB | `mlx-community/Qwen3.8-27B-8bit` | `mlx-community/Qwen3.6-35B-A3B-6bit` |
-| 64 GB and more | `Jundot/Qwen3.8-Flash-Next-oQ4e-mtp` (125B-A6B; 106 GB on the SSD, the experts that do not fit memory read from it) | `unsloth/Qwen3.8-27B-GGUF:Q8_0`, `mlx-community/Qwen3.6-35B-A3B-8bit` |
+| 32 GB | `mlx-community/Qwen3.8-27B-4bit --context 16384` | `Franjarjar/Qwen3.6-35B-A3B-EQ3DHB --context 16384` (MoE, several times faster), `unsloth/Qwen3.5-9B-MTP-GGUF:Q8_0` |
+| 36 GB | `Franjarjar/Qwen3.8-27B-EQD6 --context 16384` | `Franjarjar/Qwen3.6-35B-A3B-EQ4DHB` |
+| 48 GB | `unsloth/Qwen3.8-27B-GGUF:Q8_0 --context 16384` | `Franjarjar/Qwen3.6-35B-A3B-EQ6H` |
+| 64 GB | `Jundot/Qwen3.8-Flash-Next-oQ4e-mtp` (125B-A6B; 106 GB on the SSD, the experts that do not fit memory read from it) | `unsloth/Qwen3.8-27B-GGUF:Q8_0`, `mlx-community/Qwen3.6-35B-A3B-8bit` |
+| 96 GB | `Franjarjar/Qwen3.8-Flash-Next-EQ-MIX408` (its experts in memory) | the same |
+| 128 GB and more | `Franjarjar/Qwen3.8-Flash-Next-EQ-FNX4H` | the same |
 
-8-bit files come first, 6-bit next and 4-bit only when memory forces it; at one width a GGUF file with an MTP head (faster decoding, the same replies) comes before an MLX file without one. The table is for Espetero's defaults (a KV cache for 2 x 32K tokens at least); `--context` changes it, and `--ram-gb N` shows another Mac.
+8-bit files come first, 6-bit next and 4-bit only when memory forces it; at one width a GGUF file with an MTP head (faster decoding, the same replies) comes first, then an EQ file ([EQ formats](#eq-formats): lower KLD and faster decoding than the MLX and GGUF files of its width), then the others. EQ files are text only: under an EQ pick `recommend` names the model's best file with images (`with images: mlx-community/Qwen3.5-9B-4bit`). The table is for Espetero's defaults (a KV cache for 2 x 32K tokens at least); `--context` changes it, and `--ram-gb N` shows another Mac.
 
 ### Models on this Mac
 

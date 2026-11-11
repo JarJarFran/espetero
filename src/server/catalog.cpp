@@ -3,7 +3,7 @@
 
 // Which models fit this Mac (models.h): a curated table of public
 // repositories of the families Espetero runs, with their sizes on the Hub
-// (2026-10-09), and the best file of each model that fits.
+// (2026-10-09; EQ files 2026-11-05), and the best file of each model that fits.
 //
 // Models are ranked by quality, the newest generation and the largest first:
 // Qwen3.8-Flash-Next (125B-A6B; only where its experts mostly fit in memory,
@@ -13,7 +13,11 @@
 // only when memory forces it); at one width a GGUF file with an MTP head
 // (faster decoding, the same replies) comes before an MLX file without one,
 // even at a shorter context (16384 rather than the plan's),
-// except for the MoE, whose MLX files are the measured ones. Older models of
+// except for the MoE, whose MLX files are the measured ones. EQ files
+// (Espetero's own format, Franjarjar/*: lower KLD and faster decoding than
+// the MLX and GGUF files of their width, README "EQ formats") come first at
+// their width after the MTP rule; they are text only, so a pick without
+// vision names the best file with it too. Older models of
 // the same size (Qwen3.5-27B, Qwen3.6-27B, Qwen3.5-35B-A3B) are left out, and
 // so are files the engine does not read (mxfp4/nvfp4, IQ1-IQ3 GGUF) and models
 // it refuses (Qwen3.5-122B-A10B and 397B-A17B: GQA group 16).
@@ -87,6 +91,34 @@ CatalogEntry mlx(const Base& b, const std::string& id, int bits, double gb, bool
   return e;
 }
 
+// An EQ repository (espetero quantize): `gb` of safetensors, held as stored;
+// text only (no vision tower); its MTP head inside when `mtp`.
+CatalogEntry eq(const Base& b, const std::string& id, int bits, const std::string& quant, double gb, bool mtp = false) {
+  CatalogEntry e = mlx(b, id, bits, gb, mtp);
+  Footprint& f = e.footprint;
+  f.format = "EQ";
+  f.quant = quant;
+  f.has_vision = false;
+  f.what = "EQ " + quant;
+  return e;
+}
+
+// A Flash-Next EQ repository: its routed experts load resident (an EQ
+// expert format has no streamed form), the n-gram table stays on the SSD;
+// `mtp_gb`: the file's own mtp.* head (0: none).
+CatalogEntry eq_flash(const std::string& id, const std::string& quant, double resident_gb, double mtp_gb,
+                      double ngram_gb, double disk_gb) {
+  CatalogEntry e = eq(kFlashNext, id, 4, quant, resident_gb);
+  e.kind = "MoE 125B-A6B, experts in memory";
+  Footprint& f = e.footprint;
+  f.disk = bytes(disk_gb);
+  f.streamed = bytes(ngram_gb);
+  f.has_mtp = mtp_gb > 0;
+  f.mtp = bytes(mtp_gb);
+  f.weights = f.base + f.mtp;
+  return e;
+}
+
 // A GGUF file of a repository: the model file (`file_gb`, its MTP head
 // inside or not), the projector, and a separate MTP head file (its own
 // tensors in GPU memory: `mtp_gpu_gb`). GPU bytes from the quantization's
@@ -109,6 +141,11 @@ CatalogEntry gguf(const Base& b, const std::string& repo, const std::string& qua
 
 std::vector<CatalogEntry> build() {
   std::vector<CatalogEntry> c;
+  // Flash-Next EQ: fnx4h (routed experts 75.0 GB, the rest 5.0 GB, the MTP head with its experts
+  // 1.9 GB) and mix408 (EQ and EQV experts 48.2 GB, the rest 3.8 GB, no MTP head), all in memory; the
+  // n-gram table (32 GB) is read from the SSD. Sizes from the files' safetensors headers.
+  c.push_back(eq_flash("Franjarjar/Qwen3.8-Flash-Next-EQ-FNX4H", "fnx4h", 80.08, 1.85, 32.0, 113.95));
+  c.push_back(eq_flash("Franjarjar/Qwen3.8-Flash-Next-EQ-MIX408", "mix408", 51.99, 0, 32.0, 84.01));
   // Flash-Next oQ4e with its MTP layer: 4.9 GB stay in memory (trunk 4.0, vision 0.9), the experts
   // (69.4 GB) and the n-gram table (32 GB) are read from the SSD; recommended where at least half
   // of the experts fit in the expert cache.
@@ -127,11 +164,15 @@ std::vector<CatalogEntry> build() {
   c.push_back(gguf(k27B, u27, "Q8_0", 8, 29.05, 0.93, true));
   c.push_back(mlx(k27B, "mlx-community/Qwen3.8-27B-8bit", 8, 29.50));
   c.push_back(gguf(k27B, u27, "UD-Q6_K", 6, 21.98, 0.93, false, 1.37, 0.35));
+  c.push_back(eq(k27B, "Franjarjar/Qwen3.8-27B-EQD6", 6, "eqd6-27b", 21.59));
   c.push_back(mlx(k27B, "lmstudio-community/Qwen3.8-27B-MLX-6bit", 6, 22.78));
   c.push_back(gguf(k27B, u27, "UD-Q4_K_XL", 4, 17.56, 0.93, false, 1.37, 0.35));
   c.push_back(mlx(k27B, "mlx-community/Qwen3.8-27B-4bit", 4, 16.05));
-  // Qwen3.6-35B-A3B
+  // Qwen3.6-35B-A3B: the EQ files hold their MTP heads.
   const std::string u35 = "unsloth/Qwen3.6-35B-A3B-GGUF";
+  c.push_back(eq(k35B, "Franjarjar/Qwen3.6-35B-A3B-EQ6H", 6, "EQ6H", 29.57, true));
+  c.push_back(eq(k35B, "Franjarjar/Qwen3.6-35B-A3B-EQ4DHB", 4, "EQ4DHB", 22.99, true));
+  c.push_back(eq(k35B, "Franjarjar/Qwen3.6-35B-A3B-EQ3DHB", 4, "EQ3DHB", 19.37, true));
   c.push_back(mlx(k35B, "mlx-community/Qwen3.6-35B-A3B-8bit", 8, 37.72));
   c.push_back(gguf(k35B, u35, "Q8_0", 8, 36.90, 0.90, false));
   c.push_back(mlx(k35B, "mlx-community/Qwen3.6-35B-A3B-6bit", 6, 29.06));
@@ -151,9 +192,16 @@ std::vector<CatalogEntry> build() {
     const std::string m = std::string("mlx-community/Qwen3.5-") + s.size;
     c.push_back(gguf(*s.b, u, "Q8_0", 8, s.q8, s.mmproj, true));
     c.push_back(mlx(*s.b, m + "-8bit", 8, s.m8));
+    // Qwen3.5-9B's EQ files: eqd6 at 6 bits; eqd5, eqd4l and eqd4m at 4, so that where 6-bit files do
+    // not fit the 4-bit MTP file still comes first (16 GB).
+    const bool eq9 = s.b == &k9B;
     c.push_back(gguf(*s.b, u, "Q6_K", 6, s.q6, s.mmproj, true));
+    if (eq9) c.push_back(eq(k9B, "Franjarjar/Qwen3.5-9B-EQD6", 6, "eqd6", 7.46));
     c.push_back(mlx(*s.b, m + "-6bit", 6, s.m6));
     c.push_back(gguf(*s.b, u, "Q4_K_M", 4, s.q4, s.mmproj, true));
+    if (eq9) c.push_back(eq(k9B, "Franjarjar/Qwen3.5-9B-EQD5", 4, "eqd5", 6.74));
+    if (eq9) c.push_back(eq(k9B, "Franjarjar/Qwen3.5-9B-EQD4L", 4, "eqd4l", 5.96));
+    if (eq9) c.push_back(eq(k9B, "Franjarjar/Qwen3.5-9B-EQD4M", 4, "eqd4m", 5.65));
     c.push_back(mlx(*s.b, m + "-4bit", 4, s.m4));
   }
   return c;
@@ -240,6 +288,14 @@ std::vector<Recommendation> recommend(const Mac& mac, const Plan& plan,
         for (size_t k = i; k < j && !out.back().full_context; ++k)
           if (cat[k].bits == out.back().entry->bits && !cat[k].footprint.has_mtp && check(cat[k], plan.max_ctx).fits)
             out.back().full_context = &cat[k];
+      // A text-only pick (EQ): the best file of the model with vision that fits at the plan's context.
+      if (done && plan.vision && !out.back().entry->footprint.has_vision)
+        for (int bits : {8, 6, 4})
+          for (bool mtp : {true, false})
+            for (size_t k = i; k < j && !out.back().with_vision; ++k)
+              if (cat[k].bits == bits && cat[k].footprint.has_mtp == mtp && cat[k].footprint.has_vision &&
+                  check(cat[k], plan.max_ctx).fits)
+                out.back().with_vision = &cat[k];
       // Other files of the model already downloaded that fit too.
       if (done)
         for (size_t k = i; k < j; ++k)
@@ -271,6 +327,7 @@ std::string recommendations_text(const Mac& mac, const std::vector<Recommendatio
     const std::string arg = r.entry->id + (r.context ? " --context " + std::to_string(r.context) : "");
     std::string what = r.entry->model;
     if (r.entry->model != last || !all) what += ", " + r.entry->kind;
+    if (!r.entry->footprint.has_vision) what += ", text only";
     if (r.entry->experts)
       what += r.cache >= r.entry->experts ? " (all its experts fit in memory)"
                                           : " (" + gb(r.cache) + " of its " + gb(r.entry->experts) + " of experts cached)";
@@ -284,8 +341,13 @@ std::string recommendations_text(const Mac& mac, const std::vector<Recommendatio
     if (r.full_context)
       out += "  " + std::string(w, ' ') + "  without MTP, at the full context: " + full +
              (full_cached ? " (downloaded)" : "") + "\n";
+    if (r.with_vision) {
+      const bool v_cached = std::find(r.also.begin(), r.also.end(), r.with_vision->id) != r.also.end();
+      out += "  " + std::string(w, ' ') + "  with images: " + r.with_vision->id + (v_cached ? " (downloaded)" : "") + "\n";
+    }
     for (const std::string& id : r.also)
-      if (id != full) out += "  " + std::string(w, ' ') + "  also downloaded: " + id + "\n";
+      if (id != full && (!r.with_vision || id != r.with_vision->id))
+        out += "  " + std::string(w, ' ') + "  also downloaded: " + id + "\n";
   }
   out += "\n";
   if (any_cached) out += "* in the Hugging Face cache already.\n";

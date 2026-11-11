@@ -9,6 +9,11 @@ an Apple GPU reads a weight matrix. `espetero quantize` writes it
 On Qwen3.6-35B-A3B, Qwen3.5-9B, Qwen3.8-27B and Spark-X2.6-4B it gives lower
 KL divergence to BF16 than the GGUF and MLX files of the same size, and on
 the mixture-of-experts model it also decodes faster (README, "EQ formats").
+The README's files are on Hugging Face (`Franjarjar/*`, text only), and
+`espetero recommend` proposes them where they fit. Qwen3.8-Flash-Next EQ
+files load their routed experts resident (an EQ expert format has no
+streamed form; only the n-gram table stays on the SSD), so they need the
+memory of their experts: fnx4h ~89 GB, mix408 ~59 GB at the default plan.
 
 ## Why another format
 

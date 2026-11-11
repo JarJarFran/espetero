@@ -230,6 +230,8 @@ struct Recommendation {
   std::vector<std::string> also;  // other files of the model in the cache that fit too
   // An MTP pick at a shorter --context: the same width without MTP that fits the plan's.
   const CatalogEntry* full_context = nullptr;
+  // A text-only pick (EQ) while the plan has vision: the model's best file with a vision tower that fits.
+  const CatalogEntry* with_vision = nullptr;
 };
 
 // The best file of each catalog model that fits `mac` with `plan`, best model
