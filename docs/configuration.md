@@ -216,6 +216,23 @@ harness, with the address the server listens on. The default is `deepseek`
 `claude-code` (`ANTHROPIC_BASE_URL`), `codex` (`wire_api = "responses"`) and
 `opencode` (`baseURL` with `/v1`) are the other choices, and `none` prints
 nothing. It only prints: the harness's own config is still written by hand.
+`espetero harness --model ORG/NAME` runs the harness too: the same server,
+then, once the model is ready, deepseek-harness's `dsh web` with
+`DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY` set (`--harness claude-code`:
+`claude` with `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`
+and `ANTHROPIC_DEFAULT_HAIKU_MODEL`). `-- CMD ARGS...` after the options
+replaces the command line, e.g. `-- dsh --profile tui` or, from a checkout,
+`-- pnpm -C ~/deepseek-harness dsh web`; a command that is not on `PATH` is
+refused before the model loads. The harness gets the terminal: Ctrl-C reaches
+it and not the server, the server's log goes to `--harness-log FILE`
+(default `~/Library/Logs/espetero-harness.log`) while it runs, and the server
+stops when it exits, with its exit code (a SIGTERM to Espetero stops both).
+The key is `--api-key` when set, else any value. A `baseURL` in a dsh
+profile's own config (`~/.dsh/profiles/NAME/cordis.patch.yml`) wins over
+`DEEPSEEK_BASE_URL` (dsh 0.2.1): Espetero warns at start when one names
+another address; serve at that address or remove the line. Checked with
+dsh 0.2.1-rc.5 (`--profile headless` with a file-writing tool call, and
+`web`) on Qwen3.6-35B-A3B 4-bit.
 Chat requests take DeepSeek's fields: `thinking` `{"type": "enabled" |
 "disabled"}`, `reasoning_effort` (`low`, `medium`, `high` = `max` = `xhigh`
 for templates that take one), and content parts that name an upload

@@ -4,16 +4,20 @@
 // espetero — native Metal inference engine for Apple silicon.
 //
 //   espetero serve  --model PATH [--port 8080] ...   OpenAI-compatible server + decisions + batches
+//   espetero harness --model PATH [-- CMD ARGS...]   the server, then an agent harness pointed at it
 //   espetero chat   --model PATH                     interactive chat in the terminal
 //   espetero batch  --model PATH --input in.jsonl --output out.jsonl
 //   espetero info   --model PATH
 //
 // PATH is an MLX directory, a .gguf file or a Hugging Face repo id
 // (ORG/NAME, ORG/NAME:QUANT for GGUF repositories; hub.h).
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -26,6 +30,7 @@
 #include <iostream>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -45,6 +50,8 @@
 #include "service.h"
 #include "version.h"
 #include "../util/paths.h"
+
+extern char** environ;
 
 using namespace espetero;
 
@@ -111,7 +118,10 @@ void usage() {
                "                                            mlx-community/Qwen3.8-27B-4bit, or a GGUF repository and its\n"
                "                                            quantization: unsloth/Qwen3.8-27B-GGUF:UD-Q6_K; a model\n"
                "                                            that cannot fit this Mac is refused before its download\n"
-               "  then open http://127.0.0.1:8080 in a browser for the built-in chat (--no-webui turns it off)\n\n"
+               "  then open http://127.0.0.1:8080 in a browser for the built-in chat (--no-webui turns it off)\n"
+               "  espetero harness --model ORG/NAME         the same server, then deepseek-harness (dsh web) pointed at it;\n"
+               "                                            --harness claude-code runs claude, -- CMD ARGS... another\n"
+               "                                            command line (the server stops when it exits)\n\n"
                "models:\n"
                "  espetero recommend                        the models that fit this Mac, best first, and the --model to pass\n"
                "  espetero pull ORG/NAME[:QUANT]            download one into the Hugging Face cache\n"
@@ -267,7 +277,10 @@ void usage_all() {
                "                        only answers requests addressed to localhost, 127.0.0.1, [::1] or --host, and\n"
                "                        refuses requests from web pages of other origins (DNS rebinding, cross-site requests)\n"
                "  --harness NAME        print the client setup for an agent harness at start: deepseek (deepseek-harness,\n"
-               "                        the default: Messages and Files), claude-code, codex, opencode, or none\n"
+               "                        the default: chat completions and Files), claude-code, codex, opencode, or none\n"
+               "                        (espetero harness: deepseek or claude-code, the one it runs once the model is\n"
+               "                        ready; -- CMD ARGS... replaces its command line, --harness-log FILE takes the\n"
+               "                        server's log meanwhile, default ~/Library/Logs/espetero-harness.log)\n"
                "  --cors                allow cross-origin requests (web pages of any origin)\n"
                "  --no-webui            no chat page at / and /chat (GET / answers a line of text instead)\n"
                "  --data-dir DIR        Batch API storage (default ~/.cache/espetero/batches)\n"
@@ -879,6 +892,134 @@ void print_harness(const std::string& harness, const std::string& base, bool key
   }
 }
 
+// espetero harness: the server, then an agent harness started once the model
+// is ready, with the environment that points it here. The harness owns the
+// terminal (Ctrl-C reaches it, not the server) and the server's log goes to a
+// file meanwhile; the server stops when the harness exits, with its exit code.
+struct HarnessRun {
+  std::string name;               // deepseek or claude-code
+  std::vector<std::string> argv;  // its command line (default: dsh web, claude)
+  std::string log;                // the server's stderr while it runs
+};
+
+bool on_path(const std::string& cmd) {
+  if (cmd.find('/') != std::string::npos) return ::access(cmd.c_str(), X_OK) == 0;
+  const char* path = std::getenv("PATH");
+  std::stringstream ss(path ? path : "/usr/bin:/bin");
+  for (std::string dir; std::getline(ss, dir, ':');)
+    if (!dir.empty() && ::access((dir + "/" + cmd).c_str(), X_OK) == 0) return true;
+  return false;
+}
+
+// Checked before the model loads: a missing harness fails at once, not after a
+// load of minutes.
+HarnessRun harness_run(const Args& a, std::vector<std::string> argv) {
+  HarnessRun h;
+  h.name = a.get("harness", "deepseek");
+  if (h.name != "deepseek" && h.name != "claude-code")
+    config_error("espetero harness runs deepseek (deepseek-harness) or claude-code; codex and opencode take their "
+                 "setup in their own config files: use espetero serve --harness " + h.name);
+  if (argv.empty()) argv = h.name == "deepseek" ? std::vector<std::string>{"dsh", "web"} : std::vector<std::string>{"claude"};
+  if (!on_path(argv[0])) {
+    if (h.name == "deepseek" && argv[0] == "dsh")
+      config_error("dsh (deepseek-harness) is not on PATH: npm install -g @deepseek-ai/dsh, or give its command line "
+                   "after --, e.g. espetero harness --model ORG/NAME -- pnpm -C ~/deepseek-harness dsh web");
+    config_error(argv[0] + " is not on PATH" +
+                 (argv[0] == "claude" ? std::string(" (Claude Code: npm install -g @anthropic-ai/claude-code)") : ""));
+  }
+  h.argv = std::move(argv);
+  h.log = a.get("harness-log", paths::home() + "/Library/Logs/espetero-harness.log");
+  return h;
+}
+
+// The setup print_harness prints, as the harness's environment.
+std::vector<std::pair<std::string, std::string>> harness_env(const std::string& name, const std::string& base,
+                                                             const std::string& api_key) {
+  const std::string key = api_key.empty() ? "espetero" : api_key;  // without --api-key any value does
+  if (name == "deepseek") return {{"DEEPSEEK_BASE_URL", base + "/v1"}, {"DEEPSEEK_API_KEY", key}};
+  return {{"ANTHROPIC_BASE_URL", base}, {"ANTHROPIC_AUTH_TOKEN", key}, {"ANTHROPIC_MODEL", "local"},
+          {"ANTHROPIC_DEFAULT_HAIKU_MODEL", "local"}};
+}
+
+// The address clients reach a listener at (a wildcard bind answers on loopback).
+std::string client_base(const std::string& bind_host, int port) {
+  const std::string host = bind_host == "0.0.0.0" || bind_host == "::" ? "127.0.0.1" : bind_host;
+  return "http://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" + std::to_string(port);
+}
+
+// Starts the harness with the terminal's stdin, stdout and `err` as its stderr,
+// its signals at their defaults and no other descriptor of the server (its
+// listening socket, the model's files). Returns the pid, or throws.
+pid_t spawn_harness(const HarnessRun& h, const std::vector<std::pair<std::string, std::string>>& env, int err) {
+  std::vector<std::string> envs;
+  for (char** e = environ; *e; ++e) {
+    const std::string kv = *e;
+    bool replaced = false;
+    for (const auto& [k, v] : env) replaced |= kv.rfind(k + "=", 0) == 0;
+    if (!replaced) envs.push_back(kv);
+  }
+  for (const auto& [k, v] : env) envs.push_back(k + "=" + v);
+  std::vector<char*> envp, args;
+  for (std::string& e : envs) envp.push_back(e.data());
+  envp.push_back(nullptr);
+  for (const std::string& x : h.argv) args.push_back(const_cast<char*>(x.c_str()));
+  args.push_back(nullptr);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addinherit_np(&fa, 0);
+  posix_spawn_file_actions_addinherit_np(&fa, 1);
+  posix_spawn_file_actions_adddup2(&fa, err, 2);
+  posix_spawnattr_t at;
+  posix_spawnattr_init(&at);
+  posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+  sigset_t def, none;
+  sigemptyset(&def);
+  for (int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE}) sigaddset(&def, sig);
+  sigemptyset(&none);
+  posix_spawnattr_setsigdefault(&at, &def);
+  posix_spawnattr_setsigmask(&at, &none);
+  pid_t pid = 0;
+  const int rc = ::posix_spawnp(&pid, h.argv[0].c_str(), &fa, &at, args.data(), envp.data());
+  posix_spawn_file_actions_destroy(&fa);
+  posix_spawnattr_destroy(&at);
+  if (rc != 0) throw std::runtime_error("cannot run " + h.argv[0] + ": " + std::strerror(rc));
+  return pid;
+}
+
+// deepseek-harness takes a baseURL in a profile's own config before
+// $DEEPSEEK_BASE_URL (dsh 0.2.1), so a profile that names another address
+// never reaches this server: say which, before the harness starts.
+void warn_dsh_profiles(const std::string& base) {
+  const std::string dir = paths::home() + "/.dsh/profiles";
+  DIR* d = ::opendir(dir.c_str());
+  if (!d) return;
+  while (dirent* e = ::readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    const std::string file = dir + "/" + e->d_name + "/cordis.patch.yml";
+    std::ifstream in(file);
+    for (std::string line; std::getline(in, line);) {
+      const size_t k = line.find("baseURL:");
+      if (k == std::string::npos || line.find_first_not_of(" \t") != k) continue;
+      std::string url = line.substr(k + 8);
+      url.erase(0, url.find_first_not_of(" \t\"'"));
+      url.erase(url.find_last_not_of(" \t\"'/\r") + 1);
+      if (url.empty() || url == base || url == base + "/v1") continue;
+      std::fprintf(stderr,
+                   "[espetero] warning: dsh profile %s sets baseURL %s, which wins over DEEPSEEK_BASE_URL (%s/v1): "
+                   "that profile's requests go there, not here; serve at that address (--port, --host) or remove "
+                   "the line from %s\n",
+                   e->d_name, url.c_str(), base.c_str(), file.c_str());
+    }
+  }
+  ::closedir(d);
+}
+
+std::string shell_line(const std::vector<std::string>& argv) {
+  std::string line;
+  for (const std::string& x : argv) line += (line.empty() ? "" : " ") + x;
+  return line;
+}
+
 void open_port(Listener& L, const Args& a) {
   http::Options& ho = L.opts;
   ho.host = a.get("host", "127.0.0.1");
@@ -903,12 +1044,7 @@ void open_port(Listener& L, const Args& a) {
   L.thread = std::thread([&L] { L.server->run(); });
   std::fprintf(stderr, "[espetero] listening on http://%s:%d (requests get 503 until the model is ready)\n",
                ho.host.find(':') != std::string::npos ? ("[" + ho.host + "]").c_str() : ho.host.c_str(), L.server->port());
-  if (harness != "none") {
-    const std::string host = ho.host == "0.0.0.0" || ho.host == "::" ? "127.0.0.1" : ho.host;
-    print_harness(harness, "http://" + (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" +
-                               std::to_string(L.server->port()),
-                  !ho.api_key.empty());
-  }
+  if (harness != "none" && a.cmd != "harness") print_harness(harness, client_base(ho.host, L.server->port()), !ho.api_key.empty());
   if (ho.api_key.empty() && !http::is_loopback_host(ho.host))
     std::fprintf(stderr,
                  "[espetero] warning: listening on %s without --api-key: any client that can reach this port can use "
@@ -921,7 +1057,7 @@ void open_port(Listener& L, const Args& a) {
                  "the server\n");
 }
 
-int cmd_serve(const Args& a, Listener& L) {
+int cmd_serve(const Args& a, Listener& L, const HarnessRun* h = nullptr) {
   EngineOptions o = engine_options(a);
   std::fprintf(stderr, "[espetero] loading %s ...\n", o.model_path.c_str());
   Engine engine(o);
@@ -940,11 +1076,18 @@ int cmd_serve(const Args& a, Listener& L) {
   install_routes(server, engine, &batches, &g_config);
   if (::pipe(g_stop_pipe) != 0) throw std::runtime_error("cannot create the shutdown pipe");
   ::fcntl(g_stop_pipe[1], F_SETFL, O_NONBLOCK);
+  std::mutex child_mu;  // the harness's pid until it is reaped (no signal to a reused pid)
+  pid_t child = -1;
+  int harness_code = 0;
   std::thread watcher([&] {
     char c = 0;
     while (::read(g_stop_pipe[0], &c, 1) < 0 && errno == EINTR) {
     }
     if (c != 's') return;  // the server stopped on its own
+    {
+      std::lock_guard<std::mutex> lk(child_mu);
+      if (child > 0) ::kill(child, SIGTERM);  // a signal to the server stops the harness too
+    }
     std::fprintf(stderr, "[espetero] stopping: queued and running requests end after the current pass "
                          "(a second signal exits at once)\n");
     server.stop();
@@ -965,9 +1108,62 @@ int cmd_serve(const Args& a, Listener& L) {
   std::fprintf(stderr, "[espetero] ready: http://%s:%d\n",
                L.opts.host.find(':') != std::string::npos ? ("[" + L.opts.host + "]").c_str() : L.opts.host.c_str(),
                server.port());
+  std::thread waiter;
+  struct JoinWaiter {  // the harness has exited once this returns
+    std::thread& t;
+    ~JoinWaiter() {
+      if (t.joinable()) t.join();
+    }
+  } join_waiter{waiter};
+  if (h) {
+    const std::string base = client_base(L.opts.host, server.port());
+    if (h->name == "deepseek") warn_dsh_profiles(base);
+    const int tty = ::fcntl(2, F_DUPFD_CLOEXEC, 3);  // the terminal's stderr, for the harness and after it
+    const int logfd = ::open(h->log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    std::fprintf(stderr, "[espetero] harness %s: %s%s%s\n", h->name.c_str(), shell_line(h->argv).c_str(),
+                 logfd >= 0 ? "; the server's log goes to " : "", logfd >= 0 ? h->log.c_str() : "");
+    std::fflush(stderr);
+    if (logfd >= 0) {
+      ::dup2(logfd, 2);
+      ::close(logfd);
+    }
+    pid_t pid = -1;
+    try {
+      pid = spawn_harness(*h, harness_env(h->name, base, L.opts.api_key), tty);
+    } catch (...) {
+      ::dup2(tty, 2);  // the error reaches the terminal, not the log
+      ::close(tty);
+      throw;
+    }
+    {
+      std::lock_guard<std::mutex> lk(child_mu);
+      child = pid;
+    }
+    std::signal(SIGINT, SIG_IGN);  // Ctrl-C is the harness's; it exits, then the server stops
+    waiter = std::thread([&, pid, tty] {
+      siginfo_t info{};
+      while (::waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) < 0 && errno == EINTR) {
+      }
+      int st = 0;
+      {
+        std::lock_guard<std::mutex> lk(child_mu);
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        child = -1;
+      }
+      harness_code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+      std::fflush(stderr);
+      ::dup2(tty, 2);
+      ::close(tty);
+      std::fprintf(stderr, "[espetero] harness exited (%d)\n", harness_code);
+      const char c = 's';
+      (void)!::write(g_stop_pipe[1], &c, 1);
+    });
+  }
   L.thread.join();  // run() returns once the watcher stopped the server
+  if (waiter.joinable()) waiter.join();
   std::fprintf(stderr, "[espetero] stopped\n");
-  return 0;
+  return harness_code;
 }
 
 int cmd_batch(const Args& a) {
@@ -1147,6 +1343,15 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+  // espetero harness ... -- CMD ARGS...: the harness's own command line.
+  std::vector<std::string> harness_argv;
+  if (argc > 1 && std::strcmp(argv[1], "harness") == 0)
+    for (int i = 2; i < argc; ++i)
+      if (std::strcmp(argv[i], "--") == 0) {
+        harness_argv.assign(argv + i + 1, argv + argc);
+        argc = i;
+        break;
+      }
   Args cli = parse(argc, argv);
   if (cli.has("version") || cli.cmd == "--version" || cli.cmd == "version") {
     std::printf("%s %s\n", kProduct, kVersion);
@@ -1174,11 +1379,13 @@ int main(int argc, char** argv) {
       if (a.cmd == "rm") return cmd_rm(a);
       return cmd_list(a);
     }
-    if (cli.cmd == "serve" || cli.cmd == "chat" || cli.cmd == "batch" || cli.cmd == "info") {
+    if (cli.cmd == "serve" || cli.cmd == "harness" || cli.cmd == "chat" || cli.cmd == "batch" || cli.cmd == "info") {
       Resolved r = resolve_settings(cli);
       Args& a = r.args;
       Listener listener;  // serve's port, open before the model is downloaded or loaded
-      if (a.cmd == "serve" && !cli.has("print-config")) {
+      HarnessRun harness;
+      if (a.cmd == "harness") harness = harness_run(a, harness_argv);
+      if ((a.cmd == "serve" || a.cmd == "harness") && !cli.has("print-config")) {
         (void)engine_options(a);  // invalid options exit here, before a server thread runs
         open_port(listener, a);
       }
@@ -1191,6 +1398,7 @@ int main(int argc, char** argv) {
       }
       check_memory(a, repo);
       if (a.cmd == "serve") return cmd_serve(a, listener);
+      if (a.cmd == "harness") return cmd_serve(a, listener, &harness);
       if (a.cmd == "chat") return cmd_chat(a);
       if (a.cmd == "batch") return cmd_batch(a);
       if (a.cmd == "info") return cmd_info(a);
