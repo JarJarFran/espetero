@@ -85,6 +85,13 @@ struct Gguf {
     }
     return *this;
   }
+  Gguf& nested(const std::string& k, int depth) {  // arrays of arrays, `depth` deep, innermost empty
+    key(k, 9);
+    for (int i = 1; i < depth; ++i) u32(9), u64(1);
+    u32(5);
+    u64(0);
+    return *this;
+  }
   std::string file(const std::string& name) const {
     std::string out = "GGUF";
     const uint32_t version = 3;
@@ -170,6 +177,10 @@ static void test_family() {
     write(cut, b.substr(0, b.size() - 3));
   }
   CHECK(contains(error_of(cut), "truncated"));
+  // Nested arrays: a few levels are skipped; a deep chain is refused, not a stack overflow.
+  CHECK(error_of(Gguf().nested("x.nested", 8).s("general.architecture", "qwen35").file("nest8.gguf")).empty());
+  CHECK(contains(error_of(Gguf().nested("x.nested", 2000000).s("general.architecture", "qwen35").file("nestdeep.gguf")),
+                 "nested too deeply"));
 }
 
 static bool near(double a, double b) { return std::fabs(a - b) < 1e-12; }
