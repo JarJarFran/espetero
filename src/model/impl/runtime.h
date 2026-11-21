@@ -492,7 +492,7 @@ class Enc {
     // dispatch runs and is waited for alone: the last line names a hung kernel).
     static const bool pipe_log = env_on("ESPETERO_PIPE_LOG");
     if (pipe_log) std::fprintf(stderr, "[pipe] %s\n", name.c_str());
-    [e setComputePipelineState:rt.kernel(name, fc)];
+    use(rt.kernel(name, fc));
     if (rt.profile) cur = name;
     if (trace_) cur_name_ = name;
     if (rt.fcheck.opt.on) last_pipe_ = name, last_fc_ = fc;
@@ -520,7 +520,7 @@ class Enc {
       wr(b, off, hi);
       threads(MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     }
-    [e setComputePipelineState:rt.kernel("finite_check")];
+    use(rt.kernel("finite_check"));
     if (rt.profile) cur = "finite_check";
     set(28, b, off);
     set(29, f.recs, size_t(ri) * sizeof(FiniteRec));
@@ -530,7 +530,7 @@ class Enc {
     const size_t n = size_t(rows) * size_t(cols);
     groups(MTLSizeMake(std::min<size_t>((n + 1023) / 1024, 512), 1, 1), MTLSizeMake(256, 1, 1));
     // the encoder as it was: the same pipeline for code that dispatches again without pipe()
-    if (!lp.empty()) [e setComputePipelineState:rt.kernel(lp, lfc)];
+    if (!lp.empty()) use(rt.kernel(lp, lfc));
     last_pipe_ = lp, last_fc_ = lfc;
     if (rt.profile) cur = saved;
   }
@@ -553,12 +553,14 @@ class Enc {
 
   void groups(MTLSize grid, MTLSize tg) {
     if (grid.width * grid.height * grid.depth == 0) return drop();
+    check_tg(tg);
     hazards();
     [e dispatchThreadgroups:grid threadsPerThreadgroup:tg];
     done();
   }
   void threads(MTLSize grid, MTLSize tg) {
     if (grid.width * grid.height * grid.depth == 0) return drop();
+    check_tg(tg);
     hazards();
     [e dispatchThreads:grid threadsPerThreadgroup:tg];
     done();
@@ -566,6 +568,7 @@ class Enc {
   // Threadgroup counts written by an earlier dispatch (MTLDispatchThreadgroupsIndirectArguments at `off`).
   void groups_indirect(id<MTLBuffer> args, size_t off, MTLSize tg) {
     rd(args, off, off + 12);
+    check_tg(tg);
     hazards();
     [e dispatchThreadgroupsWithIndirectBuffer:args indirectBufferOffset:off threadsPerThreadgroup:tg];
     done();
@@ -721,6 +724,29 @@ class Enc {
  private:
   std::vector<Span> reads_, writes_, since_r_, since_w_;
   std::vector<id<MTLCommandBuffer>> submitted_;
+  // The bound pipeline and its threadgroup limit: a dispatch over the limit
+  // computes garbage without an error (docs/kernel-guidelines.md, moe_route8),
+  // so every dispatch through groups()/threads() is checked against it.
+  __unsafe_unretained id<MTLComputePipelineState> pso_ = nil;  // owned by rt.pso
+  NSUInteger max_tg_ = 0;
+  void use(id<MTLComputePipelineState> p) {
+    [e setComputePipelineState:p];
+    pso_ = p;
+    max_tg_ = [p maxTotalThreadsPerThreadgroup];
+  }
+  void check_tg(MTLSize tg) const {
+    if (pso_ && tg.width * tg.height * tg.depth > max_tg_) fail_tg(tg);
+  }
+  [[noreturn]] void fail_tg(MTLSize tg) const {
+    std::string name = "?";
+    {
+      std::lock_guard<std::mutex> lk(rt.pso_mu);
+      for (const auto& [k, p] : rt.pso)
+        if (p == pso_) name = k;
+    }
+    fail("kernel " + name + ": threadgroup " + std::to_string(tg.width) + "x" + std::to_string(tg.height) + "x" +
+         std::to_string(tg.depth) + " is over the pipeline's limit of " + std::to_string(max_tg_) + " threads");
+  }
   bool trace_ = env_on("ESPETERO_TRACE_BARRIERS");
   std::string cur_name_;
   std::string last_pipe_;  // ESPETERO_CHECK_FINITE: restored after a check
