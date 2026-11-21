@@ -331,7 +331,7 @@ static void head_options(Engine& engine, const json::Value& body, ChatJob& job, 
   if (job.stream) invalid("head: not with stream (the response is one object)");
 }
 
-ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run) {
+ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMemo* memo) {
   if (!body.is_object()) invalid("request body must be a JSON object");
   if (!engine.chat_template()) invalid("this model has no chat template");
   ChatJob job;
@@ -571,19 +571,44 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run) {
     ids = tok.encode(text, true, plain);
   }
   GenRequest& g = job.gen;
-  fetch_remote_images(engine, urls);
+  if (memo) {  // URLs an earlier call fetched: their data URLs
+    std::vector<std::string> orig = urls;
+    for (std::string& u : urls)
+      if (auto it = memo->fetched.find(u); it != memo->fetched.end()) u = it->second;
+    fetch_remote_images(engine, urls);
+    for (size_t i = 0; i < urls.size(); ++i)
+      if (urls[i] != orig[i]) memo->fetched.emplace(orig[i], urls[i]);
+  } else {
+    fetch_remote_images(engine, urls);
+  }
+  auto memo_key = [&](size_t i) { return urls[i] + '\n' + std::to_string(detail_pixels[i]); };
+  auto memo_get = [&](size_t i) -> const PreparedImage* {
+    if (!memo) return nullptr;
+    auto it = memo->prepared.find(memo_key(i));
+    return it == memo->prepared.end() ? nullptr : &it->second;
+  };
   if (!urls.empty()) {
     // Each image's token run from its header: a prompt that cannot fit the
     // context window is refused (as generate() would) before any decoding.
     std::vector<int> runs;
-    for (size_t i = 0; i < urls.size(); ++i) runs.push_back(engine.image_tokens(urls[i], detail_pixels[i]));
+    for (size_t i = 0; i < urls.size(); ++i) {
+      const PreparedImage* done = memo_get(i);
+      runs.push_back(done ? done->tokens(engine.info().vision_merge) : engine.image_tokens(urls[i], detail_pixels[i]));
+    }
     const size_t n = engine.expanded_length(ids, runs);
     if (n >= size_t(engine.info().max_ctx))
       throw RequestError(422, "Prompt exceeds the model context window (" + std::to_string(engine.info().max_ctx) +
                                   " tokens): " + std::to_string(n) + " tokens with its images");
   }
   // Images (decoded in this thread; preprocessing is CPU work).
-  for (size_t i = 0; i < urls.size(); ++i) g.images.push_back(engine.prepare_image(urls[i], detail_pixels[i]));
+  for (size_t i = 0; i < urls.size(); ++i) {
+    if (const PreparedImage* done = memo_get(i)) {
+      g.images.push_back(*done);
+      continue;
+    }
+    g.images.push_back(engine.prepare_image(urls[i], detail_pixels[i]));
+    if (memo) memo->prepared.emplace(memo_key(i), g.images.back());
+  }
   engine.number_images(g.images);
   if (!g.images.empty()) {
     if (!marks.empty()) {  // each image's placeholder becomes its run of image tokens: shift the marks after it
