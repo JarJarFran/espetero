@@ -1209,6 +1209,7 @@ static void test_timeouts() {
   o.header_timeout_s = 1;
   o.idle_timeout_s = 1;
   o.io_timeout_s = 1;
+  o.body_timeout_s = 2;
   TestServer ts(o);
   const int port = ts.port();
   // Run the four slow cases side by side.
@@ -1248,6 +1249,20 @@ static void test_timeouts() {
     auto r = c.response(4000);
     CHECK(r && r->status == 408);
     CHECK(c.closed());
+  });
+  ts_threads.emplace_back([port] {  // body trickles (a byte every 300 ms, never a 1 s stall): the body's own deadline
+    Client c(port);
+    c.send("POST /raw HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n");
+    const auto t0 = Clock::now();
+    for (int i = 0; i < 40; ++i) {
+      c.closed(300);  // waits 300 ms, reading whatever the server answers
+      if (!c.buffered().empty()) break;
+      c.send("x");
+    }
+    const double ms = ms_since(t0);
+    auto r = c.response(4000);
+    CHECK(r && r->status == 408);
+    CHECK(ms > 1900 && ms < 4500);
   });
   ts_threads.emplace_back([port] {  // stops reading a stream: the blocked write gives up
     const int done = g.flood_done.load();
