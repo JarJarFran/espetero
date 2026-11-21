@@ -134,6 +134,19 @@ void tool_tests() {
   // An unterminated call (the reply was cut) still parses what is complete.
   before = parse_gemma_tool_calls("<|tool_call>call:f{a:1}", calls);
   check(calls.is_array() && calls.size() == 1 && args_of(calls, 0) == R"({"a":1})", "tool: no closing mark");
+  // Nesting is bounded (model output: a run of brackets must not overflow the stack).
+  before = parse_gemma_tool_calls("<|tool_call>call:f{a:" + std::string(200000, '[') + "}<tool_call|>", calls);
+  check(calls.is_array() && calls.size() == 1, "tool: deep [ nesting stops");
+  std::string deep = "<|tool_call>call:f{";
+  for (int k = 0; k < 100000; ++k) deep += "a:{";
+  before = parse_gemma_tool_calls(deep + "}<tool_call|>", calls);
+  check(calls.is_array() && calls.size() == 1, "tool: deep { nesting stops");
+  // Up to the limit it still parses.
+  std::string ok = "<|tool_call>call:f{a:" + std::string(60, '[') + "1" + std::string(60, ']') + "}<tool_call|>";
+  before = parse_gemma_tool_calls(ok, calls);
+  check(calls.is_array() && calls.size() == 1 &&
+            args_of(calls, 0) == "{\"a\":" + std::string(60, '[') + "1" + std::string(60, ']') + "}",
+        "tool: 60 levels parse");
 }
 
 }  // namespace
