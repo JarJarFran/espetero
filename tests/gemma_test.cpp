@@ -187,6 +187,17 @@ void vision_config_tests() {
     ok = false;
   }
   check(ok && v.hd == 72, "vision: validates (head dim 72)");
+  {  // wider than g4v_pool's threadgroup row (2048): refused, not a threadgroup memory overrun
+    native::VisionConfig w = v;
+    w.D = 2560, w.heads = 32;  // head dim 80, a multiple of 64 wide
+    std::string why;
+    try {
+      w.validate(2816);
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    check(why == "unsupported Gemma 4 vision width 2560 (at most 2048)", "vision: D 2560 refused: " + why);
+  }
   ok = false;
   try {
     native::vision_from_gemma(json::parse(R"({"vision_config": {"use_clipped_linears": true}})"), 2816);

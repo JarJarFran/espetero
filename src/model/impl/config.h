@@ -232,6 +232,8 @@ struct VisionConfig {
     if (gemma) {
       if (merge < 1 || tps != 1 || D % 64 || I % 8 || out != text_hidden || n_pos < 1 || hd % 4 || depth < 1)
         fail("unsupported Gemma 4 vision geometry");
+      // g4v_pool stages one row of D floats in threadgroup memory (float4 row[512]).
+      if (D > 2048) fail("unsupported Gemma 4 vision width " + std::to_string(D) + " (at most 2048)");
       return;
     }
     side = int(std::lround(std::sqrt(double(n_pos))));
