@@ -109,6 +109,15 @@ int main() {
   e = error_of(mlx_ckpt("mlx_z_f16", {8, 2}, {8, 2}, "F16"), "m.weight");
   check(has(e, ".biases (F16 [8, 2]) differ from .scales (BF16"), "mlx: biases dtype other than the scales': " + e);
 
+  // bits / group_size 0 in config.json: refused before they divide anything (they were a SIGFPE).
+  for (const char* q : {R"({"bits": 0, "group_size": 64})", R"({"bits": 4, "group_size": 0})", R"({"bits": 9, "group_size": 64})"}) {
+    const std::string cfg = std::string(R"({"model_type": "qwen3_5", "quantization": )") + q + "}";
+    e = error_of(write_ckpt(root, std::string("mlx_q") + std::to_string(checks), cfg,
+                            {{"m.weight", "U32", {8, 16}}, {"m.scales", "BF16", {8, 2}}, {"m.biases", "BF16", {8, 2}}}),
+                 "m.weight");
+    check(has(e, "m: quantization bits") && has(e, "(bits 1 to 8, group_size at least 1)"), std::string("mlx: ") + q + ": " + e);
+  }
+
   // EQ v2, 4 bits: weight [8, 64 * 4 / 32 = 8] U32 -> in 64, scales I8 [8, 4], super F16 [8, 1].
   const std::string eq = R"({"model_type": "qwen3_5", "eq_format": {"version": 2}, "quantization": {"bits": 4, "group_size": 16}})";
   auto eq_ckpt = [&](const std::string& name, std::vector<int64_t> s_shape, std::vector<int64_t> sup_shape) {

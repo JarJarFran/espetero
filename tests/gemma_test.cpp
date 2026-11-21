@@ -60,6 +60,23 @@ const char* kE4b = R"({"model_type": "gemma4", "text_config": {"model_type": "ge
 
 void config_tests() {
   {
+    // full_attention_interval divides the layer index: 0 is refused (it was a SIGFPE), 4 sets the pattern.
+    std::string why;
+    try {
+      native::config_from_mlx(json::parse(R"({"model_type": "qwen3_5", "num_hidden_layers": 8, "full_attention_interval": 0})"));
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    check(why.find("full_attention_interval 0: must be at least 1") != std::string::npos, "config: interval 0 refused: " + why);
+    try {
+      const native::Config c =
+          native::config_from_mlx(json::parse(R"({"model_type": "qwen3_5", "num_hidden_layers": 8, "full_attention_interval": 4})"));
+      check(c.n_full == 2 && c.n_linear == 6, "config: interval 4");
+    } catch (const std::exception& e) {
+      check(false, std::string("config: interval 4: ") + e.what());
+    }
+  }
+  {
     const native::Config c = native::config_from_gemma(json::parse(kDense));
     check(c.gemma && c.D == 5376 && c.I == 21504 && c.L == 6 && c.H == 32, "dense: sizes");
     check(c.Hkv == 16 && c.Hkv_g == 4 && c.HD == 256 && c.HDg == 512 && c.k_eq_v, "dense: heads");

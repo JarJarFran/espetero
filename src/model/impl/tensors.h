@@ -125,6 +125,7 @@ class SafetensorsSource : public WeightSource {
                " (this build reads version 2, lane sub-blocks): convert the checkpoint again with espetero quantize");
         auto ov = overrides_.find(base);
         const int bits = ov != overrides_.end() ? ov->second.first : default_bits_;
+        check_quant(base, bits, 16);
         if (e.shape.size() != 2 && e.shape.size() != 3) fail(base + ": unexpected EQ rank");
         int64_t rows = 1;
         for (size_t i = 0; i + 1 < e.shape.size(); ++i) rows *= e.shape[i];
@@ -157,6 +158,7 @@ class SafetensorsSource : public WeightSource {
       auto ov = overrides_.find(base);
       const int bits = ov != overrides_.end() ? ov->second.first : default_bits_;
       const int group = ov != overrides_.end() ? ov->second.second : default_group_;
+      check_quant(base, bits, group);
       // Rank 2, or rank 3 for stacked experts ([E, out, in] read as [E * out, in]).
       if (e.shape.size() != 2 && e.shape.size() != 3) fail(base + ": unexpected quantized rank");
       int64_t rows = 1;
@@ -229,6 +231,13 @@ class SafetensorsSource : public WeightSource {
     int file = 0;
   };
 
+  // The config's quantization of a matrix, before its values divide anything:
+  // bits 1-8 and a positive group (the loader and the kernels check which ones they run).
+  static void check_quant(const std::string& base, int bits, int group) {
+    if (bits < 1 || bits > 8 || group < 1)
+      fail(base + ": quantization bits " + std::to_string(bits) + ", group_size " + std::to_string(group) +
+           " in config.json (bits 1 to 8, group_size at least 1)");
+  }
   // Rows of a [..., cols] shape (the product of its leading dimensions; -1: rank 0).
   static int64_t lead_rows(const std::vector<int64_t>& shape) {
     if (shape.empty()) return -1;
