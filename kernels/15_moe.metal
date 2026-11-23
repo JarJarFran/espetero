@@ -1225,7 +1225,7 @@ kernel void moe_gemv8(
       float u = 0.0f;
       UNROLL for (int k = 0; k < KS; ++k) u += part[k][row][c + 8];
       const int out = ((nloc + (c / 8) * 8) / 16) * 8 + (c % 8);
-      ((device half*)Yv)[orow + out] = half(glu_gate(v) * u);
+      ((device half*)Yv)[orow + out] = half(glu_mul(v, u));
     }
   } else if (nloc + c < p.Ne) {
     device float* y = (device float*)Yv + orow + nloc + c;
@@ -1396,7 +1396,7 @@ kernel void moe_gemm_bm(
           float u = 0.0f;
           UNROLL for (int k = 0; k < KS; ++k) u += part[k][rr][c + 8];
           const int out = ((nloc + (c / 8) * 8) / 16) * 8 + (c % 8);
-          ((device half*)Yv)[orow + out] = half(glu_gate(v) * u);
+          ((device half*)Yv)[orow + out] = half(glu_mul(v, u));
         }
       } else if (nloc + c < p.Ne) {
         device float* y = (device float*)Yv + orow + nloc + c;
@@ -1526,7 +1526,7 @@ kernel void moe_gemv8h(
       float u = 0.0f;
       UNROLL for (int k = 0; k < KS; ++k) u += part[k][row][c + 8];
       const int out = ((nloc + (c / 8) * 8) / 16) * 8 + (c % 8);
-      ((device half*)Yv)[orow + out] = half(glu_gate(v) * u);
+      ((device half*)Yv)[orow + out] = half(glu_mul(v, u));
     }
   } else if (nloc + c < p.Ne) {
     device float* y = (device float*)Yv + orow + nloc + c;
@@ -1772,7 +1772,7 @@ kernel void moe_gemv(
           float u = 0.0f;
           UNROLL for (int k = 0; k < KS; ++k) u += part[k][m][c + 8];
           const int out = ((nloc + (c / 8) * 8) / 16) * 8 + (c % 8);
-          ((device half*)Yv)[orow + out] = half(glu_gate(v) * u);
+          ((device half*)Yv)[orow + out] = half(glu_mul(v, u));
         }
       } else if (nloc + c < p.Ne) {
         device float* y = (device float*)Yv + orow + nloc + c;

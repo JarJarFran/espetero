@@ -30,6 +30,7 @@ spec reading did not see). Needs numpy only.
 """
 import argparse
 import json
+import re
 import os
 import struct
 import sys
@@ -72,6 +73,62 @@ class Ckpt:
         raise ValueError(f"{name}: dtype {dt}")
 
 
+class MlxCkpt(Ckpt):
+    """tools/lingsante_convert.py output read back as fp32: affine-quantized matrices dequantized by
+    mlx.core.dequantize on the CPU (group and bits from config["quantization"], per-path overrides first),
+    and the stacked experts (mlp.switch_mlp.*_proj [E, out, in]) served under the BF16 names
+    mlp.experts.<e>.*_proj.weight, one expert at a time. So the reference runs on exactly the weights the
+    engine serves, and its distance to the BF16 reference is the quantization's alone."""
+
+    EXP = re.compile(r"^(model\.layers\.\d+\.mlp)\.experts\.(\d+)\.(gate|up|down)_proj\.weight$")
+
+    def __init__(self, d):
+        super().__init__(d)
+        import mlx.core as mx
+        mx.set_default_device(mx.cpu)
+        self.mx = mx
+        q = json.load(open(os.path.join(d, "config.json"))).get("quantization") or {}
+        self.qdef = (q.get("group_size", 64), q.get("bits", 4))
+        self.qover = {k: (v["group_size"], v["bits"]) for k, v in q.items() if isinstance(v, dict)}
+
+    def has(self, name):
+        return name in self.loc or self.EXP.match(name) is not None
+
+    def raw(self, name, e=None):
+        # e: one expert of a stacked [E, ...] tensor (its bytes only)
+        f, a, b, dt, shape = self.loc[name]
+        if e is not None:
+            n = (b - a) // shape[0]
+            a, b, shape = a + e * n, a + (e + 1) * n, shape[1:]
+        return np.array(self.maps[f][a:b]), dt, shape
+
+    def mxa(self, name, e=None):
+        r, dt, shape = self.raw(name, e)
+        mx = self.mx
+        if dt == "U32":
+            x = mx.array(r.view(np.uint32).reshape(shape))
+        elif dt == "BF16":
+            x = mx.array(r.view(np.uint16).reshape(shape)).view(mx.bfloat16)
+        else:
+            raise ValueError(f"{name}: dtype {dt}")
+        return x
+
+    def deq(self, base, sl=None):
+        g, bits = self.qover.get(base, self.qdef)
+        mx = self.mx
+        w = mx.dequantize(self.mxa(base + ".weight", sl), self.mxa(base + ".scales", sl), self.mxa(base + ".biases", sl),
+                          group_size=g, bits=bits)
+        return np.array(w.astype(mx.float32))
+
+    def get(self, name):
+        m = self.EXP.match(name)
+        if m:
+            return self.deq(f"{m.group(1)}.switch_mlp.{m.group(3)}_proj", int(m.group(2)))
+        if name.endswith(".weight") and name[:-7] + ".scales" in self.loc:
+            return self.deq(name[:-7])
+        return super().get(name)
+
+
 def sigmoid(x):
     return (1.0 / (1.0 + np.exp(-x))).astype(np.float32)
 
@@ -93,8 +150,8 @@ def softmax(x, axis=-1):
 
 
 class Ref:
-    def __init__(self, d):
-        self.ck = Ckpt(d)
+    def __init__(self, d, mlx=False):
+        self.ck = MlxCkpt(d) if mlx else Ckpt(d)
         root = json.load(open(os.path.join(d, "config.json")))
         tc = root.get("text_config", root)
         self.root, self.c = root, tc
@@ -276,8 +333,9 @@ def main():
     ap.add_argument("--layers", type=int, default=0, help="first N layers (default: all)")
     ap.add_argument("--out", default="lingsante_ref_out")
     ap.add_argument("--names", type=int, metavar="LAYER", help="list the tensor names of one layer and exit")
+    ap.add_argument("--mlx", action="store_true", help="MODEL is tools/lingsante_convert.py output: dequantize it (mlx.core)")
     a = ap.parse_args()
-    r = Ref(a.model)
+    r = Ref(a.model, mlx=a.mlx)
     if a.names is not None:
         pre = r.P(a.names)
         for k in sorted(x for x in r.ck.loc if x.startswith(pre) and ".experts." not in x):

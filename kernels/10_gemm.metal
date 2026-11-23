@@ -56,6 +56,15 @@ static inline float glu_gate(float x) {
   if (kActV == 2) return 0.5f * x * (1.0f + glu_erf(x * 0.70710678118654752f));
   return silu(x);
 }
+// The gated product of every SwiGLU / GeGLU epilogue. kAct 16 + L (L = 1 .. 239): LingSante's
+// limited SwiGLU, min(silu(g), L) * clamp(u, -L, L) (docs/lingsante.md 1); other values as glu_gate.
+static inline float glu_mul(float g, float u) {
+  if (kActV >= 16) {
+    const float L = float(kActV - 16);
+    return min(silu(g), L) * clamp(u, -L, L);
+  }
+  return glu_mul(g, u);
+}
 
 // EQ super-blocks per row: 256 inputs each, the last one partial when K is
 // not a multiple of 256 (ceil(KG / 4); e.g. 640 = 256 + 256 + 128).
@@ -880,7 +889,7 @@ kernel void rgemm(
         const float g1 = acc[i][j].thread_elements()[1];
         const float u0 = acc[i][j + 1].thread_elements()[0];
         const float u1 = acc[i][j + 1].thread_elements()[1];
-        *((device half2*)(y + out)) = half2(half(glu_gate(g0) * u0), half(glu_gate(g1) * u1));
+        *((device half2*)(y + out)) = half2(half(glu_mul(g0, u0)), half(glu_mul(g1, u1)));
       }
     } else {
       device float* y = (device float*)Yv + ulong(tgid.z) * p.z_stride + ulong(row) * p.ldy;
@@ -1063,7 +1072,7 @@ kernel void rgemm_v(
         const float g1 = acc[i][j].thread_elements()[1];
         const float u0 = acc[i][j + 1].thread_elements()[0];
         const float u1 = acc[i][j + 1].thread_elements()[1];
-        *((device half2*)(y + out)) = half2(half(glu_gate(g0) * u0), half(glu_gate(g1) * u1));
+        *((device half2*)(y + out)) = half2(half(glu_mul(g0, u0)), half(glu_mul(g1, u1)));
       }
     } else {
       device float* y = (device float*)Yv + ulong(tgid.z) * p.z_stride + ulong(row) * p.ldy;
@@ -1239,7 +1248,7 @@ kernel void rgemm_s(
         const float g1 = acc[i][j].thread_elements()[1];
         const float u0 = acc[i][j + 1].thread_elements()[0];
         const float u1 = acc[i][j + 1].thread_elements()[1];
-        *((device half2*)(y + out)) = half2(half(glu_gate(g0) * u0), half(glu_gate(g1) * u1));
+        *((device half2*)(y + out)) = half2(half(glu_mul(g0, u0)), half(glu_mul(g1, u1)));
       }
     } else {
       device float* y = (device float*)Yv + ulong(tgid.z) * p.z_stride + ulong(row) * p.ldy;
@@ -1573,7 +1582,7 @@ kernel void rgemv(
       if ((c / 8) % 2 == 0 && n0 + c < p.N) {
         const float u = red[m][c + 8];
         const int out = ((n0 + (c / 8) * 8) / 16) * 8 + (c % 8);
-        ((device half*)Yv)[ulong(m) * p.ldy + out] = half(glu_gate(v) * u);
+        ((device half*)Yv)[ulong(m) * p.ldy + out] = half(glu_mul(v, u));
       }
     } else if (EPI == EPI_HCMIX) {
       const int S = np.D, per = 32 / S;
@@ -1865,7 +1874,7 @@ kernel void rgemv8(
         float u = 0.0f;
         UNROLL for (int k = 0; k < KS; ++k) u += part[k][row][c + 8];
         const int out = ((n0 + (c / 8) * 8) / 16) * 8 + (c % 8);
-        ((device half*)Yv)[ulong(row) * p.ldy + out] = half(glu_gate(v) * u);
+        ((device half*)Yv)[ulong(row) * p.ldy + out] = half(glu_mul(v, u));
       }
     } else if (EPI == EPI_ADDP) {
       float y = 0.0f;

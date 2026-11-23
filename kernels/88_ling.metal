@@ -266,7 +266,7 @@ struct LingMlaPagedParams {
 };
 
 // kv_a -> Kb / Vb. One threadgroup of 256 per row.
-kernel void ling_mla_kv_p(device const float* X [[buffer(0)]], device const half* nw [[buffer(1)]],
+kernel void ling_mla_kv_p(device const float* X [[buffer(0)]], device const float* nw [[buffer(1)]],
                           device const int4* pos [[buffer(2)]], device half* Kb [[buffer(3)]],
                           device half* Vb [[buffer(4)]], constant LingMlaPagedParams& p [[buffer(5)]],
                           uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],

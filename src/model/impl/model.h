@@ -96,6 +96,10 @@ struct Layer {
   Buf pre_ffn, post_ffn, post_ffn1, pre_ffn2, post_ffn2;
   Buf router_norm, expert_scale;
   float scalar = 1.0f;
+  // LingSante (ling.h): the router's selection bias (fp32 [E]); MLA's latent norm (fp32 [rank]) and kv_b split
+  // into its k_nope / v halves (fp16 [H][128][rank] each, absorbed at run time). KDA uses conv_w, a_log, dt_bias
+  // (per channel), gnorm (o_norm); the SwiGLU limits are the gate/up matrices' act (16 + L).
+  Buf expert_bias, kv_norm, mla_wk, mla_wv;
 };
 
 // Qwen4-Exp n-gram embedding table, left in the checkpoint's safetensors
@@ -447,6 +451,7 @@ struct Scratch {
   id<MTLBuffer> hn, logits, lse, argmax, cand_out;
   id<MTLBuffer> tk_x, tk_i, tk_stats, tk_out;  // GPU top-k: per-part candidates, part stats, merged rows
   id<MTLBuffer> hid;                 // final-normed fp16 rows of every pass row (TreeSpec::out_hidden)
+  id<MTLBuffer> ml_ql, ml_ol, kda_gk, kda_beta;  // LingSante: MLA absorbed queries / latent outputs (fp32), KDA gates (fp32)
   int hid_rows = 0;
   int tk_k = 0;  // K of the last pass's top-k (0: none)
 };

@@ -251,7 +251,8 @@ static int test_mla(Runtime& rt, std::mt19937& rng) {
     id<MTLCommandBuffer> c1 = [rt.queue commandBuffer];
     id<MTLComputeCommandEncoder> e1 = [c1 computeCommandEncoder];
     [e1 setComputePipelineState:rt.kernel("ling_mla_kv_p")];
-    [e1 setBuffer:KVA offset:0 atIndex:0]; [e1 setBuffer:NW offset:0 atIndex:1]; [e1 setBuffer:P4 offset:0 atIndex:2];
+    id<MTLBuffer> NWF = up(nw.data(), nw.size() * 4);
+    [e1 setBuffer:KVA offset:0 atIndex:0]; [e1 setBuffer:NWF offset:0 atIndex:1]; [e1 setBuffer:P4 offset:0 atIndex:2];
     [e1 setBuffer:KA offset:0 atIndex:3]; [e1 setBuffer:VA offset:0 atIndex:4];
     [e1 setBytes:&pp length:sizeof pp atIndex:5];
     [e1 dispatchThreadgroups:MTLSizeMake(size_t(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

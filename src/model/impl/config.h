@@ -96,9 +96,12 @@ struct Config {
   int W() const { return hc * D; }  // residual width per token
   int C() const { return lfm2 ? D : 2 * Hk * Dk + Hv * Dv; }  // conv channels
   int Vd() const { return Hv * Dv; }
-  int kv_dim() const { return Hkv * HD; }
+  int kv_dim() const { return ling ? (mla_rank + rot) / 2 : Hkv * HD; }  // ling: the MLA entry (latent | rope key) as K + V halves
   int lin_ld() const { return lfm2 ? 3 * D : ling ? C() + 2 * Vd() + Hv : C() + Vd() + 2 * Hv; }  // ling: q k v | f | g | b
-  int full_ld() const { return lfm2 ? H * HD + 2 * kv_dim() : H * HD * 2 + 2 * kv_dim(); }
+  int full_ld() const {
+    if (ling) return H * HD + mla_rank + rot + H;  // MLA: q (H * (nope + rot)) | kv_a (rank + rot) | head gates (H)
+    return lfm2 ? H * HD + 2 * kv_dim() : H * HD * 2 + 2 * kv_dim();
+  }
   // Gemma 4: the KV width of the global layers (the paged pool) and the
   // projection rows of a sliding / global layer ([q; k; v], no v when k_eq_v).
   int kv_dim_g() const { return Hkv_g * HDg; }
@@ -409,6 +412,8 @@ inline Config config_from_ling(const json::Value& root) {
       tc.get_bool("scale_router_input", false) || tc.get_bool("use_mla_nope", false))
     fail("bailing_moe_v3_vl: an unsupported variant flag is set");
   if (int(tc.get_int("num_nextn_predict_layers", 0)) != 0) fail("bailing_moe_v3_vl: MTP layers are not supported yet");
+  c.qk_eps = 1e-6f / float(c.Dk);  // FLA's l2 norm (eps 1e-6 under the sqrt) as conv_prep applies it
+  c.gate_sigmoid = true;            // KDA output: RMSNorm * sigmoid(g)
   return c;
 }
 

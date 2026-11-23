@@ -171,6 +171,12 @@ inline void ensure_scratch(Model& m, int rows, int readouts) {
     s.Kb = hf(size_t(R) * kvd);
     s.Vb = hf(size_t(R) * kvd);
     s.O = hf(size_t(R) * size_t(c.H) * hd);
+    if (c.ling) {
+      s.ml_ql = f(size_t(R) * size_t(c.H) * size_t(c.mla_rank + c.rot));
+      s.ml_ol = f(size_t(R) * size_t(c.H) * size_t(c.mla_rank));
+      s.kda_gk = f(size_t(R) * size_t(c.Vd()));
+      s.kda_beta = f(size_t(R) * size_t(c.Hv));
+    }
     if (c.gemma && c.E) {
       s.g_xn2 = hf(size_t(R) * size_t(c.D));
       s.g_xr = hf(size_t(R) * size_t(c.D));
@@ -2105,6 +2111,7 @@ inline void xpool_rollback(Model& m) {
 #include "gemma_vision.h"
 #include "qwen3_omni.h"
 #include "lfm2.h"
+#include "ling.h"
 
 namespace espetero::native {
 
@@ -2237,6 +2244,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     if (c.gemma && b.commit_chain > 0) fail("commit_chain: not supported for Gemma 4");
     if (c.q3moe && b.commit_chain > 0) fail("commit_chain: not supported for qwen3_omni_moe");
     if (c.lfm2 && b.commit_chain > 0) fail("commit_chain: not supported for LFM2");
+    if (c.ling && b.commit_chain > 0) fail("commit_chain: not supported for LingSante");
     if (c.gemma && b.root_pos) fail("explicit positions: not supported for Gemma 4");
     if (T.P + T.Tr + max_leaf > m.max_ctx) fail("context exceeds max_ctx (" + std::to_string(m.max_ctx) + ")");
     if (b.n_images < 0 || (b.n_images > 0 && !b.images)) fail("invalid images");
@@ -2318,7 +2326,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // Decode-sized passes fuse the RMSNorms into the GEMVs that produce their
   // input: the residual-add GEMV's last threadgroup writes the normalized
   // fp16 rows, so no norm dispatch runs between layers.
-  const bool fuse = !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && m.fuse_norm && m.all_quant && gemv_path(m.tune, M) && M <= m.fuse_norm_max_m && n_patch == 0;
+  const bool fuse = !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && !c.ling && m.fuse_norm && m.all_quant && gemv_path(m.tune, M) && M <= m.fuse_norm_max_m && n_patch == 0;
   if (fuse) {
     // The kernels reset their arrival counters (the last threadgroup stores
     // 0); zeroing them here only re-establishes that after a failed pass. A
@@ -2343,7 +2351,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   const bool prune = m.prune_last && !any_mtp && !fuse && !c.q4 && !any_hidden;
   // Calibration taps: prefill-sized plain passes of the Qwen3.5-family and
   // dense Gemma 4 layers (no pruned last layer: every row reaches every matrix).
-  m.tap_pass = m.tap_sink && !fuse && !prune && M > 8 && !(c.gemma && c.E) && !c.q3moe && !c.lfm2 &&
+  m.tap_pass = m.tap_sink && !fuse && !prune && M > 8 && !(c.gemma && c.E) && !c.q3moe && !c.lfm2 && !c.ling &&
                !(c.q4 && !m.xpool.empty());  // (Qwen4-Exp: no expert cache, whose slots replace the expert ids)
   m.tap_recs.clear();
   m.tap_used = 0;
@@ -2354,7 +2362,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // The DeltaNet kernels of this pass (the rule of every linear layer below);
   // the verify-commit replays a commit chain with the same ones.
   // (extended below to larger passes of short segments when fuse_gdn_rows allows)
-  const bool gdn_fused_ok = !c.q4 && !c.lfm2 && m.fuse_gdn && n_patch == 0 && c.Dk == 128 && c.Dv == 128;
+  const bool gdn_fused_ok = !c.q4 && !c.lfm2 && !c.ling && m.fuse_gdn && n_patch == 0 && c.Dk == 128 && c.Dv == 128;
   bool gdn_fused_pass = gdn_fused_ok && gemv_path(m.tune, M);
   if (c.q4) {
     // The Qwen4-Exp path: roots, draft leaves and MTP rows; no decode chains.
@@ -2583,7 +2591,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       int hosted = -1, n_hosted = 0;
       for (int i = 0; i < T.NL; ++i)
         if (T.host[size_t(i)] == i) hosted = i, ++n_hosted;
-      if (m.gdn_chain && n_hosted == 1 && T.off[size_t(hosted)] == 0 && sg.save_t < 0 && sg.write_state == 1 &&
+      if (m.gdn_chain && !c.ling && n_hosted == 1 && T.off[size_t(hosted)] == 0 && sg.save_t < 0 && sg.write_state == 1 &&
           T.Tr + b.leaf_offsets[hosted + 1] - b.leaf_offsets[hosted] <= 8) {
         sg.len = T.Tr + b.leaf_offsets[hosted + 1] - b.leaf_offsets[hosted];
         sg.mid_slot = sg.out_slot;
@@ -2802,7 +2810,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // partials stay in the GEMM workspace and the RMSNorm that follows adds them
   // into the residual itself (rmsnorm_addk: splitk_reduce_add's sums, then
   // rmsnorm's), one dispatch instead of two.
-  const bool nrm_fold = m.fuse_nrm && !fuse && !c.q4 && !c.gemma && !c.q3moe && !c.lfm2;
+  const bool nrm_fold = m.fuse_nrm && !fuse && !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && !c.ling;
   SplitOut hpend;  // partials not yet added to s.h
   auto settle_h = [&]() {
     if (!hpend.splits) return;
@@ -3862,8 +3870,32 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     lp.readout_rows = meta.readout_rows.buf;
     lfm2_encode_layers(m, E, lp);
   }
+  if (c.ling) {  // LingSante decoder layers (ling.h)
+    LingPassIn gp;
+    gp.M = M;
+    gp.N = N;
+    gp.prune = prune;
+    gp.n_trees = int(A.trees.size());
+    gp.trees = meta.a_trees.buf;
+    gp.desc = meta.desc.buf;
+    gp.pos = meta.pos.buf;
+    gp.blocks = meta.blocks.buf;
+    gp.readout_rows = meta.readout_rows.buf;
+    gp.saves = meta.kv_saves.buf;
+    gp.n_saves = kv_saves.size();
+    gp.conv_src = meta.conv_src.buf;
+    gp.row_slot = meta.row_slot.buf;
+    gp.conv_jobs = meta.conv_jobs.buf;
+    gp.n_conv_jobs = conv_jobs.size();
+    gp.segs_root = meta.segs_root.buf;
+    gp.segs_leaf = meta.segs_leaf.buf;
+    gp.n_root = roots.size();
+    gp.n_leaf = leaves.size();
+    if (cm_total > 0) fail("LingSante: commit chains are not supported");
+    ling_encode_layers(m, E, gp);
+  }
   // (The Qwen3.5-family layers; Gemma 4, the Qwen3-Omni thinker and LFM2 ran their own above.)
-  for (int li = 0; !c.gemma && !c.q3moe && !c.lfm2 && li < c.L; ++li) {
+  for (int li = 0; !c.gemma && !c.q3moe && !c.lfm2 && !c.ling && li < c.L; ++li) {
     const Layer& L = m.layers[size_t(li)];
     const bool last_layer = li == c.L - 1 && prune;
     NormLink l_post, l_next;
