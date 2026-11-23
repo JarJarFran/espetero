@@ -221,6 +221,7 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
   };
 
   // Routed experts into z.ys (ling_route -> moe_sort -> grouped SwiGLU gate/up and down GEMVs).
+  std::string route_dump;  // (parity) set by the layer loop: the routed ids [rows][k] after ling_route go here
   auto experts = [&](const Layer& L, id<MTLBuffer> X, int rows) {
     ensure_moe_scratch(m, rows);
     MoeScratch& z = m.mz;
@@ -237,6 +238,13 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
     E.wr(z.ids);
     E.wr(z.w);
     E.groups(MTLSizeMake(size_t(rows), 1, 1), MTLSizeMake(size_t((c.E + 31) / 32 * 32), 1, 1));
+    if (!route_dump.empty()) {
+      E.flush();
+      if (FILE* fh = std::fopen(route_dump.c_str(), "wb")) {
+        std::fwrite([z.ids contents], sizeof(int), size_t(rows) * size_t(c.k), fh);
+        std::fclose(fh);
+      }
+    }
     const int gu_blocks = (2 * c.Ie + 31) / 32, down_blocks = (c.D + 31) / 32;
     const MoeSortParams sp{c.E, c.k, rows, gu_blocks, down_blocks, 0, 0};
     E.pipe("moe_sort");
@@ -328,6 +336,7 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
     }
     gemm(E, m.tune, L.down, s.act, 0, L.I, s.h, 0, c.D, M, 1);
     if (L.moe) {
+      route_dump = dumping ? std::string(dump) + "/P" + std::to_string(dump_pass) + "_route" + std::to_string(li) + ".i32" : "";
       experts(L, s.xn, M);
       MoeScratch& z = m.mz;
       const Q3MoeOutParamsHost op{c.D, c.k, c.eps, 0};
