@@ -63,7 +63,7 @@ static inline float glu_mul(float g, float u) {
     const float L = float(kActV - 16);
     return min(silu(g), L) * clamp(u, -L, L);
   }
-  return glu_mul(g, u);
+  return glu_gate(g) * u;
 }
 
 // EQ super-blocks per row: 256 inputs each, the last one partial when K is
