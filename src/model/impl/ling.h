@@ -298,11 +298,21 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
   const bool dumping = dump && *dump && M > 1 && !m.chain_active;
   if (dumping) ++dump_pass;
   const int n_layers = env_layers > 0 ? std::min(env_layers, c.L) : c.L;
+  auto dump_h = [&](const std::string& tag) {  // the residual rows now (a flush: the pass waits here)
+    E.flush();
+    const std::string f = std::string(dump) + "/P" + std::to_string(dump_pass) + "_" + tag + ".f32";
+    if (FILE* fh = std::fopen(f.c_str(), "wb")) {
+      std::fwrite([s.h contents], sizeof(float), size_t(M) * size_t(c.D), fh);
+      std::fclose(fh);
+    }
+  };
+  if (dumping) dump_h("emb");
   for (int li = 0; li < n_layers; ++li) {
     const Layer& L = m.layers[size_t(li)];
     rmsnorm(s.h, L.in_norm, s.xn, M);
     if (L.linear) kda(L);
     else mla(L);
+    if (dumping) dump_h("m" + std::to_string(li));  // after the mixer (reference: h_{l-1} + a_l)
     rmsnorm(s.h, L.post_norm, s.xn, M);
     // dense MLP or shared expert (ungated): s.h += down(swiglu(gate_up(xn)))
     shared_mlp_in(m, E, L, s.xn, s.act, M);
