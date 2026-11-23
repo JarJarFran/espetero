@@ -49,10 +49,12 @@ class Reader:
         self.maps = {}
 
     def raw(self, name):
+        # pread, not a memory map: mapped shard pages count in the process footprint (peak 118 GB on studio,
+        # gputurn #3702); read copies are freed with the arrays
         path, off, nb, dt, shape = self.loc[name]
         if path not in self.maps:
-            self.maps[path] = np.memmap(path, dtype=np.uint8, mode="r")
-        return self.maps[path][off:off + nb], dt, shape
+            self.maps[path] = os.open(path, os.O_RDONLY)
+        return np.frombuffer(os.pread(self.maps[path], nb, off), np.uint8), dt, shape
 
 
 KEEP = [  # names kept as stored
