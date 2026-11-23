@@ -222,6 +222,7 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
 
   // Routed experts into z.ys (ling_route -> moe_sort -> grouped SwiGLU gate/up and down GEMVs).
   std::string route_dump;  // (parity) set by the layer loop: the routed ids [rows][k] after ling_route go here
+  std::string route_force;  // (debug) set by the layer loop: a reference route file whose ids replace the routed ones
   auto experts = [&](const Layer& L, id<MTLBuffer> X, int rows) {
     ensure_moe_scratch(m, rows);
     MoeScratch& z = m.mz;
@@ -238,6 +239,31 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
     E.wr(z.ids);
     E.wr(z.w);
     E.groups(MTLSizeMake(size_t(rows), 1, 1), MTLSizeMake(size_t((c.E + 31) / 32 * 32), 1, 1));
+    if (!route_force.empty()) {  // (debug) rows 0..rows-1 take the reference's experts; weights from the engine's logits
+      E.flush();
+      if (FILE* fh = std::fopen(route_force.c_str(), "rb")) {
+        std::vector<int> ref(size_t(rows) * size_t(c.k));
+        const size_t got = std::fread(ref.data(), sizeof(int), ref.size(), fh);
+        std::fclose(fh);
+        if (got == ref.size()) {
+          const float* lg = static_cast<const float*>([z.logits contents]);
+          int* ids = static_cast<int*>([z.ids contents]);
+          float* w = static_cast<float*>([z.w contents]);
+          for (int r = 0; r < rows; ++r) {
+            float sum = 0.0f, sv[16];
+            for (int j = 0; j < c.k; ++j) {
+              const int x = ref[size_t(r) * size_t(c.k) + size_t(j)];
+              sv[j] = 1.0f / (1.0f + std::exp(-lg[size_t(r) * size_t(c.E) + size_t(x)]));
+              sum += sv[j];
+            }
+            for (int j = 0; j < c.k; ++j) {
+              ids[size_t(r) * size_t(c.k) + size_t(j)] = ref[size_t(r) * size_t(c.k) + size_t(j)];
+              w[size_t(r) * size_t(c.k) + size_t(j)] = sv[j] * c.route_scale / (sum + 1e-20f);
+            }
+          }
+        }
+      }
+    }
     if (!route_dump.empty()) {
       E.flush();
       if (FILE* fh = std::fopen(route_dump.c_str(), "wb")) {
@@ -336,6 +362,17 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
     }
     gemm(E, m.tune, L.down, s.act, 0, L.I, s.h, 0, c.D, M, 1);
     if (L.moe) {
+      // ESPETERO_LING_FORCE_ROUTES=dir (debug, off by default): in the dumped passes listed by
+      // ESPETERO_LING_FORCE_PASSES (default "1,2": the passes that start at position 0), row r takes
+      // dir/route<l>.i32's experts for position r. Routing flips against the reference are then ruled out.
+      static const char* force = std::getenv("ESPETERO_LING_FORCE_ROUTES");
+      static const std::string fpasses = [] {
+        const char* v = std::getenv("ESPETERO_LING_FORCE_PASSES");
+        return "," + std::string(v && *v ? v : "1,2") + ",";
+      }();
+      route_force = dumping && force && *force && fpasses.find("," + std::to_string(dump_pass) + ",") != std::string::npos
+                        ? std::string(force) + "/route" + std::to_string(li) + ".i32"
+                        : "";
       route_dump = dumping ? std::string(dump) + "/P" + std::to_string(dump_pass) + "_route" + std::to_string(li) + ".i32" : "";
       experts(L, s.xn, M);
       MoeScratch& z = m.mz;
