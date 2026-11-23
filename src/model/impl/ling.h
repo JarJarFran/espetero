@@ -316,6 +316,16 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
     rmsnorm(s.h, L.post_norm, s.xn, M);
     // dense MLP or shared expert (ungated): s.h += down(swiglu(gate_up(xn)))
     shared_mlp_in(m, E, L, s.xn, s.act, M);
+    if (dumping && li == 0) {  // (debug) the MLP's normed input and SwiGLU output, fp16
+      E.flush();
+      for (auto [b, w, tag] : {std::tuple{s.xn, c.D, "xn0"}, std::tuple{s.act, L.I, "act0"}}) {
+        const std::string f = std::string(dump) + "/P" + std::to_string(dump_pass) + "_" + tag + ".f16";
+        if (FILE* fh = std::fopen(f.c_str(), "wb")) {
+          std::fwrite([b contents], 2, size_t(M) * size_t(w), fh);
+          std::fclose(fh);
+        }
+      }
+    }
     gemm(E, m.tune, L.down, s.act, 0, L.I, s.h, 0, c.D, M, 1);
     if (L.moe) {
       experts(L, s.xn, M);
