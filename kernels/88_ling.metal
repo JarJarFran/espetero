@@ -113,3 +113,141 @@ kernel void ling_route(device const float* logits [[buffer(0)]], device const fl
     if (p.has_sg) sgate[row] = 1e30f;
   }
 }
+
+// ---------------------------------------------------------------- MLA (DeepSeek-V3 shape, absorbed)
+// Per token: q [H][nope 128 | rope 64]; kv_a [latent 512 | rope key 64]; kv_b
+// rows h * 256 + [k_nope 128 | v 128] over the latent (Wk_h [128][512], Wv_h [128][512],
+// half). Interleaved-pair RoPE over 64 dims: pair f rotates by pos[sel[f]] * theta^(-2f/64),
+// sel[f] the M-RoPE component (0 t, 1 h, 2 w). The cache entry of a token is the
+// RMSNormed latent and the rotated rope key (576 halves); a query is its absorbed
+// latent q_lat_h = Wk_h^T q_nope_h and its rotated rope part (576 floats per head).
+struct LingMlaParams {
+  int rows, H, eps_bits;
+  float theta;
+  int sel[32];
+};
+
+static inline float2 ling_rot(float2 x, float ang) {
+  const float c = cos(ang), s = sin(ang);
+  return float2(x.x * c - x.y * s, x.y * c + x.x * s);
+}
+
+// kv_a rows -> cache entries. One threadgroup of 256 per row.
+kernel void ling_mla_kv(device const float* KVA [[buffer(0)]], device const half* nw [[buffer(1)]],
+                        device const int* pos [[buffer(2)]],  // [3][rows]
+                        device half* C [[buffer(3)]], constant LingMlaParams& p [[buffer(4)]],
+                        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float red[8];
+  device const float* x = KVA + ulong(row) * 576;
+  float ss = 0.0f;
+  for (int i = int(tid); i < 512; i += 256) ss += x[i] * x[i];
+  ss = simd_sum(ss);
+  if (lane == 0) red[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.0f;
+  for (int i = 0; i < 8; ++i) tot += red[i];
+  const float r = rsqrt(tot / 512.0f + as_type<float>(p.eps_bits));
+  device half* c = C + ulong(row) * 576;
+  for (int i = int(tid); i < 512; i += 256) c[i] = half(x[i] * r * float(nw[i]));
+  if (tid < 32) {
+    const int f = int(tid);
+    const float ang = float(pos[p.sel[f] * p.rows + int(row)]) * pow(p.theta, -float(2 * f) / 64.0f);
+    const float2 y = ling_rot(float2(x[512 + 2 * f], x[513 + 2 * f]), ang);
+    c[512 + 2 * f] = half(y.x);
+    c[513 + 2 * f] = half(y.y);
+  }
+}
+
+// q rows -> absorbed queries QL [rows][H][576]. Grid (rows, H), 256 threads: thread t
+// computes latent dims t and t + 256 (sum over the 128 nope dims), then the rope part.
+kernel void ling_mla_q(device const float* Q [[buffer(0)]], device const half* Wk [[buffer(1)]],  // [H][128][512]
+                       device const int* pos [[buffer(2)]], device float* QL [[buffer(3)]],
+                       constant LingMlaParams& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+  const int row = int(g.x), h = int(g.y);
+  threadgroup float qn[128];
+  device const float* q = Q + (ulong(row) * ulong(p.H) + ulong(h)) * 192;
+  if (tid < 128) qn[tid] = q[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const half* w = Wk + ulong(h) * 128 * 512;
+  device float* o = QL + (ulong(row) * ulong(p.H) + ulong(h)) * 576;
+  for (int c = int(tid); c < 512; c += 256) {
+    float a = 0.0f;
+    for (int d = 0; d < 128; ++d) a += qn[d] * float(w[d * 512 + c]);
+    o[c] = a;
+  }
+  if (tid < 32) {
+    const int f = int(tid);
+    const float ang = float(pos[p.sel[f] * p.rows + row]) * pow(p.theta, -float(2 * f) / 64.0f);
+    const float2 y = ling_rot(float2(q[128 + 2 * f], q[129 + 2 * f]), ang);
+    o[512 + 2 * f] = y.x;
+    o[513 + 2 * f] = y.y;
+  }
+}
+
+// Latent outputs OL [rows][H][512] -> V [rows][H * 128], times the head gate sigmoid(G[row][h]).
+// Grid (rows, H), 128 threads (one per value dim).
+kernel void ling_mla_v(device const float* OL [[buffer(0)]], device const half* Wv [[buffer(1)]],  // [H][128][512]
+                       device const float* G [[buffer(2)]], device float* V [[buffer(3)]],
+                       constant LingMlaParams& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+  const int row = int(g.x), h = int(g.y);
+  threadgroup float ol[512];
+  device const float* src = OL + (ulong(row) * ulong(p.H) + ulong(h)) * 512;
+  for (int i = int(tid); i < 512; i += 128) ol[i] = src[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const half* w = Wv + (ulong(h) * 128 + tid) * 512;
+  float a = 0.0f;
+  for (int c = 0; c < 512; ++c) a += ol[c] * float(w[c]);
+  const float gate = 1.0f / (1.0f + exp(-G[row * p.H + h]));
+  V[(ulong(row) * ulong(p.H) + ulong(h)) * 128 + tid] = a * gate;
+}
+
+// Reference attention over a contiguous cache (tests and the first bring-up): query row r
+// of sequence position qpos[r] sees cache entries 0 .. qpos[r]. Grid (rows, H), 256 threads:
+// scores per key by the threadgroup, then a softmax and the latent sum (dims t, t + 256).
+kernel void ling_mla_attn_ref(device const float* QL [[buffer(0)]], device const half* C [[buffer(1)]],
+                              device const int* qpos [[buffer(2)]], device float* OL [[buffer(3)]],
+                              constant LingMlaParams& p [[buffer(4)]], device float* S [[buffer(5)]],  // [rows][H][ctx]
+                              constant int& ctx [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  const int row = int(g.x), h = int(g.y), n = qpos[row] + 1;
+  threadgroup float red[8];
+  device const float* q = QL + (ulong(row) * ulong(p.H) + ulong(h)) * 576;
+  device float* s = S + (ulong(row) * ulong(p.H) + ulong(h)) * ulong(ctx);
+  const float scale = rsqrt(192.0f);
+  for (int j = int(tid); j < n; j += 256) {
+    device const half* c = C + ulong(j) * 576;
+    float a = 0.0f;
+    for (int i = 0; i < 576; ++i) a += q[i] * float(c[i]);
+    s[j] = a * scale;
+  }
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  float m = -INFINITY;
+  for (int j = int(tid); j < n; j += 256) m = max(m, s[j]);
+  m = simd_max(m);
+  if (lane == 0) red[sg] = m;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  m = red[0];
+  for (int i = 1; i < 8; ++i) m = max(m, red[i]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float z = 0.0f;
+  for (int j = int(tid); j < n; j += 256) {
+    const float e = exp(s[j] - m);
+    s[j] = e;
+    z += e;
+  }
+  z = simd_sum(z);
+  if (lane == 0) red[sg] = z;
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  float zt = 0.0f;
+  for (int i = 0; i < 8; ++i) zt += red[i];
+  device float* o = OL + (ulong(row) * ulong(p.H) + ulong(h)) * 512;
+  for (int c = int(tid); c < 512; c += 256) {
+    float a = 0.0f;
+    for (int j = 0; j < n; ++j) a += s[j] * float(C[ulong(j) * 576 + ulong(c)]);
+    o[c] = a / zt;
+  }
+}

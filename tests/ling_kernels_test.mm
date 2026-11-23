@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <string>
@@ -21,6 +22,12 @@ struct LingRouteParams {
   int E, k, M, ld;
   int ngroup, topkg, has_sg;
   float scale;
+};
+
+struct LingMlaParams {
+  int rows, H, eps_bits;
+  float theta;
+  int sel[32];
 };
 
 static float sig(float x) { return 1.0f / (1.0f + std::exp(-x)); }
@@ -51,6 +58,129 @@ static void route_cpu(const float* lg, const float* bias, int E, int k, int ng, 
   float sum = 0;
   for (int r = 0; r < k; ++r) sum += s[size_t(ord[size_t(r)])];
   for (int r = 0; r < k; ++r) ids[r] = ord[size_t(r)], w[r] = s[size_t(ord[size_t(r)])] * scale / (sum + 1e-20f);
+}
+
+
+// tools/lingsante_ref.py Ref.mla_attn (explicit k / v, not absorbed) against the GPU's absorbed path:
+// ling_mla_kv + ling_mla_q + ling_mla_attn_ref + ling_mla_v. One sequence of T tokens, H heads.
+static int test_mla(Runtime& rt, std::mt19937& rng) {
+  std::normal_distribution<float> nd;
+  const int T = 21, H = 4, NOPE = 128, ROPE = 64, VD = 128, R = 512;
+  const float theta = 6e6f, eps = 1e-6f;
+  int sel[32];
+  for (int f = 0; f < 32; ++f) sel[f] = f < 24 ? (f % 2 == 0 ? 1 : 2) : 0;
+  std::vector<float> q(static_cast<size_t>(T * H * 192)), kva(static_cast<size_t>(T * 576)),
+      kvb(static_cast<size_t>(H * 256 * R)), nw(static_cast<size_t>(R)), g(static_cast<size_t>(T * H));
+  std::vector<int> pos(static_cast<size_t>(3 * T));
+  for (auto& x : q) x = nd(rng);
+  for (auto& x : kva) x = nd(rng);
+  for (auto& x : kvb) x = 0.05f * nd(rng);
+  for (auto& x : nw) x = 1.0f + 0.1f * nd(rng);
+  for (auto& x : g) x = nd(rng);
+  for (int t = 0; t < T; ++t) pos[size_t(t)] = 3 + t, pos[size_t(T + t)] = 3 + t / 5, pos[size_t(2 * T + t)] = 3 + t % 5;
+  auto hr = [](float x) { return float(__fp16(x)); };
+  for (auto& x : kvb) x = hr(x);
+  for (auto& x : nw) x = hr(x);
+  auto rope = [&](float* x, int t) {
+    for (int f = 0; f < 32; ++f) {
+      const double ang = double(pos[size_t(sel[f] * T + t)]) * std::pow(double(theta), -2.0 * f / 64.0);
+      const double c = std::cos(ang), s = std::sin(ang), a = x[2 * f], b = x[2 * f + 1];
+      x[2 * f] = float(a * c - b * s), x[2 * f + 1] = float(b * c + a * s);
+    }
+  };
+  std::vector<float> lat(static_cast<size_t>(T * R)), kr(static_cast<size_t>(T * ROPE)), qr(static_cast<size_t>(T * H * ROPE)),
+      want(static_cast<size_t>(T * H * VD));
+  for (int t = 0; t < T; ++t) {
+    double ss = 0;
+    for (int i = 0; i < R; ++i) ss += double(kva[size_t(t) * 576 + i]) * kva[size_t(t) * 576 + i];
+    const double r = 1.0 / std::sqrt(ss / R + eps);
+    for (int i = 0; i < R; ++i) lat[size_t(t) * R + i] = float(kva[size_t(t) * 576 + i] * r * nw[size_t(i)]);
+    for (int i = 0; i < ROPE; ++i) kr[size_t(t) * ROPE + i] = kva[size_t(t) * 576 + R + i];
+    rope(&kr[size_t(t) * ROPE], t);
+    for (int h = 0; h < H; ++h) {
+      for (int i = 0; i < ROPE; ++i) qr[(size_t(t) * H + h) * ROPE + i] = q[(size_t(t) * H + h) * 192 + NOPE + i];
+      rope(&qr[(size_t(t) * H + h) * ROPE], t);
+    }
+  }
+  for (int h = 0; h < H; ++h)
+    for (int t = 0; t < T; ++t) {
+      std::vector<double> sc(static_cast<size_t>(t + 1));
+      double m = -1e300;
+      for (int j = 0; j <= t; ++j) {
+        double a = 0;
+        for (int d = 0; d < NOPE; ++d) {
+          double k = 0;
+          for (int c = 0; c < R; ++c) k += double(kvb[(size_t(h) * 256 + d) * R + c]) * lat[size_t(j) * R + c];
+          a += double(q[(size_t(t) * H + h) * 192 + d]) * k;
+        }
+        for (int i = 0; i < ROPE; ++i) a += double(qr[(size_t(t) * H + h) * ROPE + i]) * kr[size_t(j) * ROPE + i];
+        sc[size_t(j)] = a / std::sqrt(192.0);
+        m = std::max(m, sc[size_t(j)]);
+      }
+      double z = 0;
+      for (auto& x : sc) z += (x = std::exp(x - m));
+      for (int d = 0; d < VD; ++d) {
+        double o = 0;
+        for (int j = 0; j <= t; ++j) {
+          double v = 0;
+          for (int c = 0; c < R; ++c) v += double(kvb[(size_t(h) * 256 + NOPE + d) * R + c]) * lat[size_t(j) * R + c];
+          o += sc[size_t(j)] / z * v;
+        }
+        want[(size_t(t) * H + h) * VD + d] = float(o * sig(g[size_t(t) * H + h]));
+      }
+    }
+  auto up = [&](const void* src, size_t n) { id<MTLBuffer> b = rt.buffer(n); std::memcpy([b contents], src, n); return b; };
+  std::vector<__fp16> wk(static_cast<size_t>(H * 128 * R)), wv(static_cast<size_t>(H * 128 * R)), nwh(static_cast<size_t>(R));
+  for (int h = 0; h < H; ++h)
+    for (int d = 0; d < 128; ++d)
+      for (int c = 0; c < R; ++c) {
+        wk[(size_t(h) * 128 + d) * R + c] = __fp16(kvb[(size_t(h) * 256 + d) * R + c]);
+        wv[(size_t(h) * 128 + d) * R + c] = __fp16(kvb[(size_t(h) * 256 + 128 + d) * R + c]);
+      }
+  for (int i = 0; i < R; ++i) nwh[size_t(i)] = __fp16(nw[size_t(i)]);
+  id<MTLBuffer> Q = up(q.data(), q.size() * 4), KVA = up(kva.data(), kva.size() * 4), G = up(g.data(), g.size() * 4);
+  id<MTLBuffer> P = up(pos.data(), pos.size() * 4), WK = up(wk.data(), wk.size() * 2), WV = up(wv.data(), wv.size() * 2);
+  id<MTLBuffer> NW = up(nwh.data(), nwh.size() * 2);
+  std::vector<int> qpos(static_cast<size_t>(T));
+  for (int t = 0; t < T; ++t) qpos[size_t(t)] = t;
+  id<MTLBuffer> QP = up(qpos.data(), qpos.size() * 4);
+  id<MTLBuffer> C = rt.buffer(size_t(T) * 576 * 2), QL = rt.buffer(size_t(T) * H * 576 * 4), OL = rt.buffer(size_t(T) * H * 512 * 4);
+  id<MTLBuffer> S = rt.buffer(size_t(T) * H * T * 4), V = rt.buffer(size_t(T) * H * 128 * 4);
+  LingMlaParams p{T, H, 0, theta, {}};
+  std::memcpy(&p.eps_bits, &eps, 4);
+  std::memcpy(p.sel, sel, sizeof sel);
+  const int ctx = T;
+  id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
+  id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+  auto bufs = [&](std::initializer_list<id<MTLBuffer>> l) { int i = 0; for (id<MTLBuffer> b : l) [e setBuffer:b offset:0 atIndex:i++]; };
+  [e setComputePipelineState:rt.kernel("ling_mla_kv")];
+  bufs({KVA, NW, P, C});
+  [e setBytes:&p length:sizeof p atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(size_t(T), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [e setComputePipelineState:rt.kernel("ling_mla_q")];
+  bufs({Q, WK, P, QL});
+  [e setBytes:&p length:sizeof p atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(size_t(T), size_t(H), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [e setComputePipelineState:rt.kernel("ling_mla_attn_ref")];
+  bufs({QL, C, QP, OL});
+  [e setBytes:&p length:sizeof p atIndex:4];
+  [e setBuffer:S offset:0 atIndex:5];
+  [e setBytes:&ctx length:4 atIndex:6];
+  [e dispatchThreadgroups:MTLSizeMake(size_t(T), size_t(H), 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [e setComputePipelineState:rt.kernel("ling_mla_v")];
+  bufs({OL, WV, G, V});
+  [e setBytes:&p length:sizeof p atIndex:4];
+  [e dispatchThreadgroups:MTLSizeMake(size_t(T), size_t(H), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  [e endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  const float* got = static_cast<float*>([V contents]);
+  double worst = 0, mag = 0;
+  for (size_t i = 0; i < want.size(); ++i)
+    worst = std::max(worst, double(std::fabs(got[i] - want[i]))), mag = std::max(mag, double(std::fabs(want[i])));
+  const bool ok = worst / mag < 3e-3;  // the cache holds halves
+  std::printf("ling_mla (kv, q, attn_ref, v) T %d H %d: max |err| %.2e of max |out| %.2e%s\n", T, H, worst, mag, ok ? "" : "  FAIL");
+  return ok ? 0 : 1;
 }
 
 int main() {
@@ -101,6 +231,7 @@ int main() {
                 cs.M, bad, worst, ok ? "" : "  FAIL");
     failures += !ok;
   }
+  failures += test_mla(rt, rng);
   std::printf("%s\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }
