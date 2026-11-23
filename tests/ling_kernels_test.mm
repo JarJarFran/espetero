@@ -30,6 +30,23 @@ struct LingMlaParams {
   int sel[32];
 };
 
+struct ConvParamsH {
+  int C, ldx, a_off, Hk, Hv;
+  float eps;
+  uint64_t conv_base, conv_stride;
+};
+struct LingKdaGateParams {
+  int H, ldx, f_off, b_off;
+  float lb;
+};
+struct DeltaSegH {
+  int row0, len, in_slot, out_slot, mid_slot, save_t, write_state, pad;
+};
+struct DeltaParamsH {
+  int Hk, Hv, C, tiled;
+  uint64_t st_base, st_stride;
+};
+
 static float sig(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 // tools/lingsante_ref.py Ref.route (ties: the lower index)
@@ -183,6 +200,124 @@ static int test_mla(Runtime& rt, std::mt19937& rng) {
   return ok ? 0 : 1;
 }
 
+// KDA: conv_prep (forest) + ling_kda_gate + ling_kda_tr over two segments (the second continues from the first's
+// saved state) against the CPU recurrence of tools/lingsante_ref.py Ref.kda (from the projections on).
+static int test_kda(Runtime& rt, std::mt19937& rng) {
+  std::normal_distribution<float> nd;
+  const int T = 16, H = 4, Dk = 128, C = 3 * H * Dk, Vd = H * Dk, ldx = C + 2 * Vd + H, T1 = 10;
+  const float lb = -5.0f;
+  std::vector<float> X(static_cast<size_t>(T * ldx)), Wc(static_cast<size_t>(C * 4)), Alog(static_cast<size_t>(H)),
+      dt(static_cast<size_t>(Vd));
+  for (auto& x : X) x = nd(rng);
+  for (auto& x : Wc) x = 0.5f * nd(rng);
+  for (auto& x : Alog) x = 0.5f * nd(rng);
+  for (auto& x : dt) x = 0.5f * nd(rng);
+  // CPU: conv + silu, l2 norms, gates, recurrence
+  std::vector<double> q(static_cast<size_t>(T * Vd)), k(static_cast<size_t>(T * Vd)), v(static_cast<size_t>(T * Vd));
+  for (int t = 0; t < T; ++t)
+    for (int c = 0; c < C; ++c) {
+      double a = 0;
+      for (int j = 0; j < 4; ++j) {
+        const int tt = t - 3 + j;
+        if (tt >= 0) a += double(Wc[size_t(c) * 4 + j]) * X[size_t(tt) * ldx + c];
+      }
+      a = a / (1 + std::exp(-a));
+      (c < Vd ? q : c < 2 * Vd ? k : v)[size_t(t) * Vd + (c % Vd)] = a;
+    }
+  for (int t = 0; t < T; ++t)
+    for (int h = 0; h < H; ++h)
+      for (auto* z : {&q, &k}) {
+        double ss = 0;
+        for (int d = 0; d < Dk; ++d) ss += (*z)[size_t(t) * Vd + h * Dk + d] * (*z)[size_t(t) * Vd + h * Dk + d];
+        const double f = 1.0 / std::sqrt(ss + 1e-6) * (z == &q ? 1.0 / std::sqrt(double(Dk)) : 1.0);
+        for (int d = 0; d < Dk; ++d) (*z)[size_t(t) * Vd + h * Dk + d] *= f;
+      }
+  std::vector<double> S(static_cast<size_t>(H * Dk * Dk), 0.0), want(static_cast<size_t>(T * Vd));
+  for (int t = 0; t < T; ++t)
+    for (int h = 0; h < H; ++h) {
+      const double beta = sig(X[size_t(t) * ldx + C + 2 * Vd + h]);
+      double* Sh = &S[size_t(h) * Dk * Dk];  // [k][v]
+      for (int a = 0; a < Dk; ++a) {
+        const double g = lb * sig(float(std::exp(double(Alog[size_t(h)])) * (X[size_t(t) * ldx + C + h * Dk + a] + dt[size_t(h * Dk + a)])));
+        for (int b = 0; b < Dk; ++b) Sh[a * Dk + b] *= std::exp(g);
+      }
+      for (int b = 0; b < Dk; ++b) {
+        double kv = 0;
+        for (int a = 0; a < Dk; ++a) kv += Sh[a * Dk + b] * k[size_t(t) * Vd + h * Dk + a];
+        const double dl = (v[size_t(t) * Vd + h * Dk + b] - kv) * beta;
+        for (int a = 0; a < Dk; ++a) Sh[a * Dk + b] += k[size_t(t) * Vd + h * Dk + a] * dl;
+      }
+      for (int b = 0; b < Dk; ++b) {
+        double o = 0;
+        for (int a = 0; a < Dk; ++a) o += Sh[a * Dk + b] * q[size_t(t) * Vd + h * Dk + a];
+        want[size_t(t) * Vd + h * Dk + b] = o;
+      }
+    }
+  // GPU
+  auto up = [&](const void* src, size_t n) { id<MTLBuffer> b = rt.buffer(n); std::memcpy([b contents], src, n); return b; };
+  std::vector<int> src(static_cast<size_t>(T * 3)), rs(static_cast<size_t>(T), 0);
+  for (int t = 0; t < T; ++t)
+    for (int j = 0; j < 3; ++j) src[size_t(t) * 3 + j] = t - 1 - j >= 0 ? t - 1 - j : -1 - j;
+  const size_t st_stride = size_t(H) * Dk * Dk, conv_stride = size_t(3) * C;
+  id<MTLBuffer> Xb = up(X.data(), X.size() * 4), Wb = up(Wc.data(), Wc.size() * 4), Ab = up(Alog.data(), Alog.size() * 4);
+  id<MTLBuffer> Db = up(dt.data(), dt.size() * 4), SRC = up(src.data(), src.size() * 4), RS = up(rs.data(), rs.size() * 4);
+  id<MTLBuffer> CP = rt.buffer(conv_stride * 4 * 2), POOL = rt.buffer(st_stride * 4 * 3);
+  std::memset([CP contents], 0, conv_stride * 4 * 2);
+  std::memset([POOL contents], 0, st_stride * 4 * 3);
+  id<MTLBuffer> Qo = rt.buffer(size_t(T) * C * 2), GB = rt.buffer(size_t(T) * 2 * H * 4), GK = rt.buffer(size_t(T) * Vd * 4);
+  id<MTLBuffer> BE = rt.buffer(size_t(T) * H * 4), Y = rt.buffer(size_t(T) * Vd * 4);
+  const DeltaSegH sg1[1] = {{0, T1, 0, 1, 0, -1, 1, 0}}, sg2[1] = {{T1, T - T1, 1, 2, 0, -1, 1, 0}};
+  id<MTLBuffer> S1 = up(sg1, sizeof sg1), S2 = up(sg2, sizeof sg2);
+  const ConvParamsH cp{C, ldx, C + 2 * Vd, H, H, 1e-6f / 128.0f, 0, conv_stride};
+  const LingKdaGateParams gp{H, ldx, C, C + 2 * Vd, lb};
+  const DeltaParamsH dp{H, H, C, 0, 0, st_stride};
+  id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
+  id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+  [e setComputePipelineState:rt.kernel("conv_prep")];
+  [e setBuffer:Xb offset:0 atIndex:0];
+  [e setBuffer:CP offset:0 atIndex:1];
+  [e setBuffer:SRC offset:0 atIndex:2];
+  [e setBuffer:Wb offset:0 atIndex:3];
+  [e setBuffer:Qo offset:0 atIndex:4];
+  [e setBuffer:GB offset:0 atIndex:5];
+  [e setBuffer:Ab offset:0 atIndex:6];
+  [e setBuffer:Db offset:0 atIndex:7];
+  [e setBytes:&cp length:sizeof cp atIndex:8];
+  [e setBuffer:RS offset:0 atIndex:9];
+  [e dispatchThreadgroups:MTLSizeMake(size_t((3 * H + 3) / 4), size_t(T), 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  [e setComputePipelineState:rt.kernel("ling_kda_gate")];
+  [e setBuffer:Xb offset:0 atIndex:0];
+  [e setBuffer:Ab offset:0 atIndex:1];
+  [e setBuffer:Db offset:0 atIndex:2];
+  [e setBuffer:GK offset:0 atIndex:3];
+  [e setBuffer:BE offset:0 atIndex:4];
+  [e setBytes:&gp length:sizeof gp atIndex:5];
+  [e dispatchThreads:MTLSizeMake(size_t(Vd + H), size_t(T), 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  for (id<MTLBuffer> SG : {S1, S2}) {
+    [e setComputePipelineState:rt.kernel("ling_kda_tr8")];
+    [e setBuffer:Qo offset:0 atIndex:0];
+    [e setBuffer:GK offset:0 atIndex:1];
+    [e setBuffer:POOL offset:0 atIndex:2];
+    [e setBuffer:BE offset:0 atIndex:3];
+    [e setBuffer:Y offset:0 atIndex:4];
+    [e setBuffer:SG offset:0 atIndex:5];
+    [e setBytes:&dp length:sizeof dp atIndex:6];
+    [e dispatchThreads:MTLSizeMake(32, size_t(Dk / 8), size_t(H)) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+  }
+  [e endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  const float* got = static_cast<float*>([Y contents]);
+  double worst = 0, mag = 0;
+  for (size_t i = 0; i < want.size(); ++i)
+    worst = std::max(worst, std::fabs(double(got[i]) - want[i])), mag = std::max(mag, std::fabs(want[i]));
+  const bool ok = worst / mag < 5e-3;  // q / k / v pass through halves
+  std::printf("ling_kda (conv_prep, gate, tr8 x 2 segments) T %d H %d: max |err| %.2e of max |out| %.2e%s\n", T, H, worst, mag,
+              ok ? "" : "  FAIL");
+  return ok ? 0 : 1;
+}
+
 int main() {
   Runtime rt;
   rt.init(std::string(espetero_kernels_metal, espetero_kernels_metal_len));
@@ -232,6 +367,7 @@ int main() {
     failures += !ok;
   }
   failures += test_mla(rt, rng);
+  failures += test_kda(rt, rng);
   std::printf("%s\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }

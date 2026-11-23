@@ -251,3 +251,98 @@ kernel void ling_mla_attn_ref(device const float* QL [[buffer(0)]], device const
     o[c] = a / zt;
   }
 }
+
+// ---------------------------------------------------------------- KDA (Kimi delta attention)
+// The forest path's conv_prep already gives KDA's q / k / v (depthwise causal conv 4,
+// silu, FLA l2 norm of q and k with q scaled by 1/sqrt(128)) and conv_state_save its
+// conv states; KDA differs from Gated DeltaNet in its gates: a decay per key channel
+// and a separate beta. ling_kda_gate writes, per row, decay[c] = exp(lb * sigmoid(
+// exp(A_log[h]) * (f[c] + dt_bias[c]))) for the H * 128 channels and beta[h] =
+// sigmoid(b[h]); f at column f_off and b at b_off of the fused projection.
+struct LingKdaGateParams {
+  int H, ldx, f_off, b_off;
+  float lb;
+};
+
+kernel void ling_kda_gate(device const float* X [[buffer(0)]], device const float* A_log [[buffer(1)]],
+                          device const float* dt_bias [[buffer(2)]], device float* GK [[buffer(3)]],
+                          device float* Beta [[buffer(4)]], constant LingKdaGateParams& p [[buffer(5)]],
+                          uint2 tpig [[thread_position_in_grid]]) {
+  const int c = int(tpig.x), r = int(tpig.y);
+  const int C = p.H * 128;
+  if (c < C) {
+    const float x = X[ulong(r) * ulong(p.ldx) + ulong(p.f_off + c)] + dt_bias[c];
+    const float a = exp(A_log[c / 128]) * x;
+    GK[ulong(r) * ulong(C) + ulong(c)] = exp(p.lb / (1.0f + exp(-a)));
+  } else if (c < C + p.H) {
+    const int h = c - C;
+    Beta[ulong(r) * ulong(p.H) + ulong(h)] = 1.0f / (1.0f + exp(-X[ulong(r) * ulong(p.ldx) + ulong(p.b_off + h)]));
+  }
+}
+
+// deltanet_tr with KDA's gates: the same segments, state slots and layout
+// (per value head [Dv][Dk] fp32; S <- S diag(decay); delta rule; o = S q), the
+// decay a float4 of key channels per lane instead of one scalar per head.
+// grid (32, Dv / R, nseg * H), threadgroup (32, 4, 1).
+template <int R>
+kernel void ling_kda_tr(device const half* Qo [[buffer(0)]], device const float* GK [[buffer(1)]],
+                        device float* pool [[buffer(2)]], device const float* Beta [[buffer(3)]],
+                        device float* Yo [[buffer(4)]], device const DeltaSeg* segs [[buffer(5)]],
+                        constant DeltaParams& p [[buffer(6)]], uint3 tpig [[thread_position_in_grid]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr int Dk = 128;
+  constexpr int Dv = 128;
+  constexpr int LPR = 32 / R;
+  const int dv0 = tpig.y * R;
+  const int n = tpig.z;
+  const int seg = n / p.Hv;
+  const int hv = n % p.Hv;
+  const DeltaSeg sgm = segs[seg];
+  const int k_off = p.Hk * Dk;
+  const int v_off = 2 * p.Hk * Dk;
+  const int my_row = lane / LPR;
+  const ulong head_off = (ulong(hv) * Dv + dv0) * Dk + lane * 4;
+  device float* state_in = pool + p.st_base + ulong(sgm.in_slot) * p.st_stride + head_off;
+  float4 st[R];
+  UNROLL for (int r = 0; r < R; ++r) st[r] = *((device const float4*)(state_in + ulong(r) * Dk));
+  for (int t = 0; t < sgm.len; ++t) {
+    const ulong row = ulong(sgm.row0 + t);
+    device const half* xr = Qo + row * p.C;
+    const float4 q = float4(*((device const half4*)(xr + hv * Dk + lane * 4)));
+    const float4 k = float4(*((device const half4*)(xr + k_off + hv * Dk + lane * 4)));
+    const float4 g = *((device const float4*)(GK + row * ulong(p.Hv * Dk) + ulong(hv * Dk + lane * 4)));
+    const float beta = Beta[row * ulong(p.Hv) + ulong(hv)];
+    const float v_mine = float(xr[v_off + hv * Dv + dv0 + my_row]);
+    float part[R];
+    UNROLL for (int r = 0; r < R; ++r) {
+      st[r] *= g;
+      part[r] = dot(st[r], k);
+    }
+    const float kv = transpose_reduce<R>(part, lane);
+    const float delta_mine = (v_mine - kv) * beta;
+    UNROLL for (int r = 0; r < R; ++r) {
+      const float delta = simd_shuffle(delta_mine, ushort(r * LPR));
+      st[r] += k * delta;
+      part[r] = dot(st[r], q);
+    }
+    const float o = transpose_reduce<R>(part, lane);
+    if (lane % LPR == 0) Yo[row * (p.Hv * Dv) + hv * Dv + dv0 + my_row] = o;
+    if (t + 1 == sgm.save_t) {
+      device float* mid = pool + p.st_base + ulong(sgm.mid_slot) * p.st_stride + head_off;
+      UNROLL for (int r = 0; r < R; ++r) *((device float4*)(mid + ulong(r) * Dk)) = st[r];
+    }
+  }
+  if (sgm.write_state) {
+    device float* out = pool + p.st_base + ulong(sgm.out_slot) * p.st_stride + head_off;
+    UNROLL for (int r = 0; r < R; ++r) *((device float4*)(out + ulong(r) * Dk)) = st[r];
+  }
+}
+
+#define INSTANTIATE_LING_KDA_TR(R)                                                                         \
+  template [[host_name("ling_kda_tr" #R)]] kernel void ling_kda_tr<R>(                                    \
+      device const half*, device const float*, device float*, device const float*, device float*,       \
+      device const DeltaSeg*, constant DeltaParams&, uint3, ushort);
+
+INSTANTIATE_LING_KDA_TR(4)
+INSTANTIATE_LING_KDA_TR(8)
+INSTANTIATE_LING_KDA_TR(16)
