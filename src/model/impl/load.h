@@ -739,6 +739,7 @@ inline std::string find_mmproj(const std::string& gguf_path) {
 #include "gemma_load.h"
 #include "qwen3_omni_load.h"
 #include "lfm2_load.h"
+#include "ling_load.h"
 #include "minicpm_load.h"
 
 namespace espetero::native {
@@ -899,6 +900,13 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     m.format = "mlx";
     m.cfg = config_from_qwen3_omni(src.config());
     load_qwen3_omni(m, src, want_vision);
+    return;
+  }
+  if (is_ling_type(src.config().get_string("model_type", ""))) {  // LingSante-3.1-air-VL (ling_load.h): no MTP head
+    if (!mtp.empty() && mtp != "none") fail("--mtp: this LingSante checkpoint has no MTP head");
+    m.format = "mlx";
+    m.cfg = config_from_ling(src.config());
+    load_ling(m, src);
     return;
   }
   {  // LFM2 / LFM2-VL (lfm2_load.h): no drafting head
