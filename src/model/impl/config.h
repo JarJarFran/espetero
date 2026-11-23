@@ -78,12 +78,26 @@ struct Config {
   // dim HD = HDg and Hkv = Hkv_g heads; sliding layers rotate all HD dims
   // (theta), global ones the first rot_g in (d, d + rot_g / 2) pairs (theta_g).
   bool spark = false;
+  // LingSante-3.1-air-VL (`bailing_moe_v3_vl`, docs/lingsante.md): Kimi delta
+  // attention in linear[i] layers (Hk = Hv heads of Dk = Dv; separate q / k / v
+  // short convs, the bounded gate kda_lb * sigmoid(exp(A_log) (f + dt_bias)),
+  // beta = sigmoid(b), output RMSNorm * sigmoid(g)) and DeepSeek-V3-shaped MLA in
+  // the others (H heads, q = nope | rope, a latent of mla_rank plus a shared rope
+  // key, kv_b -> k_nope | v, interleaved-pair M-RoPE over rot dims, a sigmoid gate
+  // per head). The first n_dense layers have dense MLPs; the rest route k of E
+  // experts by sigmoid scores + bias in n_group groups (top-2 sums, topk_group
+  // kept), weights times route_scale, plus an ungated shared expert. SwiGLU
+  // limits per layer (0: none): silu(g) clamped above, u clamped both sides.
+  bool ling = false;
+  int mla_rank = 0, nope = 0, vd = 0, n_dense = 0, n_group = 1, topk_group = 1;
+  float route_scale = 1.0f, kda_lb = -5.0f;
+  std::vector<float> lim_e, lim_s;
 
   int W() const { return hc * D; }  // residual width per token
   int C() const { return lfm2 ? D : 2 * Hk * Dk + Hv * Dv; }  // conv channels
   int Vd() const { return Hv * Dv; }
   int kv_dim() const { return Hkv * HD; }
-  int lin_ld() const { return lfm2 ? 3 * D : C() + Vd() + 2 * Hv; }
+  int lin_ld() const { return lfm2 ? 3 * D : ling ? C() + 2 * Vd() + Hv : C() + Vd() + 2 * Hv; }  // ling: q k v | f | g | b
   int full_ld() const { return lfm2 ? H * HD + 2 * kv_dim() : H * HD * 2 + 2 * kv_dim(); }
   // Gemma 4: the KV width of the global layers (the paged pool) and the
   // projection rows of a sliding / global layer ([q; k; v], no v when k_eq_v).
@@ -120,6 +134,19 @@ struct Config {
   }
 
   void validate() const {
+    if (ling) {
+      // The kernels this port adds (docs/lingsante.md 3): KDA heads of 128 with conv 4, MLA 128 + 64 / 128 over
+      // a 512 latent, <= 8 of <= 512 experts in equal groups.
+      if (!D || !I || !L || !H || !V || !E || !k || !Ie) fail("incomplete bailing_moe_v3_vl configuration");
+      if (Dk != 128 || Dv != 128 || conv_k != 4) fail("unsupported bailing_moe_v3_vl KDA geometry (heads of 128, conv 4)");
+      if (nope != 128 || rot != 64 || vd != 128 || mla_rank != 512)
+        fail("unsupported bailing_moe_v3_vl MLA geometry (nope 128, rope 64, v 128, latent 512)");
+      if (E > 512 || k > 8 || n_group < 1 || E % n_group || topk_group < 1 || topk_group > n_group)
+        fail("unsupported bailing_moe_v3_vl router (<= 8 of <= 512 experts, equal groups)");
+      if (D % 64 || I % 64 || Ie % 64 || (I_shared && I_shared % 64)) fail("unsupported bailing_moe_v3_vl widths");
+      if (n_dense < 0 || n_dense > L) fail("bailing_moe_v3_vl: first_k_dense_replace out of range");
+      return;
+    }
     if (lfm2) {
       // The attention kernels exist for 64-dim heads and groups of 1-8 (lfm2.h).
       if (!D || !I || !L || !H || !Hkv || !V) fail("incomplete LFM2 configuration");
@@ -305,6 +332,83 @@ inline Config config_from_mlx(const json::Value& root0) {
     // the kernels compute x * rsqrt(mean + eps) and fold the 1/sqrt(Dk) query scale.
     c.qk_eps = 1e-6f / float(c.Dk);
   }
+  return c;
+}
+
+// LingSante-3.1-air-VL: config.json of a bailing_moe_v3_vl checkpoint (the
+// repository's configuration class; spec decisions in docs/lingsante.md 0).
+inline bool is_ling_type(const std::string& t) { return t == "bailing_moe_v3_vl"; }
+
+inline Config config_from_ling(const json::Value& root) {
+  const json::Value* tcp = root.get("text_config");
+  const json::Value& tc = tcp && tcp->is_object() ? *tcp : root;
+  Config c;
+  c.ling = true;
+  c.D = int(tc.get_int("hidden_size", 0));
+  c.I = int(tc.get_int("intermediate_size", 0));
+  c.L = int(tc.get_int("num_hidden_layers", 0));
+  c.V = int(tc.get_int("vocab_size", 0));
+  c.eps = float(tc.get_double("rms_norm_eps", 1e-6));
+  c.E = int(tc.get_int("num_experts", 0));
+  c.k = int(tc.get_int("num_experts_per_tok", 0));
+  c.Ie = int(tc.get_int("moe_intermediate_size", 0));
+  c.I_shared = int(tc.get_int("moe_shared_expert_intermediate_size", 0));
+  c.n_dense = int(tc.get_int("first_k_dense_replace", 0));
+  c.n_group = int(tc.get_int("n_group", 1));
+  c.topk_group = int(tc.get_int("topk_group", 1));
+  c.route_scale = float(tc.get_double("routed_scaling_factor", 1.0));
+  c.H = int(tc.get_int("num_attention_heads", 0));
+  c.Hkv = c.H;
+  c.mla_rank = int(tc.get_int("kv_lora_rank", 0));
+  c.nope = int(tc.get_int("qk_nope_head_dim", 0));
+  c.rot = int(tc.get_int("qk_rope_head_dim", 0));
+  c.vd = int(tc.get_int("v_head_dim", 0));
+  c.HD = c.nope + c.rot;
+  c.Hk = c.Hv = c.H;  // KDA: as many heads as the attention (q / k / v_proj D -> H * 128)
+  c.Dk = c.Dv = int(tc.get_int("head_dim", 128));
+  c.conv_k = int(tc.get_int("short_conv_kernel_size", 4));
+  c.kda_lb = float(tc.get_double("kda_lower_bound", -5.0));
+  c.theta = tc.get_double("rope_theta", 6e6);
+  c.tie = root.get_bool("tie_word_embeddings", tc.get_bool("tie_word_embeddings", false));
+  if (const json::Value* e = tc.get("eos_token_id"); e && e->is_int()) c.eos_token_id = int(e->as_int());
+  // layers: MLA where (i + 1) % group == 0 or past the last whole group, KDA elsewhere
+  const int g = int(tc.get_int("layer_group_size", 6));
+  if (g < 1) fail("bailing_moe_v3_vl: layer_group_size < 1");
+  c.linear.clear();
+  c.n_full = c.n_linear = 0;
+  for (int i = 0; i < c.L; ++i) {
+    const bool mla = (i + 1) % g == 0 || i >= c.L / g * g;
+    c.linear.push_back(!mla);
+    mla ? ++c.n_full : ++c.n_linear;
+  }
+  auto lims = [&](const char* key) {
+    std::vector<float> v(size_t(c.L), 0.0f);
+    if (const json::Value* a = tc.get(key); a && a->is_array()) {
+      if (a->size() != size_t(c.L)) fail(std::string("bailing_moe_v3_vl: ") + key + " has not one entry per layer");
+      for (size_t i = 0; i < a->size(); ++i) v[i] = float((*a)[i].as_double());
+    }
+    return v;
+  };
+  c.lim_e = lims("expert_swiglu_limit_list");
+  c.lim_s = lims("share_expert_swiglu_limit_list");
+  // M-RoPE: the checkpoint's [t, h, w] (top level; the HF text config never receives it), h / w
+  // alternating over the first h + w frequencies (even h, odd w), t over the rest (docs/lingsante.md 0)
+  std::vector<int64_t> sec;
+  for (const json::Value* s : {root.get("mrope_section"), tc.get("mrope_section")})
+    if (s && s->is_array() && sec.empty())
+      for (const auto& n : s->as_array()) sec.push_back(n.as_int());
+  if (sec.size() != 3) sec = {int64_t(c.rot / 2), 0, 0};
+  if (sec[0] + sec[1] + sec[2] != c.rot / 2) fail("bailing_moe_v3_vl: mrope_section does not sum to qk_rope_head_dim / 2");
+  const int sp = int(sec[1] + sec[2]);
+  for (int f = 0; f < c.rot / 2 && f < 32; ++f) c.rope_sel[f] = f < sp ? (f % 2 == 0 ? 1 : 2) : 0;
+  if (tc.get_string("score_function", "sigmoid") != "sigmoid") fail("bailing_moe_v3_vl: score_function is not sigmoid");
+  if (!tc.get_bool("moe_router_enable_expert_bias", true)) fail("bailing_moe_v3_vl: router without expert bias");
+  if (!tc.get_bool("no_kda_lora", true) || tc.get_bool("use_kda_lora", false))
+    fail("bailing_moe_v3_vl: KDA LoRA gates are not supported");
+  if (tc.get_bool("use_nGPT", false) || tc.get_bool("value_norm", false) || tc.get_bool("up_proj_norm", false) ||
+      tc.get_bool("scale_router_input", false) || tc.get_bool("use_mla_nope", false))
+    fail("bailing_moe_v3_vl: an unsupported variant flag is set");
+  if (int(tc.get_int("num_nextn_predict_layers", 0)) != 0) fail("bailing_moe_v3_vl: MTP layers are not supported yet");
   return c;
 }
 
