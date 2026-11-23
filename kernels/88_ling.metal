@@ -252,6 +252,195 @@ kernel void ling_mla_attn_ref(device const float* QL [[buffer(0)]], device const
   }
 }
 
+// ---------------------------------------------------------------- MLA on forest's paged pool
+// The pool runs with kv_dim 288: a token's block share is a "K" row of 288 halves and a "V" row
+// of 288 halves, which together hold its 576-half cache entry (entry[0..287] | entry[288..575]:
+// the normed latent in 0..511, the rotated rope key in 512..575). Batch rows' entries go to
+// Kb / Vb [rows][288] first, so forest's kv_save, block copies and checkpoints work unchanged.
+// Inputs come from the fused projection X (fp32 [rows][ld]); positions are forest's int4 {t,h,w,0}.
+struct LingMlaPagedParams {
+  int H, ld, q_off, kva_off, g_off, bt, n_trees, eps_bits;
+  float theta;
+  int sel[32];
+  ulong kv_base;
+};
+
+// kv_a -> Kb / Vb. One threadgroup of 256 per row.
+kernel void ling_mla_kv_p(device const float* X [[buffer(0)]], device const half* nw [[buffer(1)]],
+                          device const int4* pos [[buffer(2)]], device half* Kb [[buffer(3)]],
+                          device half* Vb [[buffer(4)]], constant LingMlaPagedParams& p [[buffer(5)]],
+                          uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float red[8];
+  device const float* x = X + ulong(row) * ulong(p.ld) + ulong(p.kva_off);
+  float ss = 0.0f;
+  for (int i = int(tid); i < 512; i += 256) ss += x[i] * x[i];
+  ss = simd_sum(ss);
+  if (lane == 0) red[sg] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = 0.0f;
+  for (int i = 0; i < 8; ++i) tot += red[i];
+  const float r = rsqrt(tot / 512.0f + as_type<float>(p.eps_bits));
+  device half* k = Kb + ulong(row) * 288;
+  device half* v = Vb + ulong(row) * 288;
+  for (int i = int(tid); i < 512; i += 256) {
+    const half y = half(x[i] * r * float(nw[i]));
+    if (i < 288) k[i] = y;
+    else v[i - 288] = y;
+  }
+  if (tid < 32) {
+    const int f = int(tid);
+    const int4 ps = pos[row];
+    const int s = p.sel[f];
+    const float ang = float(s == 0 ? ps.x : s == 1 ? ps.y : ps.z) * pow(p.theta, -float(2 * f) / 64.0f);
+    const float2 y = ling_rot(float2(x[512 + 2 * f], x[513 + 2 * f]), ang);
+    v[224 + 2 * f] = half(y.x);
+    v[225 + 2 * f] = half(y.y);
+  }
+}
+
+// q -> absorbed queries QL [rows][H][576] (as ling_mla_q, from X at q_off with int4 positions).
+kernel void ling_mla_q_p(device const float* X [[buffer(0)]], device const half* Wk [[buffer(1)]],  // [H][128][512]
+                         device const int4* pos [[buffer(2)]], device float* QL [[buffer(3)]],
+                         constant LingMlaPagedParams& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  const int row = int(g.x), h = int(g.y);
+  threadgroup float qn[128];
+  device const float* q = X + ulong(row) * ulong(p.ld) + ulong(p.q_off) + ulong(h) * 192;
+  if (tid < 128) qn[tid] = q[tid];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const half* w = Wk + ulong(h) * 128 * 512;
+  device float* o = QL + (ulong(row) * ulong(p.H) + ulong(h)) * 576;
+  for (int c = int(tid); c < 512; c += 256) {
+    float a = 0.0f;
+    for (int d = 0; d < 128; ++d) a += qn[d] * float(w[d * 512 + c]);
+    o[c] = a;
+  }
+  if (tid < 32) {
+    const int f = int(tid);
+    const int4 ps = pos[row];
+    const int s = p.sel[f];
+    const float ang = float(s == 0 ? ps.x : s == 1 ? ps.y : ps.z) * pow(p.theta, -float(2 * f) / 64.0f);
+    const float2 y = ling_rot(float2(q[128 + 2 * f], q[129 + 2 * f]), ang);
+    o[512 + 2 * f] = y.x;
+    o[513 + 2 * f] = y.y;
+  }
+}
+
+// Paged attention, online softmax (no score scratch). Grid (rows, H), 256 threads. A row sees
+// its tree's P cached entries (through the block table) and the batch entries forest's desc
+// allows: batch key j (relative to the tree) when j < d.z (root rows) or d.x <= j <= rr.
+// Keys go in chunks of 256: thread t scores key t of the chunk; then each thread accumulates
+// latent dims t and t + 256 over the chunk. Correct first; a simdgroup-matrix kernel replaces it
+// once parity holds.
+static inline device const half* ling_entry(int j, int P, int base, int table, device const half* kvl,
+                                            device const int* blocks, device const half* Kb,
+                                            device const half* Vb, int bt, bool second) {
+  if (j < P) {
+    const ulong b = ulong(blocks[table + j / bt]);
+    const ulong blk = ulong(bt) * 288;
+    return kvl + (b * 2 + (second ? 1 : 0)) * blk + ulong(j % bt) * 288;
+  }
+  return (second ? Vb : Kb) + ulong(base + j - P) * 288;
+}
+
+kernel void ling_mla_attn_p(device const float* QL [[buffer(0)]], device const half* Kb [[buffer(1)]],
+                            device const half* Vb [[buffer(2)]], device const half* kv [[buffer(3)]],
+                            device const int* blocks [[buffer(4)]], device const int4* desc [[buffer(5)]],
+                            device const int4* trees [[buffer(6)]],  // AttnTree {base, P, table, M}
+                            device float* OL [[buffer(7)]], constant LingMlaPagedParams& p [[buffer(8)]],
+                            uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const int row = int(g.x), h = int(g.y);
+  int4 t = int4(0, 0, 0, 0);
+  for (int i = 0; i < p.n_trees; ++i) {
+    const int4 ti = trees[i];
+    if (row >= ti.x && row < ti.x + ti.w) { t = ti; break; }
+  }
+  if (t.w == 0) return;  // a row of no tree (padding)
+  const int base = t.x, P = t.y, table = t.z, rr = row - base;
+  const int4 d = desc[row];
+  // Visible keys: 0 .. P-1 cached, then batch j in [0, d.z) and [d.x, rr]. Walk an index list of
+  // n = P + d.z + (rr - d.x + 1) keys (the two batch ranges do not overlap: d.z <= d.x).
+  const int nz = d.z, ns = rr - d.x + 1, n = P + nz + ns;
+  device const half* kvl = kv + p.kv_base;
+  threadgroup float qs[576];
+  threadgroup float sc[256];
+  threadgroup float red[8];
+  device const float* q = QL + (ulong(row) * ulong(p.H) + ulong(h)) * 576;
+  for (int i = int(tid); i < 576; i += 256) qs[i] = q[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float scale = rsqrt(192.0f);
+  float m_run = -INFINITY, l_run = 0.0f, o0 = 0.0f, o1 = 0.0f;
+  for (int c0 = 0; c0 < n; c0 += 256) {
+    const int idx = c0 + int(tid);
+    float s = -INFINITY;
+    if (idx < n) {
+      const int j = idx < P ? idx : idx < P + nz ? P + (idx - P) : P + d.x + (idx - P - nz);
+      device const half* e0 = ling_entry(j, P, base, table, kvl, blocks, Kb, Vb, p.bt, false);
+      device const half* e1 = ling_entry(j, P, base, table, kvl, blocks, Kb, Vb, p.bt, true);
+      float a = 0.0f;
+      for (int i = 0; i < 288; ++i) a += qs[i] * float(e0[i]);
+      for (int i = 0; i < 288; ++i) a += qs[288 + i] * float(e1[i]);
+      s = a * scale;
+    }
+    float mx = simd_max(s);
+    if (lane == 0) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (int i = 1; i < 8; ++i) mx = max(mx, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m_new = max(m_run, mx);
+    const float e = idx < n ? exp(s - m_new) : 0.0f;
+    sc[tid] = e;
+    float z = simd_sum(e);
+    if (lane == 0) red[sg] = z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float zt = 0.0f;
+    for (int i = 0; i < 8; ++i) zt += red[i];
+    const float corr = m_run == -INFINITY ? 0.0f : exp(m_run - m_new);
+    l_run = l_run * corr + zt;
+    o0 *= corr;
+    o1 *= corr;
+    const int cn = min(256, n - c0);
+    for (int k = 0; k < cn; ++k) {
+      const int ix = c0 + k;
+      const int j = ix < P ? ix : ix < P + nz ? P + (ix - P) : P + d.x + (ix - P - nz);
+      const float w = sc[k];
+      // latent dim tid (< 288: first row) and tid + 256 (256..511: 256..287 first row, rest second row)
+      device const half* e0 = ling_entry(j, P, base, table, kvl, blocks, Kb, Vb, p.bt, false);
+      device const half* e1 = ling_entry(j, P, base, table, kvl, blocks, Kb, Vb, p.bt, true);
+      o0 += w * float(e0[tid]);
+      const int c1 = int(tid) + 256;
+      o1 += w * float(c1 < 288 ? e0[c1] : e1[c1 - 288]);
+    }
+    m_run = m_new;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  device float* o = OL + (ulong(row) * ulong(p.H) + ulong(h)) * 512;
+  const float inv = l_run > 0.0f ? 1.0f / l_run : 0.0f;
+  o[tid] = o0 * inv;
+  o[tid + 256] = o1 * inv;
+}
+
+// Latent outputs -> the dense projection's input Y (half [rows][H * 128]), times sigmoid of the
+// head gate read from X at g_off. Grid (rows, H), 128 threads.
+kernel void ling_mla_v_p(device const float* OL [[buffer(0)]], device const half* Wv [[buffer(1)]],
+                         device const float* X [[buffer(2)]], device half* Y [[buffer(3)]],
+                         constant LingMlaPagedParams& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  const int row = int(g.x), h = int(g.y);
+  threadgroup float ol[512];
+  device const float* src = OL + (ulong(row) * ulong(p.H) + ulong(h)) * 512;
+  for (int i = int(tid); i < 512; i += 128) ol[i] = src[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const half* w = Wv + (ulong(h) * 128 + tid) * 512;
+  float a = 0.0f;
+  for (int c = 0; c < 512; ++c) a += ol[c] * float(w[c]);
+  const float gate = 1.0f / (1.0f + exp(-X[ulong(row) * ulong(p.ld) + ulong(p.g_off + h)]));
+  Y[(ulong(row) * ulong(p.H) + ulong(h)) * 128 + tid] = half(a * gate);
+}
+
 // ---------------------------------------------------------------- KDA (Kimi delta attention)
 // The forest path's conv_prep already gives KDA's q / k / v (depthwise causal conv 4,
 // silu, FLA l2 norm of q and k with q scaled by 1/sqrt(128)) and conv_state_save its
