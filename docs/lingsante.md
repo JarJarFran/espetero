@@ -83,3 +83,29 @@ LingSante goes into the **forest path** (`forest.h`, `config.h`) as new layer ki
 `tools/lingsante_ref.py`: numpy fp32 on the BF16 shards (and on the dequantized 4-bit weights, to separate kernel error
 from quantization error). It dumps per-layer residuals, routes and logits, which are compared layer by layer with the
 engine's dumps.
+
+## 5. Forest integration plan (from the integration map, 23 Nov)
+Precedent: q3moe / lfm2 have their own `*_encode_layers` header and loader file; LingSante does the same, so the
+Qwen loop is untouched (bit-identical by construction).
+- `src/model/impl/ling_load.h` (new, included like `qwen4_load.h`): names under `model.` (`word_embeddings`,
+  `layers.N.attention.*`, `mlp.gate.{weight,expert_bias}`, `mlp.shared_experts.*`, `mlp.switch_mlp.*`, `norm`),
+  untied `lm_head`; the MLA `kv_b_proj` split into Wk / Wv halves [H][128][512] at load; KDA projections fused as
+  one run `[q; k; v; f; g; b]` (lin_ld = C + 2Vd + Hv); conv weights q|k|v concatenated (C = 3·4096 channels);
+  expert_bias as a float buffer. `Layer` gains: `expert_bias`, `wk`, `wv`, `kv_norm`, `mla_g` (g_proj 2560→32),
+  `lim_e`, `lim_s`.
+- Family check: `bailing_moe_v3_vl` in `mlx_type_supported`; `load.h` dispatches `config_from_ling` + `load_ling`
+  before the `language_model.model.` check.
+- KV pool: `K.kv_dim = 288` for ling, so a token's block share `2·288 = 576` halves is exactly the MLA cache entry
+  (halves 0-287 in the "K" part, 288-575 in the "V" part of the block). Block copies, CoW and checkpoint files then
+  work unchanged. The MLA kernels get a paged variant reading entry j through the block table.
+- KDA state: the GDN slot layout fits (conv history 3·C floats with conv 4; state Hv·Dv·Dk = 32·128·128 fp32). The
+  KDA recurrence/chunk kernels (glm5's math) get forest's segment tables (DeltaSeg / ConvSave) and slot bases.
+  Per-channel gates need a `[rows][H·128]` scratch (GDN's `s.gb` is per head).
+- `ling_encode_layers` (`src/model/impl/ling.h`, dispatched on `c.ling` beside `c.lfm2`): rmsnorm → KDA or MLA →
+  residual → rmsnorm → dense MLP (layers < n_dense) or MoE (router GEMM, `ling_route`, the existing sort / grouped
+  GEMVs / combine; shared expert ungated via sgate) → residual.
+- SwiGLU clamp (layers 35-41 only): a function-constant variant of the gate/up epilogue (`kAct` value 3 = silu then
+  clamp, the limit passed in the params) for the grouped expert GEMVs and `shared_mlp_in`; layers without a limit
+  use the plain silu pipelines.
+- Positions: `meta.pos` int4 {t,h,w,0} per row is what the paged MLA kernels read (the contiguous test kernels'
+  [3][rows] layout stays for the unit test only).
