@@ -1035,8 +1035,8 @@ class MetalModel final : public NativeModel {
   }
 
   void set_activation_sink(ActivationSink* sink) override {
-    if (sink && ((m_.cfg.gemma && m_.cfg.E) || m_.cfg.q3moe || m_.cfg.lfm2 || m_.cfg.ling))
-      fail("calibration taps: Qwen3.5-family (with Qwen4-Exp) and dense Gemma 4 models only");
+    if (sink && ((m_.cfg.gemma && m_.cfg.E) || m_.cfg.q3moe || m_.cfg.lfm2))
+      fail("calibration taps: Qwen3.5-family (with Qwen4-Exp), dense Gemma 4 and LingSante models only");
     m_.tap_sink = sink;
   }
   void set_profile(bool on) override {
