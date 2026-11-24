@@ -117,7 +117,7 @@ inline Layer load_ling_layer(Model& m, const WeightSource& src, int li, int inde
   return L;
 }
 
-inline void load_ling(Model& m, const WeightSource& src) {
+inline void load_ling(Model& m, const WeightSource& src, const json::Value& root, bool want_vision) {
   Config& c = m.cfg;
   c.validate();
   if (!src.has("model.word_embeddings.weight")) fail("expected a bailing_moe_v3_vl checkpoint (model.word_embeddings.weight)");
@@ -139,7 +139,10 @@ inline void load_ling(Model& m, const WeightSource& src) {
   float* f = (float*)ptr(m.inv_freq);
   for (int i = 0; i < c.rot / 2; ++i) f[i] = float(1.0 / std::pow(c.theta, double(2 * i) / double(c.rot)));
   m.rope_sel = m.arena->copy(c.rope_sel, sizeof(int32_t) * 32);
-  // (vision: model.visual.* and linear_proj.*, docs/lingsante.md 2, comes after text parity)
+  // Vision (docs/lingsante.md 2): the Qwen3-VL tower under model.visual., linear_proj as its merger MLP
+  // (skipped when the load asks for no vision: the weights are not read).
+  const VisionConfig vc = vision_from_ling(root);
+  if (vc.present && want_vision) load_vision(m, src, vc, "model.visual.");
 }
 
 }  // namespace espetero::native

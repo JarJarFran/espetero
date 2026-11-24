@@ -240,10 +240,15 @@ struct VisionConfig {
   // every patch and a LayerNorm over each 2x2 merged row (4 D) before the
   // projector (proj = 4 D, GELU, then out).
   bool minicpm = false;
+  // LingSante (bailing_moe_v3_vl, vision_from_ling): the Qwen3-VL tower above without a merger MLP
+  // (disable_merger_proj: the 2x2 merged rows of merger.norm are the output) and the language model's
+  // projector linear_proj (4 D -> proj, GELU (erf), proj -> out) in the merger's place; the position
+  // table's taps and weights as the reference computes them (torch.linspace, w00 = 1 - dh - w01).
+  bool ling = false;
   int patch_dim() const { return in_ch * tps * patch * patch; }
   int unified_dim() const { return in_ch * patch * patch * merge * merge; }
   int Ip() const { return (I + 63) / 64 * 64; }
-  int merger_hidden() const { return siglip ? proj : 4 * D; }
+  int merger_hidden() const { return siglip || ling ? proj : 4 * D; }
 
   void validate(int text_hidden) {
     if (unified) {
@@ -261,7 +266,7 @@ struct VisionConfig {
     }
     side = int(std::lround(std::sqrt(double(n_pos))));
     if (merge != 2 || side * side != n_pos || D % 64 || out != text_hidden || tps != (siglip ? 1 : 2) ||
-        (siglip && (proj % 64 || (!minicpm && patch_dim() % 64))))
+        (siglip && (proj % 64 || (!minicpm && patch_dim() % 64))) || (ling && (siglip || proj % 64 || proj < 64)))
       fail("unsupported vision geometry");
     for (size_t j = 0; j < deepstack.size(); ++j)
       if (deepstack[j] < 0 || deepstack[j] >= depth || (j > 0 && deepstack[j] <= deepstack[j - 1]))
@@ -709,6 +714,37 @@ inline VisionConfig vision_from_lfm2(const json::Value& root) {
   v.merge = int(root.get_int("downsample_factor", 2));
   v.proj = int(root.get_int("projector_hidden_size", 0));
   v.out = tcp && tcp->is_object() ? int(tcp->get_int("hidden_size", 0)) : 0;
+  v.present = v.depth > 0;
+  return v;
+}
+
+// LingSante's vision_config (qwen3_moe_vit): a dense Qwen3-VL tower with disable_merger_proj and no
+// DeepStack mergers; the projector (linear_proj) maps 4 D to the text width through a hidden of the
+// text width (docs/lingsante.md 2).
+inline VisionConfig vision_from_ling(const json::Value& root) {
+  VisionConfig v;
+  const json::Value* vcp = root.get("vision_config");
+  const json::Value* tcp = root.get("text_config");
+  if (!vcp || !vcp->is_object() || !tcp || !tcp->is_object()) return v;
+  const json::Value& vc = *vcp;
+  if (vc.get_string("model_type", "") != "qwen3_moe_vit") fail("LingSante: vision model_type is not qwen3_moe_vit");
+  if (!vc.get_bool("disable_merger_proj", false)) fail("LingSante: towers with a merger MLP are not supported");
+  if (const json::Value* ds = vc.get("deepstack_visual_indexes"); ds && ds->is_array() && ds->size())
+    fail("LingSante: towers with DeepStack mergers are not supported");
+  if (vc.get_string("hidden_act", "gelu_pytorch_tanh") != "gelu_pytorch_tanh")
+    fail("unsupported vision activation " + vc.get_string("hidden_act", ""));
+  v.ling = true;
+  v.depth = int(vc.get_int("depth", 0));
+  v.D = int(vc.get_int("hidden_size", 0));
+  v.I = int(vc.get_int("intermediate_size", 0));
+  v.heads = int(vc.get_int("num_heads", 0));
+  v.patch = int(vc.get_int("patch_size", 16));
+  v.tps = int(vc.get_int("temporal_patch_size", 2));
+  v.merge = int(vc.get_int("spatial_merge_size", 2));
+  v.in_ch = int(vc.get_int("in_channels", 3));
+  v.n_pos = int(vc.get_int("num_position_embeddings", 0));
+  v.out = int(tcp->get_int("hidden_size", 0));
+  v.proj = v.out;  // linear_proj.0: [text hidden][4 D] (checked against the tensor at load)
   v.present = v.depth > 0;
   return v;
 }

@@ -336,6 +336,197 @@ class Ref:
         return None
 
 
+
+# ---- vision (docs/lingsante.md 2; --image / --vision-pixels)
+def layernorm(x, w, b, eps):
+    x = x.astype(np.float32)
+    mu = x.mean(-1, keepdims=True)
+    var = ((x - mu) ** 2).mean(-1, keepdims=True)
+    return ((x - mu) / np.sqrt(var + np.float32(eps)) * w + b).astype(np.float32)
+
+
+def gelu_tanh(x):
+    x = x.astype(np.float32)
+    return (0.5 * x * (1.0 + np.tanh(np.float32(np.sqrt(2.0 / np.pi)) * (x + np.float32(0.044715) * x * x * x)))).astype(np.float32)
+
+
+_erf = np.vectorize(__import__("math").erf, otypes=[np.float64])
+
+
+def gelu_erf(x):
+    x64 = x.astype(np.float64)
+    return (0.5 * x64 * (1.0 + _erf(x64 / np.sqrt(2.0)))).astype(np.float32)
+
+
+def bf16(a):
+    u = np.asarray(a, np.float32).view(np.uint32)
+    u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000  # round to nearest even
+    return u.view(np.float32)
+
+
+def torch_linspace(end, n):
+    """torch.linspace(0, end, n) in float32 (the first half from the start, the second from the end)."""
+    out = np.zeros(n, np.float32)
+    step = np.float32(end) / np.float32(n - 1) if n > 1 else np.float32(0)
+    for i in range(n):
+        out[i] = step * np.float32(i) if i < n // 2 else np.float32(end) - step * np.float32(n - 1 - i)
+    return out
+
+
+def smart_resize(h, w, factor=32, min_pixels=4096, max_pixels=4194304):
+    """image_processing_bailingmm2.smart_resize (Python's round: half to even)."""
+    import math
+    if max(h, w) / min(h, w) > 200:
+        raise ValueError("absolute aspect ratio must be smaller than 200")
+    hb, wb = round(h / factor) * factor, round(w / factor) * factor
+    if hb * wb > max_pixels:
+        beta = math.sqrt((h * w) / max_pixels)
+        hb, wb = max(factor, math.floor(h / beta / factor) * factor), max(factor, math.floor(w / beta / factor) * factor)
+    elif hb * wb < min_pixels:
+        beta = math.sqrt(min_pixels / (h * w))
+        hb, wb = math.ceil(h * beta / factor) * factor, math.ceil(w * beta / factor) * factor
+    return hb, wb
+
+
+def preprocess(path, pre, max_pixels):
+    """BailingMM2ImageProcessor._preprocess for one still image (transformers' numpy path: PIL bicubic resize of
+    the uint8 RGB image, rescale in float64 then float32, normalize, the frame repeated to temporal_patch_size,
+    patches in the merge-window order). Returns (patch rows float32 [P, C * T * p * p], (t, gh, gw))."""
+    from PIL import Image
+    p, tp, m = pre["patch_size"], pre["temporal_patch_size"], pre["merge_size"]
+    lo = pre.get("size", {}).get("shortest_edge", pre.get("min_pixels", 4096))
+    hi = min(pre.get("size", {}).get("longest_edge", pre.get("max_pixels", 4194304)), max_pixels)
+    im = Image.open(path).convert("RGB")
+    W, H = im.size
+    rh, rw = smart_resize(H, W, p * m, min(lo, hi), hi)
+    im = im.resize((rw, rh), resample=Image.BICUBIC)
+    x = (np.asarray(im).astype(np.float64) * (1 / 255)).astype(np.float32)  # [H, W, 3]
+    mean, std = np.array(pre["image_mean"], np.float32), np.array(pre["image_std"], np.float32)
+    x = ((x - mean) / std).astype(np.float32).transpose(2, 0, 1)[None]  # [1, 3, H, W]
+    x = np.concatenate([x] * tp, 0)  # [tp, 3, H, W]
+    gt, gh, gw = 1, rh // p, rw // p
+    x = x.reshape(gt, tp, 3, gh // m, m, p, gw // m, m, p).transpose(0, 3, 6, 4, 7, 2, 1, 5, 8)
+    return np.ascontiguousarray(x.reshape(gt * gh * gw, 3 * tp * p * p)), (gt, gh, gw)
+
+
+class Vision:
+    """BailingMoeV3VLVisionModel + linear_proj (modeling_bailing_moe_v3_vl.py), fp32 on the bf16 weights.
+    The position-table weights are rounded to bf16 as the reference casts them to the table's dtype."""
+
+    def __init__(self, ck, root):
+        vc = root["vision_config"]
+        self.ck, self.pfx = ck, "model.visual."
+        self.depth, self.D, self.heads = vc["depth"], vc["hidden_size"], vc["num_heads"]
+        self.hd, self.m = self.D // self.heads, vc["spatial_merge_size"]
+        self.side = int(round(vc["num_position_embeddings"] ** 0.5))
+        assert vc.get("disable_merger_proj") and not vc.get("deepstack_visual_indexes")
+
+    def v(self, name):
+        return self.ck.get(name).astype(np.float32)
+
+    def lin(self, x, name):
+        return (x.astype(np.float32) @ self.v(name + ".weight").reshape(-1, x.shape[-1]).T + self.v(name + ".bias")).astype(np.float32)
+
+    def pos_embed(self, grids):
+        S, m, tab, outs = self.side, self.m, self.v(self.pfx + "pos_embed.weight"), []
+        for t, h, w in grids:
+            hi, wi = torch_linspace(S - 1, h), torch_linspace(S - 1, w)
+            hf, wf = hi.astype(np.int64), wi.astype(np.int64)
+            hc, wc = np.minimum(hf + 1, S - 1), np.minimum(wf + 1, S - 1)
+            dh, dw = (hi - hf).astype(np.float32), (wi - wf).astype(np.float32)
+            DH, DW = np.meshgrid(dh, dw, indexing="ij")
+            w11 = (DH * DW).astype(np.float32)
+            w10 = (DH - w11).astype(np.float32)
+            w01 = (DW - w11).astype(np.float32)
+            w00 = ((np.float32(1) - DH) - w01).astype(np.float32)
+            HF, WF = np.meshgrid(hf, wf, indexing="ij")
+            HC, WC = np.meshgrid(hc, wc, indexing="ij")
+            idx = [(HF * S + WF), (HF * S + WC), (HC * S + WF), (HC * S + WC)]
+            e = sum(tab[i.reshape(-1)] * bf16(wt.reshape(-1, 1)) for i, wt in zip(idx, (w00, w01, w10, w11)))
+            e = e.reshape(h // m, m, w // m, m, -1).transpose(0, 2, 1, 3, 4).reshape(-1, e.shape[-1])
+            outs.append(np.concatenate([e] * t, 0))
+        return np.concatenate(outs, 0).astype(np.float32)
+
+    def rot(self, grids):
+        m, hd, outs = self.m, self.hd, []
+        for t, h, w in grids:
+            hp = np.broadcast_to(np.arange(h)[:, None], (h, w)).reshape(h // m, m, w // m, m).transpose(0, 2, 1, 3).ravel()
+            wp = np.broadcast_to(np.arange(w)[None, :], (h, w)).reshape(h // m, m, w // m, m).transpose(0, 2, 1, 3).ravel()
+            outs.append(np.tile(np.stack([hp, wp], -1), (t, 1)))
+        pos = np.concatenate(outs, 0)
+        rd = hd // 2
+        inv = (1.0 / (10000.0 ** (np.arange(0, rd, 2, dtype=np.float32) / np.float32(rd)))).astype(np.float32)
+        ang = np.concatenate([pos[:, :1] * inv[None], pos[:, 1:] * inv[None]], 1).astype(np.float32)  # [P, hd / 2]
+        ang = np.concatenate([ang, ang], 1)  # [P, hd]
+        return np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
+
+    def attn(self, x, b, cos, sin, segs):
+        P, H, hd = x.shape[0], self.heads, self.hd
+        qkv = self.lin(x, b + "attn.qkv")
+        q, k, v = (qkv[:, i * self.D:(i + 1) * self.D].reshape(P, H, hd) for i in range(3))
+        def rope(z):
+            half = hd // 2
+            rz = np.concatenate([-z[..., half:], z[..., :half]], -1)
+            return (z * cos[:, None] + rz * sin[:, None]).astype(np.float32)
+        q, k = rope(q), rope(k)
+        o = np.zeros((P, H, hd), np.float32)
+        for a, e in segs:
+            s = np.einsum("qhd,khd->hqk", q[a:e], k[a:e]) * np.float32(hd ** -0.5)
+            o[a:e] = np.einsum("hqk,khd->qhd", softmax(s), v[a:e])
+        return self.lin(o.reshape(P, self.D), b + "attn.proj")
+
+    def forward(self, pixels, grids, out=None):
+        """pixels [P, C * T * p * p] float32, grids [(t, gh, gw)]: the projector's rows [P / 4, out]."""
+        dump = (lambda n, a: a.astype(np.float32).tofile(os.path.join(out, n))) if out else (lambda n, a: None)
+        x = self.lin(pixels, self.pfx + "patch_embed.proj") + self.pos_embed(grids)
+        dump("V_x.f32", x)
+        cos, sin = self.rot(grids)
+        segs, a = [], 0
+        for t, h, w in grids:
+            for _ in range(t):
+                segs.append((a, a + h * w))
+                a += h * w
+        for i in range(self.depth):
+            t0 = time.time()
+            b = f"{self.pfx}blocks.{i}."
+            x = x + self.attn(layernorm(x, self.v(b + "norm1.weight"), self.v(b + "norm1.bias"), 1e-6), b, cos, sin, segs)
+            y = layernorm(x, self.v(b + "norm2.weight"), self.v(b + "norm2.bias"), 1e-6)
+            x = (x + self.lin(gelu_tanh(self.lin(y, b + "mlp.linear_fc1")), b + "mlp.linear_fc2")).astype(np.float32)
+            dump(f"V_b{i}.f32", x)
+            print(f"vision block {i}: {time.time() - t0:.1f} s", file=sys.stderr)
+        n = layernorm(x, self.v(self.pfx + "merger.norm.weight"), self.v(self.pfx + "merger.norm.bias"), 1e-6)
+        dump("V_norm.f32", n)
+        mid = gelu_erf(self.lin(n.reshape(-1, 4 * self.D), "linear_proj.0"))
+        dump("V_mid.f32", mid)
+        y = self.lin(mid, "linear_proj.2")
+        dump("V_out.f32", y)
+        return y
+
+
+def rope_index(ids, grids, image_id, merge=2):
+    """BailingMoeV3VLModel.get_rope_index for images (body-diagonal: t = s + 2 a, h / w centred on t; the text
+    after an image continues at max(t) + 1). Returns pos3 [3, T] int64."""
+    ids, out, st, last_t = list(ids), [], 0, None
+    for t, h, w in grids:
+        ed = ids.index(image_id, st)
+        gh, gw = h // merge, w // merge
+        st_idx = last_t + 1 if last_t is not None else 0
+        text = np.arange(ed - st) + st_idx
+        if len(text):
+            out.append(np.stack([text] * 3))
+        ti = np.repeat(np.arange(t) * 2, gh * gw) + (ed - st) + st_idx
+        hi = np.tile(np.repeat(np.arange(gh), gw), t) - (gh - 1) // 2 + ti
+        wi = np.tile(np.arange(gw), t * gh) - (gw - 1) // 2 + ti
+        out.append(np.stack([ti, hi, wi]))
+        last_t = int(ti.max())
+        st = ed + t * gh * gw
+    if st < len(ids):
+        st_idx = last_t + 1 if last_t is not None else 0
+        text = np.arange(len(ids) - st) + st_idx
+        out.append(np.stack([text] * 3))
+    return np.concatenate(out, 1).astype(np.int64) if out else np.repeat(np.arange(len(ids))[None], 3, 0)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
@@ -346,6 +537,14 @@ def main():
     ap.add_argument("--mlx", action="store_true", help="MODEL is tools/lingsante_convert.py output: dequantize it (mlx.core)")
     ap.add_argument("--force-routes", metavar="DIR", help="use the routed experts in DIR/route<l>.i32 (weights from "
                     "this run's router logits at those experts), as ESPETERO_LING_FORCE_ROUTES does in the engine")
+    ap.add_argument("--image", action="append", default=[], metavar="FILE",
+                    help="an image, preprocessed here (PIL bicubic, the processor's settings); repeat for more")
+    ap.add_argument("--vision-pixels", metavar="DIR",
+                    help="the engine's dumped patch rows (ESPETERO_VIT_DUMP: DIR/V<n>_pixels.f32 and V<n>_grid.txt, n = "
+                         "--vision-pass) in place of --image, so the tower is checked on the engine's own input")
+    ap.add_argument("--vision-pass", type=int, default=1)
+    ap.add_argument("--image-pixels", type=int, default=1003520, help="the pixel budget (the engine's default)")
+    ap.add_argument("--vision-only", action="store_true", help="run the tower (V_*.f32 dumps) and stop")
     a = ap.parse_args()
     r = Ref(a.model, mlx=a.mlx)
     r.force_routes = a.force_routes
@@ -354,12 +553,37 @@ def main():
         for k in sorted(x for x in r.ck.loc if x.startswith(pre) and ".experts." not in x):
             print(k, r.ck.loc[k][3], r.ck.loc[k][4])
         return
-    ids = [int(x) for x in a.tokens.split(",")]
     os.makedirs(a.out, exist_ok=True)
+    rows = grids = None
+    if a.image or a.vision_pixels:
+        if a.vision_pixels:
+            pfx = os.path.join(a.vision_pixels, f"V{a.vision_pass}_")
+            grids = [tuple(int(v) for v in ln.split()[2:5]) for ln in open(pfx + "grid.txt") if ln.strip()]
+            pd = 3 * r.root["vision_config"]["temporal_patch_size"] * r.root["vision_config"]["patch_size"] ** 2
+            pix = np.fromfile(pfx + "pixels.f32", np.float32).reshape(-1, pd)
+        else:
+            pre = json.load(open(os.path.join(a.model, "preprocessor_config.json")))
+            got = [preprocess(f, pre, a.image_pixels) for f in a.image]
+            pix, grids = np.concatenate([g[0] for g in got], 0), [g[1] for g in got]
+            pix.tofile(os.path.join(a.out, "pixels_ref.f32"))
+            open(os.path.join(a.out, "grid_ref.txt"), "w").write("".join(f"{t} {h} {w}\n" for t, h, w in grids))
+        print(f"vision: {pix.shape[0]} patch rows, grids {grids}", file=sys.stderr)
+        rows = Vision(r.ck, r.root).forward(pix, grids, a.out)
+        if a.vision_only:
+            return
+    ids = [int(x) for x in a.tokens.split(",")]
     json.dump({"ids": ids, "layers": a.layers or r.L, "mla_layers": [i for i, m in enumerate(r.mla) if m]},
               open(os.path.join(a.out, "case.json"), "w"))
     print(f"{len(ids)} tokens; MLA layers {[i for i, m in enumerate(r.mla) if m]}", file=sys.stderr)
-    r.forward(ids, a.layers or r.L, a.out)
+    pos3 = embeds = None
+    if rows is not None:
+        img = r.root["image_token_id"]
+        where = np.nonzero(np.asarray(ids) == img)[0]
+        assert len(where) == rows.shape[0], f"{len(where)} image placeholders for {rows.shape[0]} vision rows"
+        pos3 = rope_index(ids, grids, img, r.root["vision_config"]["spatial_merge_size"])
+        pos3.astype(np.int32).tofile(os.path.join(a.out, "pos3.i32"))
+        embeds = (where, rows)
+    r.forward(ids, a.layers or r.L, a.out, pos3=pos3, embeds=embeds)
 
 
 if __name__ == "__main__":

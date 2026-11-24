@@ -191,6 +191,10 @@ VISION_OBJS := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(VISION_SRC)) $(patsubst s
 $(BUILD)/vision_limits_test: tests/vision_limits_test.cpp $(VISION_OBJS) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
 
+# LingSante's centred image positions and processor settings (no model, no reference data).
+$(BUILD)/ling_vision_test: tests/ling_vision_test.cpp $(VISION_OBJS) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
+
 # Hugging Face ids, downloads into the hub cache from a fake Hub on 127.0.0.1,
 # model footprints and the memory check.
 HUB_OBJS := $(BUILD)/obj/server/hub.o $(BUILD)/obj/server/download.o $(BUILD)/obj/server/models.o $(BUILD)/obj/server/catalog.o \

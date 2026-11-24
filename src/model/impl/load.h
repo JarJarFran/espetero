@@ -351,8 +351,16 @@ inline void load_vision(Model& m, const WeightSource& src, VisionConfig c, const
             perm[dst] = mlx_order ? (((t * c.patch + y) * c.patch + x) * c.in_ch + ch) : dst;
           }
     m.vis.patch = load_vdense(m, e, tmp, src, v + "patch_embed.proj", c.D, c.patch_dim(), &perm);
-    m.vis.m1 = load_vdense(m, e, tmp, src, v + "merger.linear_fc1", 4 * c.D, 4 * c.D);
-    m.vis.m2 = load_vdense(m, e, tmp, src, v + "merger.linear_fc2", c.out, 4 * c.D);
+    if (c.ling) {  // LingSante: no merger MLP; the language model's projector linear_proj.{0,2} takes its place
+      if (src.tensor("linear_proj.0.weight").shape != std::vector<int64_t>{c.proj, 4 * c.D} ||
+          src.tensor("linear_proj.2.weight").shape != std::vector<int64_t>{c.out, c.proj})
+        fail("LingSante: linear_proj shapes differ from [text hidden][4 x vision hidden] and [text hidden][text hidden]");
+      m.vis.m1 = load_vdense(m, e, tmp, src, "linear_proj.0", c.proj, 4 * c.D);
+      m.vis.m2 = load_vdense(m, e, tmp, src, "linear_proj.2", c.out, c.proj);
+    } else {
+      m.vis.m1 = load_vdense(m, e, tmp, src, v + "merger.linear_fc1", 4 * c.D, 4 * c.D);
+      m.vis.m2 = load_vdense(m, e, tmp, src, v + "merger.linear_fc2", c.out, 4 * c.D);
+    }
     [e endEncoding];
     commit_wait(cb);
   }
@@ -906,7 +914,7 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     if (!mtp.empty() && mtp != "none") fail("--mtp: this LingSante checkpoint has no MTP head");
     m.format = "mlx";
     m.cfg = config_from_ling(src.config());
-    load_ling(m, src);
+    load_ling(m, src, src.config(), want_vision);
     return;
   }
   {  // LFM2 / LFM2-VL (lfm2_load.h): no drafting head

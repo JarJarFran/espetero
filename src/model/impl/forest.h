@@ -2398,7 +2398,9 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       pos[4 * r + 1] = ph;
       pos[4 * r + 2] = pw;
       pos[4 * r + 3] = 0;
-      pmax = std::max(pmax, std::max(pt, std::max(ph, pw)));
+      // LingSante: the next text position follows the t row only (its image rows' h / w are centred and may
+      // pass it; the reference's rope_deltas take max(t) + 1); Qwen3-VL's follows all three.
+      pmax = std::max(pmax, c.ling ? pt : std::max(pt, std::max(ph, pw)));
       if (j < T.save_len) pmax_save = pmax;
       for (int d = 1; d <= 3; ++d) {
         const int k = j - d;

@@ -1050,6 +1050,22 @@ std::vector<int32_t> Engine::mrope_positions(const std::vector<int32_t>& ids, co
     return pos;
   }
   const int merge = model_->info().vision_merge;
+  if (model_->info().family == "bailing_moe_v3_vl") {  // LingSante: centred image positions (vision::Spec::centred)
+    vision::Spec sp;
+    sp.image_token_id = image_token;
+    sp.merge = merge;
+    sp.centred = true;
+    std::vector<std::array<int, 3>> grids;
+    for (const PreparedImage& im : images) grids.push_back({im.grid_t, im.grid_h, im.grid_w});
+    try {
+      const auto p3 = vision::mrope_positions(ids, grids, sp, 0, next_pos);
+      for (size_t k = 0; k < p3.size(); ++k)
+        for (int d = 0; d < 3; ++d) pos[3 * k + size_t(d)] = p3[k][size_t(d)];
+    } catch (const std::invalid_argument& e) {
+      throw RequestError(422, e.what());
+    }
+    return pos;
+  }
   int nxt = 0;
   size_t i = 0, g = 0;
   while (i < ids.size()) {

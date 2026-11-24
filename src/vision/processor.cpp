@@ -67,6 +67,21 @@ Spec spec_from_config(const json::Value& cfg, const json::Value* pre, int64_t ma
     triple(pc->get("image_mean"), s.mean);
     triple(pc->get("image_std"), s.std);
   }
+  if (mt == "bailing_moe_v3_vl") {  // LingSante: its processor's pixel bounds (min 4096, max 4194304), the budget's cap
+    s.centred = true;
+    const json::Value* pc = pre && pre->is_object() ? pre->get("image_processor") : nullptr;
+    if (!pc || !pc->is_object()) pc = pre;
+    if (pc && pc->is_object()) {
+      const json::Value* sz = pc->get("size");
+      int64_t lo = pc->get_int("min_pixels", 0), hi = pc->get_int("max_pixels", 0);
+      if (sz && sz->is_object()) {
+        lo = sz->get_int("shortest_edge", lo);
+        hi = sz->get_int("longest_edge", hi);
+      }
+      if (hi > 0) s.max_pixels = std::min(s.max_pixels, hi);
+      if (lo > 0) s.min_pixels = std::min(lo, s.max_pixels);
+    }
+  }
   return s;
 }
 
@@ -446,6 +461,19 @@ std::vector<std::array<int32_t, 3>> mrope_positions(const std::vector<int32_t>& 
       if (ids[i + k] != spec.image_token_id)
         throw std::invalid_argument("image token run does not match its grid");
     size_t k = i;
+    if (spec.centred) {  // LingSante (the reference's get_rope_index): t = s + 2 a, h / w centred on it
+      const int64_t ch = (gh - 1) / 2, cw = (gw - 1) / 2;
+      for (int tt = 0; tt < t; tt++)
+        for (int hh = 0; hh < gh; hh++)
+          for (int ww = 0; ww < gw; ww++) {
+            const int64_t ti = nxt + 2 * tt;
+            pos[k++] = {int32_t(ti), int32_t(ti + hh - ch), int32_t(ti + ww - cw)};
+          }
+      nxt += 2 * (t - 1) + 1;
+      i += size_t(count);
+      g++;
+      continue;
+    }
     for (int tt = 0; tt < t; tt++)
       for (int hh = 0; hh < gh; hh++)
         for (int ww = 0; ww < gw; ww++)
