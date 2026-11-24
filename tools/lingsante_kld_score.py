@@ -175,7 +175,14 @@ def cmd_compare(a):
         lo, hi = np.percentile(draws, [2.5, 97.5])
         out[name] = {"R": float(ka.sum() / kb.sum()), "ci95": [float(lo), float(hi)], "windows": int(len(ka)),
                      "share_a_better": share}
+    ja, jb = json.loads((d / f"{a.a}.json").read_text()), json.loads((d / f"{a.b}.json").read_text())
+    out["size_ratio"] = ja["text_gb"] / jb["text_gb"]  # text tensors as stored (hub, 24 Nov: on every result line)
+    out["text_gb"] = [ja["text_gb"], jb["text_gb"]]
     print(json.dumps(out, indent=1))
+    for name in [*groups, "overall"]:
+        r = out[name]
+        print(f"{name:8s} R {r['R']:.4f}  95 % [{r['ci95'][0]:.4f}, {r['ci95'][1]:.4f}]  {a.a} better on "
+              f"{100 * r['share_a_better']:.0f} % of {r['windows']} windows  (size ratio {out['size_ratio']:.4f})")
     (d / f"compare-{a.a}-vs-{a.b}.json").write_text(json.dumps(out, indent=1))
 
 
