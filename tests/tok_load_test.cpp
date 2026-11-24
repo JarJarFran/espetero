@@ -36,6 +36,8 @@ namespace {
 // The Split regexes as tokenizer.json stores them (src/tok/pretok.cpp).
 const char* kLlama3 = R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
 const char* kLfm2 = R"re('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s)re";
+// LingSante: Qwen2's pieces with possessive quantifiers; splits as Qwen2.
+const char* kLing = R"re('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)re";
 
 std::string g_root;
 
@@ -220,6 +222,13 @@ int main() {
     CHECK(!T->add_bos());
     const std::vector<int32_t> ids = T->with_bos(T->encode("x"));
     CHECK(ids.size() == 1 && ids[0] == 2);
+  }
+
+  // ---- LingSante's spelling of the Qwen2 regex loads as Qwen2 (no BOS, as Qwen's files).
+  {
+    auto T = Tokenizer::from_hf_dir(dir_with("plain_ling", tokenizer_json(kLing, false, false), ""));
+    CHECK(T->pre_tokenizer_name() == "qwen2");
+    CHECK(!T->add_bos());
   }
 
   // ---- a Sequence of one ByteLevel decoder: LFM2 only (LFM2.5-VL-1.6B's file); refused for Llama 3 as before.

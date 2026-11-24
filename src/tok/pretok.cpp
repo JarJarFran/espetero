@@ -20,6 +20,14 @@ constexpr std::string_view kLlama3Regex =
 // non-space, where \s+ takes one character too.
 constexpr std::string_view kLfm2Regex =
     R"re('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s)re";
+// LingSante (inclusionAI Ling 3.x): Qwen2's pieces written differently. The
+// contractions and \s*[\r\n] are as in LFM2 above. The possessive ?+ and ++
+// change nothing: giving back the optional [^\r\n\p{L}\p{N}] would need a
+// letter where the class has none, and [\r\n]* after [^\s\p{L}\p{N}]++ always
+// matches (empty), so the greedy forms never backtrack either. \p{N} is one
+// digit and the tail is \s+ (Qwen2's, not Llama-3's or LFM2's).
+constexpr std::string_view kLingRegex =
+    R"re('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)re";
 
 }  // namespace
 
@@ -30,7 +38,7 @@ constexpr std::string_view kDeepSeekV3Regex =
 
 std::optional<SplitPattern> split_pattern_from_regex(std::string_view regex) {
   if (regex == kQwen35Regex) return SplitPattern::kQwen35;
-  if (regex == kQwen2Regex) return SplitPattern::kQwen2;
+  if (regex == kQwen2Regex || regex == kLingRegex) return SplitPattern::kQwen2;
   if (regex == kLlama3Regex) return SplitPattern::kLlama3;
   if (regex == kDeepSeekV3Regex) return SplitPattern::kDeepSeekV3;
   if (regex == kLfm2Regex) return SplitPattern::kLfm2;
