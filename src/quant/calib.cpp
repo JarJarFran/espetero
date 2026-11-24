@@ -175,6 +175,8 @@ class Sink : public ActivationSink {
     mlp_in_.resize(size_t(L));
     lm_ = o.layer_hi >= L;
     spark_ = cfg.get_string("model_type", "") == "spark2_5";
+    ling_ = cfg.get_string("model_type", "") == "bailing_moe_v3_vl";
+    n_dense_ = int(tc.get_int("first_k_dense_replace", 0));
   }
 
   void tap(int layer, int kind, const uint16_t* rows, int n, int width, const int32_t* ids, const int32_t* pos,
@@ -200,6 +202,26 @@ class Sink : public ActivationSink {
         case kMlpIn: add(P + "mlp.gate_proj", X, n, width, {P + "mlp.up_proj"}); break;
         case kDownIn: add(P + "mlp.down_proj", X, n, width, {}); break;
         default: fail("calibration: unknown tap kind " + std::to_string(kind));
+      }
+      return;
+    }
+    if (ling_) {  // LingSante (bailing_moe_v3_vl): the 6-bit file's names (model.*); MLP-side taps only
+      const std::string P = "model.layers." + std::to_string(layer) + ".";
+      const bool moe = layer >= n_dense_;
+      std::vector<float> X(static_cast<size_t>(n) * size_t(kind == kExpertIn ? k : 1) * size_t(width));
+      to_f32(rows, X.data(), X.size());
+      switch (kind) {
+        case kMlpIn:
+          if (moe) {
+            add(P + "mlp.gate", X, n, width, {P + "mlp.shared_experts.gate_proj", P + "mlp.shared_experts.up_proj"});
+            mlp_in_[size_t(layer)] = std::move(X);
+          } else {
+            add(P + "mlp.gate_proj", X, n, width, {P + "mlp.up_proj"});
+          }
+          break;
+        case kDownIn: add(P + (moe ? "mlp.shared_experts.down_proj" : "mlp.down_proj"), X, n, width, {}); break;
+        case kExpertIn: experts(P, layer, X, n, width, ids, pos, k); break;
+        default: fail("calibration: LingSante has no tap kind " + std::to_string(kind));
       }
       return;
     }
@@ -245,7 +267,7 @@ class Sink : public ActivationSink {
   void lm(const float* hid, int n, int D) {
     if (!lm_) return;
     std::vector<float> X(hid, hid + size_t(n) * size_t(D));
-    if (spark_) add(tied_ ? "model.embedding" : "lm_head", X, n, D, {});
+    if (spark_ || ling_) add(spark_ && tied_ ? "model.embedding" : "lm_head", X, n, D, {});
     else add(tied_ ? "language_model.model.embed_tokens" : "language_model.lm_head", X, n, D, {});
   }
 
@@ -418,8 +440,8 @@ class Sink : public ActivationSink {
 
   const CaptureOptions& o_;
   std::vector<bool> linear_;
-  bool moe_ = false, tied_ = false, spark_ = false, q4_ = false;
-  int nexp_ = 0, nl_ = 0;
+  bool moe_ = false, tied_ = false, spark_ = false, q4_ = false, ling_ = false;
+  int nexp_ = 0, nl_ = 0, n_dense_ = 0;
   std::map<std::string, Dense> dense_;
   std::map<std::string, Experts> experts_;
   std::map<std::string, std::string> alias_;
@@ -435,15 +457,6 @@ void capture(const CaptureOptions& o) {
   const auto t0 = native::Clock::now();
   const json::Value cfg = json::parse(native::read_file(o.model + "/config.json"));
   auto tok = Tokenizer::from_hf_dir(o.model);
-  std::vector<int32_t> ids;
-  std::string data = o.data;
-  for (size_t a = 0;;) {
-    const size_t b = data.find('+', a);
-    const std::string src = data.substr(a, b - a);
-    tok->encode_append(source_text(src), ids, true);
-    if (b == std::string::npos) break;
-    a = b + 1;
-  }
   // Gemma 4 expects <bos> first: every window starts with it (the harness's
   // reference windows do too), followed by the next ctx - 1 tokens.
   const json::Value* tcp = cfg.get("text_config");
@@ -452,6 +465,37 @@ void capture(const CaptureOptions& o) {
   const bool bos = mt == "gemma4" || mt == "gemma4_text";
   const int32_t bos_id = int32_t(tc.get_int("bos_token_id", cfg.get_int("bos_token_id", 2)));
   const int body = bos ? o.ctx - 1 : o.ctx;
+  // The sources' tokens, joined. A source written SRC@N gives at most N whole windows of its own
+  // (tokenized alone, cut from its start); with any such cap every source is windowed alone, so no
+  // window spans two sources.
+  std::vector<int32_t> ids;
+  std::vector<std::pair<std::string, int64_t>> caps;  // source, window cap (-1: none)
+  for (size_t a = 0;;) {
+    const size_t b = o.data.find('+', a);
+    std::string src = o.data.substr(a, b - a);
+    int64_t cap = -1;
+    if (const size_t at = src.rfind('@'); at != std::string::npos && at + 1 < src.size() &&
+                                          src.find_first_not_of("0123456789", at + 1) == std::string::npos) {
+      cap = std::stoll(src.substr(at + 1));
+      src = src.substr(0, at);
+    }
+    caps.push_back({src, cap});
+    if (b == std::string::npos) break;
+    a = b + 1;
+  }
+  const bool per_source = std::any_of(caps.begin(), caps.end(), [](const auto& c) { return c.second >= 0; });
+  for (const auto& [src, cap] : caps) {
+    if (!per_source) {
+      tok->encode_append(source_text(src), ids, true);
+      continue;
+    }
+    std::vector<int32_t> own;
+    tok->encode_append(source_text(src), own, true);
+    const int64_t have = int64_t(own.size()) / body, take = cap >= 0 ? std::min(cap, have) : have;
+    if (cap > have) fail("calibration: " + src + " has " + std::to_string(have) + " windows of " + std::to_string(body) + ", fewer than @" + std::to_string(cap));
+    ids.insert(ids.end(), own.begin(), own.begin() + take * body);
+    std::fprintf(stderr, "[calib] %s: %zu tokens, %lld windows of %d taken\n", src.c_str(), own.size(), (long long)take, body);
+  }
   const int64_t nwin = std::min<int64_t>(int64_t(ids.size()) / body, o.max_tokens / o.ctx);
   if (nwin < 1) fail("calibration: " + std::to_string(ids.size()) + " tokens, fewer than one window of " + std::to_string(o.ctx));
   LoadOptions lo;

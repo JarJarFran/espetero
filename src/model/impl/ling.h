@@ -318,6 +318,21 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
       E.groups_indirect(z.ntiles, epi == 2 ? 0 : 12, MTLSizeMake(32 * 8, 1, 1));
     };
     grouped(L.experts_gu, X, c.D, 1, z.act, c.Ie, 2 * c.Ie, 2);
+    if (m.tap_pass && layer_index(m, L) >= 0) {  // (calibration) the experts' down inputs, their experts and act rows
+      const size_t pairs = size_t(rows) * size_t(c.k);
+      Model::TapRec r;
+      r.layer = layer_index(m, L);
+      r.kind = 4;  // ActivationSink::kExpertIn
+      r.n = rows;
+      r.width = c.Ie;
+      r.k = c.k;
+      r.off = tap_copy(m, E, z.act, 0, pairs * size_t(c.Ie) * 2);
+      r.ids_off = tap_copy(m, E, z.ids, 0, pairs * 4);
+      r.pos_off = tap_copy(m, E, z.slotpos, 0, pairs * 4);
+      r.w_off = tap_copy(m, E, z.w, 0, pairs * 4);  // the routing weights of the pairs ([rows][k])
+      r.has_w = true;
+      m.tap_recs.push_back(r);
+    }
     grouped(L.experts_down, z.act, c.Ie, 0, z.ys, c.D, c.D, 0);
   };
 
@@ -348,8 +363,10 @@ inline void ling_encode_layers(Model& m, Enc& E, const LingPassIn& P) {
     else mla(L);
     if (dumping) dump_h("m" + std::to_string(li));  // after the mixer (reference: h_{l-1} + a_l)
     rmsnorm(s.h, L.post_norm, s.xn, M);
+    tap_rows(m, E, li, 2, s.xn, M, c.D);  // (calibration) ActivationSink::kMlpIn: the router's / experts' / MLP's input
     // dense MLP or shared expert (ungated): s.h += down(swiglu(gate_up(xn)))
     shared_mlp_in(m, E, L, s.xn, s.act, M);
+    tap_rows(m, E, li, 3, s.act, M, L.I);  // ActivationSink::kDownIn
     if (dumping && li == 0) {  // (debug) the MLP's normed input and SwiGLU output, fp16
       E.flush();
       for (auto [b, w, tag] : {std::tuple{s.xn, c.D, "xn0"}, std::tuple{s.act, L.I, "act0"}}) {

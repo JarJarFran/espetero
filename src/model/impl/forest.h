@@ -2349,9 +2349,10 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       if (b.out_last_hidden || b.out_rows_hidden) fail("last-row hidden-state readouts are not supported for qwen4_exp");
   // MTP needs every root row's final hidden state: no last-layer pruning.
   const bool prune = m.prune_last && !any_mtp && !fuse && !c.q4 && !any_hidden;
-  // Calibration taps: prefill-sized plain passes of the Qwen3.5-family and
-  // dense Gemma 4 layers (no pruned last layer: every row reaches every matrix).
-  m.tap_pass = m.tap_sink && !fuse && !prune && M > 8 && !(c.gemma && c.E) && !c.q3moe && !c.lfm2 && !c.ling &&
+  // Calibration taps: prefill-sized plain passes of the Qwen3.5-family, dense
+  // Gemma 4 and LingSante (its MLP side: ling.h) layers (no pruned last layer:
+  // every row reaches every matrix).
+  m.tap_pass = m.tap_sink && !fuse && !prune && M > 8 && !(c.gemma && c.E) && !c.q3moe && !c.lfm2 &&
                !(c.q4 && !m.xpool.empty());  // (Qwen4-Exp: no expert cache, whose slots replace the expert ids)
   m.tap_recs.clear();
   m.tap_used = 0;
