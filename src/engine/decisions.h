@@ -36,9 +36,19 @@ struct DecisionField {
   json::Value value(size_t i) const { return boolean ? json::Value(i == 0) : json::Value(choices[i]); }
 };
 
+// How a field's definition is rendered. kDefault is the reference stack's
+// {"name", "description", "options"} and stays token-identical to it.
+// kSharedOptions ({"options", "description", "name"}) is an Espetero-only
+// extension, opt-in per request ("layout": "shared_options"): when every field
+// has the same options and a common start of description (a block-choice join,
+// one claim per field), the shared prefix of the suffixes then covers them, so
+// they are computed once in the stem and each leaf is the field's own text.
+enum class DecisionLayout { kDefault, kSharedOptions };
+
 struct DecisionRequest {
   std::string context;
   std::vector<DecisionField> fields;
+  DecisionLayout layout = DecisionLayout::kDefault;
   std::string strategy = "auto";
   double score_temperature = 1.0;
   bool has_min_probability = false;
@@ -90,13 +100,13 @@ class DecisionPromptBuilder {
 
  private:
   std::string prefix_text(const std::string& context, int n_images) const;
-  std::string suffix_text(const DecisionField& f) const;
+  std::string suffix_text(const DecisionField& f, DecisionLayout layout) const;
 
   const Tokenizer& tok_;
   const std::vector<Label>& labels_;
   std::string head_, field_intro_, tail_, image_block_;
   std::vector<int32_t> header_;
-  bool verified_ = false;
+  bool verified_[2] = {false, false};  // the prefix/suffix split, proved once per layout
   std::mutex mu_;
   // LRU cache of suffix tokens (field suffixes do not depend on the context).
   std::list<std::string> lru_;

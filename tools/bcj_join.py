@@ -232,6 +232,8 @@ def run_bcj(a, docs, queries, out):
                         + "\nClaim: " + clip(" ".join(q["text"].split()), 3000))
                 schema[f"q{qi}"] = {"type": "enum", "description": desc, "choices": choices}
             body = {"context": context, "schema": schema, "score_temperature": a.temperature}
+            if a.layout != "default":
+                body["layout"] = a.layout  # the engine's opt-in shared_options layout: options once in the stem
             calls.append((bi, block, gi, group, body, tags))
 
     if a.dry_run:
@@ -470,6 +472,9 @@ def main():
     ap.add_argument("--fields", type=int, default=32, help="queries per request (<= 64)")
     ap.add_argument("--doc-chars", type=int, default=1800, help="characters kept per document")
     ap.add_argument("--no-none", action="store_true", help="no 'none' option in the blocks")
+    ap.add_argument("--layout", choices=["default", "shared_options"], default="default",
+                    help="bcj: the decision layout; shared_options (Espetero only) puts every field's options and the "
+                         "common description in the shared stem, so each leaf is the claim alone")
     ap.add_argument("--tag-labels", action="store_true",
                     help="bcj: tag the documents with the engine's answer labels (probed from the server) and offer "
                          "those labels as the choices, instead of numbers that the options dict maps to labels")
@@ -534,6 +539,7 @@ def main():
     summary = {"mode": a.mode, "model_url": a.url, "docs": len(docs), "queries": len(queries),
                "block_size": a.block_size if a.mode == "bcj" else None, "blocks": n_blocks, "fields_per_request": a.fields,
                "none_option": (not a.no_none) if a.mode == "bcj" else None,
+               "layout": a.layout if a.mode == "bcj" else None,
                "tag_labels": a.tag_labels if a.mode == "bcj" else None, "labels": getattr(a, "labels_used", None),
                "temperature": a.temperature,
                "metrics": m, "metrics_raw_logprob": m_raw, "cost": cost}

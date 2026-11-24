@@ -57,8 +57,9 @@ size_t lcp(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
 DecisionRequest parse_decision_request(const json::Value& body) {
   if (!body.is_object()) invalid("request body must be a JSON object");
   DecisionRequest r;
-  static const std::set<std::string> allowed = {"context", "schema", "fields", "strategy", "score_temperature",
-                                                "min_probability", "cache_salt", "images", "image_detail"};
+  static const std::set<std::string> allowed = {"context",         "schema",     "fields", "strategy",
+                                                "score_temperature", "min_probability", "cache_salt", "images",
+                                                "image_detail",    "layout"};
   const json::Object& o = body.as_object();
   for (const std::string& k : o.keys)
     if (!allowed.count(k)) invalid("unexpected field '" + k + "'");
@@ -110,6 +111,11 @@ DecisionRequest parse_decision_request(const json::Value& body) {
       invalid("Enum fields require choices");
     }
     r.fields.push_back(std::move(df));
+  }
+  if (const json::Value* l = body.get("layout"); l && !l->is_null()) {
+    if (!l->is_string() || (l->as_string() != "default" && l->as_string() != "shared_options"))
+      invalid("layout: default or shared_options");
+    if (l->as_string() == "shared_options") r.layout = DecisionLayout::kSharedOptions;
   }
   if (const json::Value* s = body.get("strategy"); s && !s->is_null()) {
     if (!s->is_string()) invalid("strategy: a string");
@@ -231,13 +237,19 @@ std::string DecisionPromptBuilder::prefix_text(const std::string& context, int n
   return s;
 }
 
-std::string DecisionPromptBuilder::suffix_text(const DecisionField& f) const {
+std::string DecisionPromptBuilder::suffix_text(const DecisionField& f, DecisionLayout layout) const {
   json::Value options = json::Value::object();
   for (size_t i = 0; i < f.n_values(); ++i) options.set(labels_[i].text, f.value(i));
   json::Value def = json::Value::object();
-  def.set("name", f.name);
-  def.set("description", f.description);
-  def.set("options", std::move(options));
+  if (layout == DecisionLayout::kSharedOptions) {
+    def.set("options", std::move(options));
+    def.set("description", f.description);
+    def.set("name", f.name);
+  } else {
+    def.set("name", f.name);
+    def.set("description", f.description);
+    def.set("options", std::move(options));
+  }
   return field_intro_ + json::dump(def) + tail_;
 }
 
@@ -247,7 +259,7 @@ DecisionPlan DecisionPromptBuilder::plan(const DecisionRequest& r, int n_images)
   const std::string ptext = prefix_text(r.context, n_images);
   p.prefix = tok_.encode(ptext);
   std::vector<std::string> stexts;
-  for (const DecisionField& f : r.fields) stexts.push_back(suffix_text(f));
+  for (const DecisionField& f : r.fields) stexts.push_back(suffix_text(f, r.layout));
   {
     std::lock_guard<std::mutex> lk(mu_);
     for (const std::string& t : stexts) {
@@ -266,13 +278,14 @@ DecisionPlan DecisionPromptBuilder::plan(const DecisionRequest& r, int n_images)
         lru_.pop_back();
       }
     }
-    if (!verified_) {
-      // One full render proves the split for this tokenizer and template.
+    bool& verified = verified_[r.layout == DecisionLayout::kSharedOptions ? 1 : 0];
+    if (!verified) {
+      // One full render proves the split for this tokenizer, template and layout.
       std::vector<int32_t> full = tok_.encode(ptext + stexts[0]);
       std::vector<int32_t> joined = p.prefix;
       joined.insert(joined.end(), p.suffixes[0].begin(), p.suffixes[0].end());
       if (full != joined) throw std::runtime_error("tokenizer merges across the decision prompt split");
-      verified_ = true;
+      verified = true;
     }
   }
   size_t stem = 0;
