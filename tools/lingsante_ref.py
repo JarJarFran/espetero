@@ -114,10 +114,15 @@ class MlxCkpt(Ckpt):
         return x
 
     def deq(self, base, sl=None):
+        # mx.dequantize returns the scales' dtype: with the file's bf16 scales the weights would come out
+        # bf16-rounded (4e-3 relative error per weight). Scales and biases go in as float32, so the weights are
+        # the exact dequantization. LINGSANTE_REF_DEQ_BF16=1 restores the old bf16 output (refq6-full, 23 Nov).
         g, bits = self.qover.get(base, self.qdef)
         mx = self.mx
-        w = mx.dequantize(self.mxa(base + ".weight", sl), self.mxa(base + ".scales", sl), self.mxa(base + ".biases", sl),
-                          group_size=g, bits=bits)
+        s, b = self.mxa(base + ".scales", sl), self.mxa(base + ".biases", sl)
+        if os.environ.get("LINGSANTE_REF_DEQ_BF16") != "1":
+            s, b = s.astype(mx.float32), b.astype(mx.float32)
+        w = mx.dequantize(self.mxa(base + ".weight", sl), s, b, group_size=g, bits=bits)
         return np.array(w.astype(mx.float32))
 
     def get(self, name):
@@ -175,6 +180,7 @@ class Ref:
         self.msec = root.get("mrope_section") or tc.get("mrope_section") or [self.ROPE // 2, 0, 0]
         assert sum(self.msec) == self.ROPE // 2, f"mrope_section {self.msec} must sum to {self.ROPE // 2}"
         self.pfx = "model."
+        self.force_routes = None  # a directory with route<l>.i32: the MoE layers use those experts
 
     def v(self, name):
         return self.ck.get(name).astype(np.float32)
@@ -285,6 +291,10 @@ class Ref:
     def moe_block(self, x, l):
         p = self.P(l) + "mlp."
         r, w = self.route(x, p)
+        if self.force_routes:  # given experts per row (route<l>.i32 of an earlier run); weights from these logits
+            r = np.fromfile(os.path.join(self.force_routes, f"route{l}.i32"), np.int32).reshape(-1, self.K)[:x.shape[0]]
+            w = np.take_along_axis(sigmoid((x.astype(np.float32) @ self.v(p + "gate.weight").T).astype(np.float32)), r, -1)
+            w = w / (w.sum(-1, keepdims=True) + np.float32(1e-20)) * np.float32(self.rs)
         y = np.zeros_like(x)
         for e in np.unique(r):
             rows, slots = np.nonzero(r == e)
@@ -334,8 +344,11 @@ def main():
     ap.add_argument("--out", default="lingsante_ref_out")
     ap.add_argument("--names", type=int, metavar="LAYER", help="list the tensor names of one layer and exit")
     ap.add_argument("--mlx", action="store_true", help="MODEL is tools/lingsante_convert.py output: dequantize it (mlx.core)")
+    ap.add_argument("--force-routes", metavar="DIR", help="use the routed experts in DIR/route<l>.i32 (weights from "
+                    "this run's router logits at those experts), as ESPETERO_LING_FORCE_ROUTES does in the engine")
     a = ap.parse_args()
     r = Ref(a.model, mlx=a.mlx)
+    r.force_routes = a.force_routes
     if a.names is not None:
         pre = r.P(a.names)
         for k in sorted(x for x in r.ck.loc if x.startswith(pre) and ".experts." not in x):
