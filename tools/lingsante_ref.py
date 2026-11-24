@@ -136,9 +136,25 @@ class MlxCkpt(Ckpt):
             raise ValueError(f"{base}: one codebook per matrix or expert expected")
         return (s * cb[q]).astype(np.float16).astype(np.float32).reshape(*shape[:-1], K)
 
+    def deq_affine_np(self, base, sl=None):
+        # MLX affine in numpy: B-bit codes (a little-endian bit stream per row), w = q s + b in fp32 with the
+        # stored bf16 scales and biases taken exactly. The same numbers as deq's exact mx path (bit-identical on
+        # the 6-bit file's experts, 24 Nov), with no mx.dequantize (hub, 24 Nov: none in any reference).
+        g, bits = self.qover.get(base, self.qdef)
+        r, _, shape = self.raw(base + ".weight", sl)
+        N = int(np.prod(shape[:-1]))
+        K = shape[-1] * 32 // bits
+        bb = np.unpackbits(r.view(np.uint8).reshape(N, -1), axis=1, bitorder="little")[:, :K * bits].reshape(N, K, bits)
+        q = (bb.astype(np.int32) << np.arange(bits, dtype=np.int32)).sum(-1).astype(np.float32)
+        f32 = lambda n: (self.raw(n, sl)[0].view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(N, -1)
+        s, b = f32(base + ".scales"), f32(base + ".biases")
+        return (q.reshape(N, K // g, g) * s[:, :, None] + b[:, :, None]).reshape(*shape[:-1], K)
+
     def deq(self, base, sl=None):
         if self.qmode.get(base) in ("eq", "eqc"):
             return self.deq_eq(base, sl)
+        if os.environ.get("LINGSANTE_REF_DEQ_MX") != "1" and os.environ.get("LINGSANTE_REF_DEQ_BF16") != "1":
+            return self.deq_affine_np(base, sl)  # (LINGSANTE_REF_DEQ_MX=1: the mx path below, as refq6x ran)
         # mx.dequantize returns the scales' dtype: with the file's bf16 scales the weights would come out
         # bf16-rounded (4e-3 relative error per weight). Scales and biases go in as float32, so the weights are
         # the exact dequantization. LINGSANTE_REF_DEQ_BF16=1 restores the old bf16 output (refq6-full, 23 Nov).
