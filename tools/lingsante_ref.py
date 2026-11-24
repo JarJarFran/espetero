@@ -90,6 +90,7 @@ class MlxCkpt(Ckpt):
         q = json.load(open(os.path.join(d, "config.json"))).get("quantization") or {}
         self.qdef = (q.get("group_size", 64), q.get("bits", 4))
         self.qover = {k: (v["group_size"], v["bits"]) for k, v in q.items() if isinstance(v, dict)}
+        self.qmode = {k: v.get("mode", "affine") for k, v in q.items() if isinstance(v, dict)}
 
     def has(self, name):
         return name in self.loc or self.EXP.match(name) is not None
@@ -113,7 +114,31 @@ class MlxCkpt(Ckpt):
             raise ValueError(f"{name}: dtype {dt}")
         return x
 
+    def deq_eq(self, base, sl=None):
+        # An EQ matrix (espetero quantize, docs/eq.md "Layout") in numpy: B-bit codes q (a little-endian bit
+        # stream per row), an int8 sub-scale c per 16 inputs (sub-block 4 (k // 64) + (k % 8) // 2), an fp16
+        # super-scale d per 256; s = half(d c). Uniform: w = s (q - 2^(B-1)); codebook (eqc, one fp16 table per
+        # expert): w = half(s cb[q]), the product rounded to fp16 as the GPU's kernels form it.
+        _, bits = self.qover[base]
+        r, _, shape = self.raw(base + ".weight", sl)
+        N = int(np.prod(shape[:-1]))
+        K = shape[-1] * 32 // bits
+        bitsarr = np.unpackbits(r.view(np.uint8).reshape(N, -1), axis=1, bitorder="little")[:, :K * bits].reshape(N, K, bits)
+        q = (bitsarr.astype(np.int32) << np.arange(bits, dtype=np.int32)).sum(-1)
+        sc = self.raw(base + ".scales", sl)[0].view(np.int8).reshape(N, -1).astype(np.float32)
+        d = self.raw(base + ".super", sl)[0].view(np.float16).reshape(N, -1).astype(np.float32)
+        k = np.arange(K)
+        s = (d[:, k // 256] * sc[:, 4 * (k // 64) + (k % 8) // 2]).astype(np.float16).astype(np.float32)
+        if self.qmode[base] == "eq":
+            return (s * (q - 2 ** (bits - 1))).reshape(*shape[:-1], K)
+        cb = self.raw(base + ".codebook", sl)[0].view(np.float16).astype(np.float32)
+        if cb.size != 2 ** bits:
+            raise ValueError(f"{base}: one codebook per matrix or expert expected")
+        return (s * cb[q]).astype(np.float16).astype(np.float32).reshape(*shape[:-1], K)
+
     def deq(self, base, sl=None):
+        if self.qmode.get(base) in ("eq", "eqc"):
+            return self.deq_eq(base, sl)
         # mx.dequantize returns the scales' dtype: with the file's bf16 scales the weights would come out
         # bf16-rounded (4e-3 relative error per weight). Scales and biases go in as float32, so the weights are
         # the exact dequantization. LINGSANTE_REF_DEQ_BF16=1 restores the old bf16 output (refq6-full, 23 Nov).
@@ -132,6 +157,9 @@ class MlxCkpt(Ckpt):
         if name.endswith(".weight") and name[:-7] + ".scales" in self.loc:
             return self.deq(name[:-7])
         return super().get(name)
+
+
+CLAMP_COUNT = {} if os.environ.get("LINGSANTE_REF_CLAMP_COUNT") == "1" else None
 
 
 def sigmoid(x):
@@ -268,6 +296,10 @@ class Ref:
         g = silu(self.lin(x, p + "gate_proj"))
         u = self.lin(x, p + "up_proj")
         if lim:
+            if CLAMP_COUNT is not None:  # LINGSANTE_REF_CLAMP_COUNT=1: how often the limit bites, per MLP kind
+                kind = "experts" if ".experts." in p else "shared" if "shared" in p else "dense"
+                c = CLAMP_COUNT.setdefault(kind, [0, 0, 0])
+                c[0] += int((g > lim).sum()); c[1] += int((np.abs(u) > lim).sum()); c[2] += g.size
             g = np.minimum(g, np.float32(lim))
             u = np.clip(u, -lim, lim)
         return self.lin(g * u, p + "down_proj")
@@ -584,6 +616,9 @@ def main():
         pos3.astype(np.int32).tofile(os.path.join(a.out, "pos3.i32"))
         embeds = (where, rows)
     r.forward(ids, a.layers or r.L, a.out, pos3=pos3, embeds=embeds)
+    if CLAMP_COUNT is not None:  # [gate values above the limit, |up| above it, values] per MLP kind
+        json.dump(CLAMP_COUNT, open(os.path.join(a.out, "clamp_count.json"), "w"))
+        print("clamp hits (gate > L, |up| > L, values):", CLAMP_COUNT, file=sys.stderr)
 
 
 if __name__ == "__main__":
