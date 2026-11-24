@@ -477,7 +477,42 @@ def build_corpus():
                "😀" * 2000, "中" * 5000, "!" * 3000, "-=" * 2000, "é" * 3000, "e" + C(0x301) * 500,
                "".join(R.choice(LANG_SAMPLES) for _ in range(40)).replace(" ", ""),
                "Supercalifragilisticexpialidocious" * 100, "ـ" * 1000, C(0xFFFD) * 1000]
+    corpus += pretok_boundaries()
     return corpus
+
+
+def pretok_boundaries():
+    """Systematic strings at the pre-tokenizer pieces' edges (no randomness, appended last so the rest of the
+    corpus is unchanged): punctuation runs before CR/LF, a non-letter before letters, digits after letters, a
+    space before punctuation, mixed CR/LF runs with spaces around them, and all four in one string."""
+    P = ["!", "...", "?!", ")", "\u2014", "\u00ab\u00bb", "#$", "'", "''", "\u2019", "%)", "*/"]
+    E = ["\r\n", "\n", "\r", "\r\n\n", "\n\r\n", "\n\n", " \r\n", "\r\n ", "\r\n\n  ", "  \r\n\n ",
+         "\t\r\n", "\u3000\n", "\n\u00a0", "\r\r\n", ""]
+    L = ["abc", "Abc", "\u00fcn\u00ef", "\u65e5\u672c", "caf\u00e9", "a\u0301b", "\u03a9"]
+    D = ["1", "123", "\u0663\u0664", "\u00b2", "\u216b"]
+    X = [" ", "-", "_", "'", '"', "(", "@", "\t", "\u00a0", "\u200b"]
+    S = ["", " ", "  ", "\t", " \t "]
+    out = []
+    for p in P:
+        for e in E:
+            out += [p + e, p + e + "x", "a" + p + e, " " + p + e + "b"]
+    for x in X:
+        for l in L:
+            out += [x + l, "1" + x + l, x + x + l]
+    for l in L:
+        for d in D:
+            out += [l + d, l + d + l, l + " " + d]
+    for p in P:
+        out += [" " + p, "  " + p, "a " + p, " " + p + " ", "\n " + p]
+    for e in E:
+        for sp in S:
+            out += ["a" + e + sp, "a" + sp + e + sp + "b", e + sp, sp + e]
+    for l in L:
+        for p in P:
+            for e in E:
+                for d in D:
+                    out.append(l + p + e + d + " " + p + l)
+    return out
 
 
 def bench_text():
