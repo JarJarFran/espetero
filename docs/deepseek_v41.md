@@ -316,7 +316,12 @@ Development switches: `ESPETERO_DS4_LAYERS=n` (first n layers, no head),
 `ESPETERO_DS4_SUB`, `ESPETERO_DS4_ROWS`, `ESPETERO_DS4_PREFETCH=0`,
 `ESPETERO_DS4_WARM=0`, `ESPETERO_DS4_TRACE=file`, `ESPETERO_DS4_CED=0`, `ESPETERO_DS4_STREAM=0`,
 `ESPETERO_DS4_PIPE=0`, `ESPETERO_DS4_ATTN1=1`, `ESPETERO_DS4_GEMV1=1`, `ESPETERO_DS4_DUMPX=dir`,
-`ESPETERO_DS4_HCFUSE=0`, `ESPETERO_DS4_ENGRAM_BG=0`, `ESPETERO_DS4_DRIVE=0`, `ESPETERO_EXPERT_CACHE_GB`;
+`ESPETERO_DS4_HCFUSE=0`, `ESPETERO_DS4_ENGRAM_BG=0`, `ESPETERO_DS4_DRIVE=0`, `ESPETERO_EXPERT_CACHE_GB`,
+`ESPETERO_DS4_ENGRAM_PREFETCH=1` (off by default, not yet measured: each Engram layer waits only for its
+own rows, so layer 14's are read while the GPU runs layers 1-13; the DSpark verify pass's first row is read
+into the page cache during the draft pass, a chunked prompt's next pass during the current one;
+`tests/dsv4_engram_pf_check.sh` checks it bit-identical; `profile_json` counts `engram_wait_{prefill,decode}_ms`,
+the host's wait for Engram rows inside passes, and `engram_pf_{issued,used,wasted,pending}`);
 `build/dsv4_run` with `DS4_RUN_HASH=1` prints a hash of every logit after the prefill and each step.
 
 Determinism: a pass is bit-reproducible except that the pipelined MoE of long

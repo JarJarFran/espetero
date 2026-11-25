@@ -14,7 +14,9 @@ PROSE=$(sed -n 1p tests/dsv4_engram_pf_ids.txt)
 CODE=$(sed -n 2p tests/dsv4_engram_pf_ids.txt)
 # a private HOME: the runs' small expert cache must not replace the shared warm-start file
 H=$(mktemp -d /tmp/engpf-home.XXXXXX)
-COMMON=(env HOME="$H" ESPETERO_DS4_WARM=0 ESPETERO_EXPERT_CACHE_GB="${ENGPF_CACHE_GB:-16}" DS4_RUN_HASH=1)
+# the exact-comparison settings (docs/deepseek_v41.md, Determinism): no expert prefetch, no pipelined MoE
+COMMON=(env HOME="$H" ESPETERO_DS4_WARM=0 ESPETERO_EXPERT_CACHE_GB="${ENGPF_CACHE_GB:-16}" DS4_RUN_HASH=1
+  ESPETERO_DS4_PREFETCH=0 ESPETERO_DS4_PIPE=0 ESPETERO_DS4_GEMM_MIN=1000000)
 run() {  # name ids gen [env ...]
   local name=$1 ids=$2 gen=$3
   shift 3
