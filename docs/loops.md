@@ -89,3 +89,18 @@ Architecture pieces with no Espetero counterpart:
 
 Estimate: a new model file of the GLM-5 port's size (~2k lines host code +
 kernels) plus NVFP4/MXFP8 expert kernels, before any parity run.
+
+### Result (2026-11-25, commit f313001; gputurn #5070 engine, #5072 reference, MacBook M1 Max -s)
+
+All of P1-P4 pass (`tests/ref/loop_ref.py compare`, verdict in
+`/Volumes/Almacen/runs/2026-11-25-loops/verdict.json`), 2048 tokens each:
+
+| config | mode | mean abs dNLL | max abs dNLL | argmax agree |
+|---|---|---|---|---|
+| none | tree | 0.00056 | 0.0146 | 99.90 % |
+| none | decode | 0.00053 | 0.0144 | 99.95 % |
+| block:12-15:0.5 | tree | 0.00062 | 0.0174 | 99.95 % |
+| block:12-15:0.5 | decode | 0.00056 | 0.0151 | 100 % |
+
+Mean NLL: reference 1.8511 (none) / 1.8727 (loop), engine 1.8511 / 1.8726.
+P4: block:12-15:0:2 tree logits hash 47e115c7a0000127 = none with fused paths off.
