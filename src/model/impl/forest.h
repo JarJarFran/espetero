@@ -2318,7 +2318,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // Decode-sized passes fuse the RMSNorms into the GEMVs that produce their
   // input: the residual-add GEMV's last threadgroup writes the normalized
   // fp16 rows, so no norm dispatch runs between layers.
-  const bool fuse = !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && m.fuse_norm && m.all_quant && gemv_path(m.tune, M) && M <= m.fuse_norm_max_m && n_patch == 0;
+  const bool fuse = !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && !m.loop.on && m.fuse_norm && m.all_quant && gemv_path(m.tune, M) && M <= m.fuse_norm_max_m && n_patch == 0;
   if (fuse) {
     // The kernels reset their arrival counters (the last threadgroup stores
     // 0); zeroing them here only re-establishes that after a failed pass. A
@@ -2802,7 +2802,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // partials stay in the GEMM workspace and the RMSNorm that follows adds them
   // into the residual itself (rmsnorm_addk: splitk_reduce_add's sums, then
   // rmsnorm's), one dispatch instead of two.
-  const bool nrm_fold = m.fuse_nrm && !fuse && !c.q4 && !c.gemma && !c.q3moe && !c.lfm2;
+  const bool nrm_fold = m.fuse_nrm && !fuse && !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && !m.loop.on;
   SplitOut hpend;  // partials not yet added to s.h
   auto settle_h = [&]() {
     if (!hpend.splits) return;
@@ -4187,6 +4187,33 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     if (m.fcheck.opt.on) {  // the residual after the layer
       settle_h();
       E.check("layer_out", li, s.h, 0, M, c.D, c.D, FDtype::F32);
+    }
+    if (m.loop.on && (li == m.loop.save_li || li == m.loop.mix_li)) {  // layer repetition (loop.h)
+      settle_h();
+      Model::LoopPlan& P = m.loop;
+      const uint32_t n = uint32_t(M) * uint32_t(c.D);
+      const size_t bytes = size_t(n) * 4;
+      if (li == P.save_li) {
+        if (!P.x_prev || P.x_prev_bytes < bytes) {
+          P.x_prev_bytes = std::max(bytes, size_t(m.max_rows) * size_t(c.D) * 4);
+          P.x_prev = m.buffer(P.x_prev_bytes);
+        }
+        E.pipe("copy_words");
+        E.set(0, s.h);
+        E.set(1, P.x_prev);
+        E.bytes(2, n);
+        E.rd(s.h, 0, bytes);
+        E.wr(P.x_prev, 0, bytes);
+      } else {
+        E.pipe("loop_mix_f32");
+        E.set(0, P.x_prev);
+        E.set(1, s.h);
+        E.bytes(2, P.a);
+        E.bytes(3, n);
+        E.rd(P.x_prev, 0, bytes);
+        E.wr(s.h, 0, bytes);
+      }
+      E.threads(MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
     }
   }
   settle_h();

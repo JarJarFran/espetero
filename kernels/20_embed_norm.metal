@@ -284,3 +284,14 @@ kernel void geglu_f32(
   const float4 g = G[i];
   Y[i] = half4(0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g))) * U[i]);
 }
+
+// Layer repetition (docs/loops.md): h = x_prev + a (h - x_prev) over n floats,
+// the damped mix after a repeated block's last visit (bucle.py hidden()).
+kernel void loop_mix_f32(device const float* xp [[buffer(0)]], device float* h [[buffer(1)]],
+                         constant float& a [[buffer(2)]], constant uint& n [[buffer(3)]],
+                         uint i [[thread_position_in_grid]]) {
+  if (i < n) {
+    const float x1 = xp[i];
+    h[i] = x1 + a * (h[i] - x1);
+  }
+}

@@ -10,6 +10,7 @@
 #include "impl/devprof.h"
 #include "impl/forest.h"
 #include "impl/load.h"
+#include "impl/loop.h"
 #include "impl/qwen4_load.h"
 #include "impl/dsv4_model.h"
 #include "impl/glm5_model.h"
@@ -146,7 +147,9 @@ class MetalModel final : public NativeModel {
         held0 = (double(vs0.wire_count) + double(vs0.compressor_page_count)) * double(vm_kernel_page_size);
       }
     }
-    load_qwen35(m, path, o.vision, o.mmproj, o.mtp);
+    const bool looped = !o.loop.empty() && o.loop != "none";
+    load_qwen35(m, path, o.vision, o.mmproj, looped ? std::string("none") : o.mtp);
+    if (looped) apply_loop(m, o.loop);  // virtual layers, before the pools are sized
     m.weight_bytes = m.arena->total() + (m.tiles ? m.tiles->bytes : 0);
     mark("weights");
 
@@ -423,6 +426,7 @@ class MetalModel final : public NativeModel {
     I.hidden = c.D;
     I.intermediate = c.I;
     I.layers = c.L;
+    I.loop = m.loop.spec;
     I.full_layers = c.n_full;
     I.linear_layers = c.n_linear;
     I.heads = c.H;

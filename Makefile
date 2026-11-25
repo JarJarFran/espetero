@@ -56,6 +56,11 @@ $(BUILD)/bench_native: tests/bench_native.mm $(BUILD)/model.o $(BUILD)/json.o
 $(BUILD)/kld_dump: tests/kld_dump.mm $(BUILD)/model.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# Per-token NLL over token windows with an optional layer repetition
+# (docs/loops.md; parity against bucle.py, tests/ref/loop_ref.py).
+$(BUILD)/loop_nll: tests/loop_nll.mm $(BUILD)/model.o $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 # A checkpoint's tile image (src/model/impl/tiles.h).
 $(BUILD)/espetero_tiles: tests/tiles.mm $(BUILD)/model.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@

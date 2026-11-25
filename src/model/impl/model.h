@@ -522,6 +522,21 @@ struct Model : Runtime {
   // [linear layer][row][ldl] floats (cm_ld = ldl, cm_cap rows per layer).
   id<MTLBuffer> cm_x = nil;
   int cm_cap = 0, cm_ld = 0;
+  // Layer repetition (docs/loops.md, LoadOptions::loop): layers [lo, hi] of
+  // the checkpoint run `visits` times; m.layers holds every visit as its own
+  // virtual layer (shared weights, own K/V and DeltaNet state). After the
+  // last layer of visit visits - 1 (save_li) the residual is copied to x_prev;
+  // after the last layer of the final visit (mix_li) h = x_prev + a (h - x_prev).
+  struct LoopPlan {
+    bool on = false;
+    int lo = 0, hi = -1, visits = 1;
+    float a = 1.0f;
+    int save_li = -1, mix_li = -1;  // virtual layer indices
+    std::vector<int> src;           // virtual layer -> checkpoint layer
+    std::string spec;
+    id<MTLBuffer> x_prev = nil;     // fp32 [rows][D]
+    size_t x_prev_bytes = 0;
+  } loop;
   std::vector<float> xmiss;  // per layer: EWMA of misses per decode-sized handshake (adaptive prefetch)
   // Long-pass pipeline (ESPETERO_XPIPE=1): two staging buffers of records;
   // while layer l's MoE runs, layer l + 1's non-resident experts are read into
