@@ -49,3 +49,42 @@ Pass conditions, for both `none` and `block:12-15:0.5`, on both engine modes:
 
 A failure of P1-P3 on `none` alone is an engine/reference gap, not a loop
 failure; it is reported as such and the loop is judged by P3 and P4.
+
+## 2-3. TML-d24-varloop-research and Inkling 2 Mini: not started (blocked)
+
+Both are `inkling2` checkpoints (Inkling 2 Mini: `inkling2`; TML-d24:
+`inkling2_loop`). Espetero has no part of this architecture, and the release
+formats have no GEMV/MoE kernels here. Read from the safetensors header of
+TML-d24 (studio snapshot 657b53ba) and llama.cpp's `src/models/inkling2*.cpp`
+(~/src/llama.cpp-varloop 8fca1f4, read for the format only):
+
+Formats (TML-d24 experts; Inkling 2 Mini is the same release scheme):
+- layers 0-19 `mlp.experts.w13/w2_weight`: U8 packed e2m1 (NVFP4), F8_E4M3
+  scale per 16 values, plus F32 `*_weight_amax` per expert and
+  `*_outer_scale_denominator` (modelopt NVFP4 two-level scale);
+- layers 20-23: F8_E4M3 weights with U8 (e8m0) scale per 32 (MXFP8);
+- everything else BF16 / F32.
+  Espetero's e4m3 / e2m1 decoders exist only inside the DeepSeek-V4 path
+  (kernels/80_dsv4.metal: e4m3 per 32x32 block, e2m1 per 32 with e8m0); there is
+  no NVFP4 (per-16 e4m3 + global scale) nor per-row MXFP8 GEMV/MoE kernel.
+
+Architecture pieces with no Espetero counterpart:
+- no RoPE: relative-position logits (`wr_du`, `rel_logits_proj`, d_rel 16,
+  extent 1024, L2 clip) and log-scaled positions on the full layers;
+- short causal convolutions on K and V (static + input-dependent taps,
+  `k/v_sconv.weight_proj`), on the attention output and on the MLP output
+  (`attn_sconv`, `mlp_sconv`: per-slot conv state);
+- attention sinks, sigmoid output gate (`gate_attn`), q/k L2 clipping, value
+  norm without gamma; SWA 1024 on 20 of 24 layers;
+- attention residuals: per-layer queries over the outputs of earlier
+  6-layer blocks (`attn_res.attn_queries/mlp_queries/output_query`);
+- MoE 128 x top-8 with gate bias, route scale 8, softcapped gate/up;
+- the loop (TML-d24): core layers 6-17, each later pass restarts from the
+  prelude output and mixes a "bank" of the previous pass (message queries,
+  `middle_cycle_cross_pass_*`) through rank-64 gain/forget controllers for
+  q, k, v and MLP; each pass has its own KV/conv cache slots (the same
+  virtual-layer scheme as section 1: `LoopPlan` holds the range and the visit
+  count, so a fixed per-request pass count 1-5 fits it).
+
+Estimate: a new model file of the GLM-5 port's size (~2k lines host code +
+kernels) plus NVFP4/MXFP8 expert kernels, before any parity run.
