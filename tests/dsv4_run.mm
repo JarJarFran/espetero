@@ -167,6 +167,12 @@ int main(int argc, char** argv) {
                   m->profile_json().c_str());
       for (int32_t x : all) std::printf(" %d", x);
       std::printf("\n");
+      if (want_hash) {  // one plain step after the chain: the slot's state, compared through the logits
+        TreeSpec d;
+        d.parent = s, d.save = s, d.root = &cur, d.root_len = 1, d.score_root = true, d.out_argmax = &arg;
+        m->run({d});
+        std::printf("after chain: token %d -> %d %s\n", cur, arg, hash().c_str());
+      }
       return 0;
     }
     std::vector<int32_t> out;
