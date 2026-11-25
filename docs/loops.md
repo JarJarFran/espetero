@@ -52,13 +52,14 @@ failure; it is reported as such and the loop is judged by P3 and P4.
 
 ## 2-3. TML-d24-varloop-research and Inkling 2 Mini: not started (blocked)
 
-Both are `inkling2` checkpoints (Inkling 2 Mini: `inkling2`; TML-d24:
-`inkling2_loop`). Espetero has no part of this architecture, and the release
+Both are `inkling2_loop` checkpoints of the same shape (24 layers, D 2304,
+128 experts top-8, core 6-17): Inkling 2 Mini a fixed loop of 3 passes
+(`is_varloop` false), TML-d24 a variable loop (trained with 1-5 passes). Espetero has no part of this architecture, and the release
 formats have no GEMV/MoE kernels here. Read from the safetensors header of
 TML-d24 (studio snapshot 657b53ba) and llama.cpp's `src/models/inkling2*.cpp`
 (~/src/llama.cpp-varloop 8fca1f4, read for the format only):
 
-Formats (TML-d24 experts; Inkling 2 Mini is the same release scheme):
+Formats (both checkpoints, checked in both headers):
 - layers 0-19 `mlp.experts.w13/w2_weight`: U8 packed e2m1 (NVFP4), F8_E4M3
   scale per 16 values, plus F32 `*_weight_amax` per expert and
   `*_outer_scale_denominator` (modelopt NVFP4 two-level scale);
