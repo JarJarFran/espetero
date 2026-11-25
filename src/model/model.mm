@@ -625,7 +625,8 @@ class MetalModel final : public NativeModel {
     return std::to_string(m_.weight_bytes) + ":" + std::to_string(K.bt) + ":" + std::to_string(K.n_layers) + ":" +
            std::to_string(K.kv_dim) + ":" + std::to_string(S.conv_floats) + ":" + std::to_string(S.st_floats) + ":" +
            std::to_string(S.mtp_floats) + ":" + std::to_string(ple_floats()) + ":" + build_id_ +
-           (m_.kvs.n_layers ? ":r" + std::to_string(m_.kvs.n_layers) + "x" + std::to_string(m_.ring_blocks) : "");
+           (m_.kvs.n_layers ? ":r" + std::to_string(m_.kvs.n_layers) + "x" + std::to_string(m_.ring_blocks) : "") +
+           (m_.loop.on ? ":loop=" + m_.loop.spec : "");  // another repetition computes other states
   }
   bool slot_save(int slot, const std::string& path) override {
     const Slot& s = user_slot(m_, slot);

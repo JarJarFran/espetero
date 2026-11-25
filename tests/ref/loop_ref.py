@@ -51,8 +51,8 @@ def rows(d, mode):
 def gap(ref, eng, mode):
     rn, ra = rows(ref, "ref")
     en, ea = rows(eng, mode)
-    n = min(rn.shape[0], en.shape[0])
-    rn, ra, en, ea = rn[:n], ra[:n], en[:n], ea[:n]
+    if rn.shape != en.shape:
+        raise SystemExit(f"{mode}: reference {rn.shape} vs engine {en.shape} (windows x len)")
     d = np.abs(en - rn)
     return {"tokens": int(d.size), "mean_abs_dnll": float(d.mean()), "max_abs_dnll": float(d.max()),
             "argmax_agree": float((ea == ra).mean()), "ref_mean_nll": float(rn.mean()), "eng_mean_nll": float(en.mean())}
@@ -63,7 +63,9 @@ def cmd_compare(a):
     r_none, r_loop = load(a.ref[0]), load(a.ref[1])
     e_none, e_loop = load(a.eng[0]), load(a.eng[1])
     res = {"cfg_none": r_none["cfg"], "cfg_loop": r_loop["cfg"], "eng_loop": e_loop.get("loop"), "checks": {}}
-    ok = True
+    want = r_loop["cfg"]
+    if e_loop.get("loop") != want or e_none.get("loop"):
+        raise SystemExit(f"engine loop specs {e_none.get('loop')!r} / {e_loop.get('loop')!r}, reference {want!r}")
     for mode in ("tree", "decode"):
         if mode not in e_none["windows"][0] or mode not in e_loop["windows"][0]:
             continue
@@ -80,7 +82,7 @@ def cmd_compare(a):
         yn, _ = rows(y, "tree")
         res["a0_vs_none_max_abs_dnll"] = float(np.abs(xn - yn).max())
         res["checks"]["P4_bit_identical"] = x["tree_logit_hash"] == y["tree_logit_hash"]
-    ok = all(res["checks"].values())
+    ok = bool(res["checks"]) and all(res["checks"].values())
     res["pass"] = ok
     print(json.dumps(res, indent=1))
     if a.out:
