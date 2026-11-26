@@ -1789,7 +1789,7 @@ class Dsv4Model final : public NativeModel {
       for (int64_t r : order) eng_pf_used_ += eng_pf_set_.erase(eng_key(g, r));
     std::vector<uint8_t> vals(order.size() * size_t(rb));
     const ETable& Tb = lw->tab;
-    const int fd = ck_.fds[size_t(Tb.file)];
+    const int fd = eng_fd(Tb.file);
     std::atomic<bool> ok{true};
     parallel_for(order.size(), [&](size_t k) {
       const int64_t r = order[k];
@@ -1815,6 +1815,12 @@ class Dsv4Model final : public NativeModel {
   // pass's first row (the sampled token) during the draft pass, a chunked prompt's next pass during
   // the current one. The pass still reads every row itself (pread, now a page-cache hit), so its
   // bytes are the synchronous path's.
+  // ESPETERO_DS4_ENGRAM_NC=1 (off by default; benchmarks): Engram rows read through the F_NOCACHE descriptors,
+  // the gather's and the read-ahead's, so they come from the SSD in every pass and every process.
+  int eng_fd(int file) const {
+    static const bool nc = std::getenv("ESPETERO_DS4_ENGRAM_NC") && std::atoi(std::getenv("ESPETERO_DS4_ENGRAM_NC")) != 0;
+    return nc && ck_.fds_nc[size_t(file)] >= 0 ? ck_.fds_nc[size_t(file)] : ck_.fds[size_t(file)];
+  }
   static bool eng_prefetch_on() {
     static const bool v = std::getenv("ESPETERO_DS4_ENGRAM_PREFETCH") && std::atoi(std::getenv("ESPETERO_DS4_ENGRAM_PREFETCH")) != 0;
     return v;
@@ -1863,7 +1869,7 @@ class Dsv4Model final : public NativeModel {
         engram_ids(it.hist, it.len, it.toks.data(), int(it.toks.size()), nullptr, g, rows.data() + o);
       }
       const ETable& Tb = lw->tab;
-      const int fd = ck_.fds[size_t(Tb.file)], hd = c_.eng_hd;
+      const int fd = eng_fd(Tb.file), hd = c_.eng_hd;
       for (int64_t r : rows)
         if (r >= 0 && r < Tb.rows && eng_pf_set_.insert(eng_key(g, r)).second)
           rd.push_back({fd, Tb.w + uint64_t(r) * uint64_t(hd), Tb.s + uint64_t(r) * uint64_t(hd / 32)});
