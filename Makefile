@@ -151,6 +151,10 @@ $(BUILD)/topk_test: tests/topk_test.mm $(BUILD)/model.o $(BUILD)/json.o $(BUILD)
 $(BUILD)/gguf_iq_test: tests/gguf_iq_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# bitsandbytes NF4 matrices against numpy (python3 tests/ref/bnb_nf4_ref.py DIR; CPU only)
+$(BUILD)/bnb_nf4_test: tests/bnb_nf4_test.mm $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 # Native GGUF-block GEMVs on the GPU against gguf-py (python3 tests/ref/gguf_iq_ref.py OUT --types ...; a GPU job)
 $(BUILD)/gguf_gemv_test: tests/gguf_gemv_test.mm $(BUILD)/kernels_src.h $(MODEL_HDRS)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/gguf_gemv_test.mm $(FRAMEWORKS) -o $@

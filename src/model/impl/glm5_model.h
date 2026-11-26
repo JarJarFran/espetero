@@ -613,7 +613,7 @@ class DevModel {
     }
     std::sort(files.begin(), files.end());
     if (files.empty()) fail("glm5: no config.json or .gguf files in " + dir);
-    for (const std::string& f : files) gf_.push_back(std::make_unique<GGUFFile>(f));
+    for (const std::string& f : files) gf_.push_back(std::make_unique<GGUFFile>(f, true));  // each part on its own
     for (const auto& g : gf_)
       for (const auto& [n, t] : g->tensors()) gt_[n] = {g.get(), &t};
     const GGUFFile& m = *gf_[0];  // metadata in the first shard

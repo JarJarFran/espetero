@@ -23,6 +23,7 @@
 #include <sstream>
 #include <tuple>
 
+#include "../util/gguf_split.h"
 #include "../util/json.h"
 #include "../util/model_family.h"
 #include "../util/paths.h"
@@ -179,7 +180,7 @@ std::string choices(const Ref& ref, const std::vector<Group>& gs) {
   std::string out;
   for (size_t i = 0; i < gs.size(); ++i) {
     out += "\n  --model " + ref.repo + ":" + sel[i];
-    if (gs[i].parts) out += "   (split in " + std::to_string(gs[i].parts) + " files, not supported)";
+    if (gs[i].parts) out += "   (split in " + std::to_string(gs[i].parts) + " files)";
   }
   return out;
 }
@@ -282,12 +283,23 @@ std::vector<models::Alternative> alternatives_from(const Ref& ref, const RepoInf
     const std::vector<Group> gs = model_groups(paths);
     const std::vector<std::string> sel = selectors(gs);
     const RepoFile* own = info.find(gguf_model);
+    // A split model's size is its parts' (fp.base covers every part of the model itself).
+    auto bytes_of_group = [&](const Group& g) {
+      int64_t n = 0;
+      for (const std::string& p : g.files)
+        if (const RepoFile* f = info.find(p)) n += f->size;
+      return n;
+    };
+    int64_t own_bytes = own ? own->size : 0;
+    for (const Group& g : gs)
+      if (std::count(g.files.begin(), g.files.end(), gguf_model)) own_bytes = bytes_of_group(g);
     for (size_t i = 0; i < gs.size(); ++i) {
-      if (gs[i].parts || gs[i].files[0] == gguf_model) continue;
-      const RepoFile* f = info.find(gs[i].files[0]);
+      if (std::count(gs[i].files.begin(), gs[i].files.end(), gguf_model)) continue;
+      if (gs[i].parts && int(gs[i].files.size()) != gs[i].parts) continue;  // incomplete in the listing
+      const int64_t size = bytes_of_group(gs[i]);
       const double factor = models::gguf_quant_factor(gs[i].stem);
-      if (!f || factor <= 0) continue;
-      scaled(ref.repo + ":" + sel[i], f->size, int64_t(double(f->size) * factor), own ? own->size : 0, sel[i]);
+      if (size <= 0 || factor <= 0) continue;
+      scaled(ref.repo + ":" + sel[i], size, int64_t(double(size) * factor), own_bytes, sel[i]);
     }
     for (models::Alternative& a : models::catalog_alternatives(ref.repo + (ref.quant.empty() ? "" : ":" + ref.quant)))
       out.push_back(std::move(a));  // the model's files in other repositories
@@ -362,8 +374,15 @@ Selection select_files(const Ref& ref, const RepoInfo& info) {
     sel.gguf = true;
   }
   if (sel.gguf) {
+    if (!sel.pick.missing.empty()) {
+      std::string list;
+      for (const std::string& f : sel.pick.missing) list += "\n  " + f;
+      throw Error(ref.repo + ":" + ref.quant + " is split in " + std::to_string(sel.pick.parts.size() + 1) +
+                  " files, and the repository lacks:" + list);
+    }
     for (const std::string* f : {&sel.pick.model, &sel.pick.mmproj, &sel.pick.mtp})
       if (!f->empty()) sel.files.push_back(*f);
+    for (const std::string& f : sel.pick.parts) sel.files.push_back(f);
     return sel;
   }
   for (const std::string& p : paths) {
@@ -396,7 +415,9 @@ void check_before_download(const Ref& ref, const ResolveOptions& opt, const Repo
   try {
     if (sel.gguf) {
       const models::FileRef m = file(sel.pick.model), pj = file(sel.pick.mmproj), mt = file(sel.pick.mtp);
-      fp = models::footprint_gguf(m, sel.pick.mmproj.empty() ? nullptr : &pj, sel.pick.mtp.empty() ? nullptr : &mt, read);
+      std::vector<models::FileRef> rest;
+      for (const std::string& p : sel.pick.parts) rest.push_back(file(p));
+      fp = models::footprint_gguf(m, sel.pick.mmproj.empty() ? nullptr : &pj, sel.pick.mtp.empty() ? nullptr : &mt, read, rest);
     } else {
       if (const models::Geometry g = models::geometry_from_config(config); g.known && !g.unsupported.empty())
         throw Error(label + ": " + g.unsupported + ", which Espetero " + kVersion + " does not run");
@@ -516,16 +537,18 @@ bool pick_gguf(const std::vector<std::string>& files, const Ref& ref, GgufPick& 
     }
     g = m[0];
   }
-  if (g->parts) {
-    std::string list;
-    for (const std::string& f : g->files) list += "\n  " + f;
-    throw Error(ref.repo + ":" + (ref.quant.empty() ? g->stem : ref.quant) + " is split in " + std::to_string(g->parts) +
-                " files, which Espetero " + kVersion + " does not read:" + list +
-                "\nmerge them with llama.cpp's `llama-gguf-split --merge FIRST_PART.gguf MERGED.gguf` and pass --model "
-                "MERGED.gguf, or choose another quantization");
-  }
   out = GgufPick{};
   out.model = g->files[0];
+  if (g->parts) {
+    // A split model (gguf-split): every part, the first (the metadata) as `model`.
+    const std::vector<std::string> want = gguf_split::parts(g->files[0]);
+    std::set<std::string> have(g->files.begin(), g->files.end());
+    out.model = want[0];
+    for (size_t i = 0; i < want.size(); ++i) {
+      if (!have.count(want[i])) out.missing.push_back(want[i]);
+      if (i) out.parts.push_back(want[i]);
+    }
+  }
   const std::string dir = dirname_of(out.model);
   // One projector: next to the model first, then F16, BF16, F32, any.
   std::tuple<int, int, std::string> best_p{9, 9, ""}, best_m{9, 0, ""};
@@ -559,7 +582,7 @@ bool find_cached(const std::string& cache, const Ref& ref, Model& out) {
     std::vector<std::string> files;
     walk(snap, "", 3, files);
     GgufPick p;
-    if (pick_gguf(files, ref, p)) {
+    if (pick_gguf(files, ref, p) && p.missing.empty()) {  // a split model: every part there
       out = from_pick(snap, p);
       out.revision = basename_of(snap);
       return true;
@@ -792,10 +815,6 @@ std::vector<Installed> installed(const std::string& cache, const std::string& mo
       if (gs.empty()) continue;
       const std::vector<std::string> sel = selectors(gs);
       for (size_t i = 0; i < gs.size(); ++i) {
-        if (gs[i].parts) {  // split models are not read
-          ++skipped;
-          continue;
-        }
         Ref r;
         r.repo = repo_id;
         r.quant = sel[i];
@@ -803,6 +822,10 @@ std::vector<Installed> installed(const std::string& cache, const std::string& mo
         try {
           if (!pick_gguf(files, r, p) || p.model != gs[i].files[0]) continue;
         } catch (const Error&) {
+          continue;
+        }
+        if (!p.missing.empty()) {  // a split model not fully downloaded
+          ++skipped;
           continue;
         }
         const Model m = from_pick(snap, p);
@@ -813,6 +836,7 @@ std::vector<Installed> installed(const std::string& cache, const std::string& mo
         std::vector<std::string> used = {m.path};
         for (const std::string* x : {&p.mmproj, &p.mtp})
           if (!x->empty()) used.push_back(snap + "/" + *x);
+        for (const std::string& x : p.parts) used.push_back(snap + "/" + x);
         it.disk = bytes_of(used);
         keep(std::move(it), m.path, m.mmproj, m.mtp);
       }
@@ -846,16 +870,25 @@ std::vector<Installed> installed(const std::string& cache, const std::string& mo
       }
       for (const std::string& g : ggufs) {
         const std::vector<Group> one = model_groups({g.substr(g.find_last_of('/') + 1)});
-        if (one.empty() || one[0].parts) {
+        if (one.empty()) {
           ++skipped;
           continue;
+        }
+        // A split model: listed once, by its first part, when every part is there.
+        const std::vector<std::string> parts = gguf_split::parts(g);
+        if (one[0].parts) {
+          if (parts[0] != g) continue;
+          if (!std::all_of(parts.begin(), parts.end(), [](const std::string& x) { return is_file(x); })) {
+            ++skipped;
+            continue;
+          }
         }
         Installed it;
         it.id = models::tilde(g);
         it.path = g;
         keep(std::move(it), g, "", "");
         if (!out.empty() && out.back().path == g) {
-          std::vector<std::string> used = {g};
+          std::vector<std::string> used = parts;
           const std::string dir = dirname_of(g);
           for (const std::string& f : entries(dir)) {
             const std::string l = lower(f);
@@ -904,7 +937,11 @@ Removal plan_removal(const std::string& cache, const Ref& ref) {
       if (const std::string b = blob_of(snap + "/" + f); !b.empty()) ++links_to[b];
     GgufPick p;
     if (!pick_gguf(files, ref, p)) continue;  // throws when the selector names several models
-    const std::vector<std::string> go = model_groups(files).size() == 1 ? files : std::vector<std::string>{p.model};
+    std::vector<std::string> go;  // the model file, or the parts of a split one that are there
+    for (const std::string& f : p.parts)
+      if (std::count(files.begin(), files.end(), f)) go.push_back(f);
+    if (std::count(files.begin(), files.end(), p.model)) go.insert(go.begin(), p.model);
+    if (model_groups(files).size() == 1) go = files;
     for (const std::string& f : go) {
       r.links.push_back(snap + "/" + f);
       if (const std::string b = blob_of(snap + "/" + f); !b.empty()) ++removed[b];

@@ -12,6 +12,7 @@
 #include "../engine/embed.h"
 #include "../engine/pplx.h"
 #include "../tok/tokenizer.h"
+#include "llama_compat.h"
 #include "ollama.h"
 #include "version.h"
 #include "webui.h"
@@ -187,6 +188,7 @@ std::map<std::string, std::pair<std::string, std::string>> parse_multipart(const
 
 void install_loading_routes(http::Server& server, bool webui) {
   install_webui(server, webui);  // before the gate: served while the model loads
+  if (llama_compat::enabled()) llama_compat::install_health(server);  // llama-server's keyless /health
   server.gate([](const http::Request& req, http::Response& res) {
     const std::string msg = "the model is loading: retry when GET /health answers 200";
     json::Value o = json::Value::object();
@@ -211,6 +213,8 @@ void install_routes(http::Server& server, Engine& engine, BatchService* batches,
     // sources, and the effective values.
     server.route("GET", "/v1/config", guarded([config](const http::Request&, http::Response& res) { res.send_json(200, *config); }));
   }
+  // As llama-server, /health is llama_compat's (keyless, installed before the model loads).
+  if (!llama_compat::enabled())
   server.route("GET", "/health", guarded([&engine](const http::Request&, http::Response& res) {
     const ModelInfo& I = engine.info();
     json::Value o = json::Value::object();
@@ -324,8 +328,10 @@ void install_routes(http::Server& server, Engine& engine, BatchService* batches,
         }
         if (ev.final) {
           usages[k] = ev.usage;
-          if (!res.sse(json::dump(chat_chunk(engine, job, json::Value::object(), ev.finish_reason, true, lps, &text_offset[k], i))))
-            return false;
+          json::Value fc = chat_chunk(engine, job, json::Value::object(), ev.finish_reason, true, lps, &text_offset[k], i);
+          // As llama-server: llama.cpp's timings on the finish chunk (front ends read their speeds there).
+          if (llama_compat::enabled()) fc.set("timings", llama_compat::timings(ev.usage, ev.timings));
+          if (!res.sse(json::dump(fc))) return false;
         }
         return true;
       });

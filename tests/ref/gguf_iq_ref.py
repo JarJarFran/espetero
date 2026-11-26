@@ -33,7 +33,8 @@ from gguf.quants import dequantize  # noqa: E402
 # block size in values and bytes; byte offsets of the fp16 super-scale(s) in a block
 BLOCK = {T.Q8_0: (32, 34, (0,)), T.Q2_K: (256, 84, (80, 82)), T.Q3_K: (256, 110, (108,)), T.Q4_K: (256, 144, (0, 2)),
          T.Q5_K: (256, 176, (0, 2)), T.Q6_K: (256, 210, (208,)), T.IQ4_XS: (256, 136, (0,)), T.IQ2_S: (256, 82, (0,)),
-         T.IQ3_S: (256, 110, (0,)), T.IQ2_XS: (256, 74, (0,)), T.IQ3_XXS: (256, 98, (0,))}
+         T.IQ3_S: (256, 110, (0,)), T.IQ2_XS: (256, 74, (0,)), T.IQ3_XXS: (256, 98, (0,)),
+         T.IQ2_XXS: (256, 66, (0,)), T.IQ1_S: (256, 50, (0,)), T.IQ1_M: (256, 56, ())}
 
 
 def random_blocks(t, rows, cols, rng):
@@ -43,6 +44,12 @@ def random_blocks(t, rows, cols, rng):
     for o in dpos:  # positive super-scales of moderate size, as in real files
         d = (rng.uniform(1e-4, 2e-2, size=nb)).astype(np.float16)
         b[:, o:o + 2] = d.view(np.uint8).reshape(nb, 2)
+    if t == T.IQ1_M:  # the fp16 scale is the top nibbles of the four u16 scale words (bytes 48..55)
+        d = rng.uniform(1e-4, 2e-2, size=nb).astype(np.float16).view(np.uint16).astype(np.uint32)
+        sc = b[:, 48:56].copy().view(np.uint16).astype(np.uint32)  # [nb, 4]
+        for k in range(4):
+            sc[:, k] = (sc[:, k] & 0x0FFF) | (((d >> (4 * k)) & 0xF) << 12)
+        b[:, 48:56] = sc.astype(np.uint16).view(np.uint8).reshape(nb, 8)
     return b.tobytes()
 
 

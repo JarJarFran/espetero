@@ -146,7 +146,7 @@ class MetalModel final : public NativeModel {
         held0 = (double(vs0.wire_count) + double(vs0.compressor_page_count)) * double(vm_kernel_page_size);
       }
     }
-    load_qwen35(m, path, o.vision, o.mmproj, o.mtp);
+    load_qwen35(m, path, o.vision, o.mmproj, o.mtp, o.lora);
     m.weight_bytes = m.arena->total() + (m.tiles ? m.tiles->bytes : 0);
     mark("weights");
 
@@ -1179,7 +1179,7 @@ std::unique_ptr<NativeModel> NativeModel::load(const std::string& path, const Lo
     }
     // GLM-5.3-Flash GGUF (unsloth's split files): any shard names the model; its directory holds the rest
     if (path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0 && !is_dir(path)) {
-      native::GGUFFile g(path);
+      native::GGUFFile g(gguf_split::first(path), true);  // the metadata part only
       if (g.get_string("general.architecture", "") == "glm5-next")
         return std::make_unique<native::glm5::Glm5Model>(native::dirname_of(path), options, kernel_source_text());
     }

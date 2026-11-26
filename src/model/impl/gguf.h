@@ -11,14 +11,19 @@
 // same register-direct GEMM runs them without re-quantizing anything.
 #pragma once
 
+#include "../../util/gguf_split.h"
 #include "../../util/model_family.h"
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "gguf_iq_grids.h"
+#include "nf4.h"
 #include "tensors.h"
 
 namespace espetero::native {
@@ -26,7 +31,9 @@ namespace espetero::native {
 enum GGMLType : int {
   GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7,
   GGML_Q8_0 = 8, GGML_Q2_K = 10, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14,
-  GGML_IQ2_XS = 17, GGML_IQ3_XXS = 18, GGML_IQ4_NL = 20, GGML_IQ3_S = 21, GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_BF16 = 30,
+  GGML_IQ2_XXS = 16, GGML_IQ2_XS = 17, GGML_IQ3_XXS = 18, GGML_IQ1_S = 19, GGML_IQ4_NL = 20, GGML_IQ3_S = 21,
+  GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_IQ1_M = 29, GGML_BF16 = 30,
+  GGML_NF4X = kGgmlNF4X,  // not a ggml type: bitsandbytes NF4 blocks (nf4.h)
 };
 
 struct GGMLTypeInfo {
@@ -52,6 +59,15 @@ const GGMLTypeInfo* ggml_type_info(int t) {
       {GGML_IQ3_S, {"IQ3_S", 256, 110, 4, 32}},  {GGML_IQ2_S, {"IQ2_S", 256, 82, 8, 16}},
       // IQ2_XS magnitudes are IQ2_S's (8 / 25 / 43); IQ3_XXS's are 4 .. 52 step 8 and 62: 8-bit codes v + 62
       {GGML_IQ2_XS, {"IQ2_XS", 256, 74, 8, 16}}, {GGML_IQ3_XXS, {"IQ3_XXS", 256, 98, 8, 32}},
+      // IQ2_XXS: IQ2_XS's magnitudes, one scale per 32. IQ1_S: w = dl (g + delta), g in {-1, 0, 1} and
+      // delta +-1/8 per 32, so the 4-bit code g + 1 (scale dl, bias dl (delta - 1)). IQ1_M: delta per 8 and dl
+      // per 16, so 8 (g + delta) + 9 is one of 0 2 8 10 16 18: the 4-bit code half of it (scale dl / 4, bias
+      // -9 dl / 8).
+      {GGML_IQ2_XXS, {"IQ2_XXS", 256, 66, 8, 32}}, {GGML_IQ1_S, {"IQ1_S", 256, 50, 4, 32}},
+      {GGML_IQ1_M, {"IQ1_M", 256, 56, 4, 16}},
+      // NF4: 8-bit codes round(127 level) + 128, scale absmax / 127 (the levels to within 0.5 / 127 of the absmax,
+      // as IQ4_NL's 8-bit codes; affine 4-bit cannot hold the uneven levels).
+      {GGML_NF4X, {"NF4", 64, 36, 8, 32}},
   };
   auto it = table.find(t);
   return it == table.end() ? nullptr : &it->second;
@@ -66,12 +82,55 @@ class GGUFFile {
     int type = 0;
     size_t offset = 0;          // absolute
     size_t nbytes = 0;
+    int file = 0;               // the part that holds it (split models; 0 otherwise)
   };
 
+  // A model split by gguf-split (X-00001-of-00003.gguf ...; any part may be
+  // named) opens every part: the metadata is the first part's, the tensors
+  // are those of all parts.
+  explicit GGUFFile(const std::string& path, bool one_part = false) {
+    const std::vector<std::string> parts = one_part ? std::vector<std::string>{path} : gguf_split::parts(path);
+    if (parts.size() > 1) {
+      std::string missing;
+      for (const std::string& f : parts)
+        if (::access(f.c_str(), R_OK) != 0) missing += "\n  " + f;
+      if (!missing.empty())
+        fail(path + " is part of a model split in " + std::to_string(parts.size()) + " files; missing:" + missing);
+    }
+    for (size_t i = 0; i < parts.size(); ++i) {
+      files_.push_back(std::make_unique<MappedFile>(parts[i]));
+      parse(i);
+    }
+    if (parts.size() > 1) {
+      const int64_t count = get_int("split.count", 0);
+      if (count != int64_t(parts.size()))
+        fail(parts[0] + ": split.count is " + std::to_string(count) + ", not the " + std::to_string(parts.size()) +
+             " parts its name gives");
+      const int64_t want = get_int("split.tensors.count", -1);
+      if (want >= 0 && want != int64_t(tensors_.size()))
+        fail(parts[0] + ": the parts hold " + std::to_string(tensors_.size()) + " tensors, split.tensors.count says " +
+             std::to_string(want));
+    }
+  }
+
+  struct Value {
+    enum Kind { None, Int, Float, String, Array } kind = None;
+    int64_t i = 0;
+    double f = 0;
+    std::string s;
+    std::vector<Value> items;
+    uint64_t array_len = 0;
+  };
+
+ private:
   // Every count, size and offset of the header is checked against the file
   // with overflow-safe arithmetic (as ggml's gguf.cpp does): a crafted file
   // fails to load instead of pointing reads outside the mapping.
-  explicit GGUFFile(const std::string& path) : file_(path) {
+  void parse(size_t part) {
+    const MappedFile& file_ = *files_[part];
+    const std::string& path = file_.path;
+    std::unordered_map<std::string, Value> own_kv;
+    std::unordered_map<std::string, Value>& kv = part == 0 ? kv_ : own_kv;
     const uint8_t* p = file_.at(0);
     const uint8_t* end = p + file_.size;
     auto need = [&](uint64_t n) {
@@ -129,7 +188,7 @@ class GGUFFile {
       const uint32_t t = u32();
       Value v;
       read_value(v, t, 0);
-      kv_[key] = std::move(v);
+      kv[key] = std::move(v);
     }
     std::vector<Tensor> infos;
     for (uint64_t k = 0; k < n_tensors; ++k) {
@@ -146,7 +205,9 @@ class GGUFFile {
       t.offset = size_t(u64());
       infos.push_back(std::move(t));
     }
-    const int64_t align = get_int("general.alignment", 32);
+    auto al = kv.find("general.alignment");
+    const int64_t align = al != kv.end() && al->second.kind == Value::Int ? al->second.i
+                                                                          : (part ? get_int("general.alignment", 32) : 32);
     if (align <= 0 || align > (int64_t(1) << 30) || (align & (align - 1)))
       fail(path + ": GGUF alignment " + std::to_string(align) + " is not a power of two");
     const size_t data0 = align_up(size_t(p - file_.at(0)), size_t(align));
@@ -166,18 +227,13 @@ class GGUFFile {
       if (t.offset > file_.size - data0 || t.nbytes > file_.size - data0 - t.offset)
         fail(path + ": " + t.name + " lies past the end of the file");
       t.offset += data0;
+      t.file = int(part);
+      if (tensors_.count(t.name)) fail(path + ": tensor " + t.name + " is also in another part");
       tensors_[t.name] = std::move(t);
     }
   }
 
-  struct Value {
-    enum Kind { None, Int, Float, String, Array } kind = None;
-    int64_t i = 0;
-    double f = 0;
-    std::string s;
-    std::vector<Value> items;
-    uint64_t array_len = 0;
-  };
+ public:
 
   bool has_key(const std::string& k) const { return kv_.count(k) != 0; }
   int64_t get_int(const std::string& k, int64_t fallback) const {
@@ -217,8 +273,12 @@ class GGUFFile {
     auto it = tensors_.find(name);
     return it == tensors_.end() ? nullptr : &it->second;
   }
-  const uint8_t* data(const Tensor& t) const { return file_.at(t.offset); }
-  const std::string& path() const { return file_.path; }
+  const uint8_t* data(const Tensor& t) const { return files_[size_t(t.file)]->at(t.offset); }
+  // The first part's path (the file itself when it is not split).
+  const std::string& path() const { return files_[0]->path; }
+  // The file that holds `t`.
+  const std::string& path_of(const Tensor& t) const { return files_[size_t(t.file)]->path; }
+  size_t part_count() const { return files_.size(); }
   const std::unordered_map<std::string, Tensor>& tensors() const { return tensors_; }
 
  private:
@@ -227,7 +287,7 @@ class GGUFFile {
     if (f >= -9223372036854775808.0 && f < 9223372036854775808.0) return int64_t(f);
     return f > 0 ? INT64_MAX : f < 0 ? INT64_MIN : 0;
   }
-  MappedFile file_;
+  std::vector<std::unique_ptr<MappedFile>> files_;
   int version_ = 0;
   std::unordered_map<std::string, Value> kv_;
   std::unordered_map<std::string, Tensor> tensors_;
@@ -351,8 +411,8 @@ class GGUFSource : public WeightSource {
     if (!t) fail("missing GGUF tensor " + g + " (" + name + ")");
     TensorView v = gguf_view(f_, *t, name);
     buf.resize(t->nbytes);
-    const int fd = ::open(f_.path().c_str(), O_RDONLY);
-    if (fd < 0) fail("cannot open " + f_.path());
+    const int fd = ::open(f_.path_of(*t).c_str(), O_RDONLY);
+    if (fd < 0) fail("cannot open " + f_.path_of(*t));
     ::fcntl(fd, F_NOCACHE, 1);
     const bool ok = read_pieces(fd, buf.data(), t->nbytes, size_t(t->offset), size_t(64) << 20);
     ::close(fd);
@@ -900,6 +960,89 @@ void convert_row(int type, const uint8_t* src, int64_t cols, RowSink& out) {
         }
       }
       break;
+    case GGML_NF4X: {
+      static const auto codes = [] {
+        std::array<uint8_t, 16> c{};
+        for (int i = 0; i < 16; ++i) c[size_t(i)] = uint8_t(int(std::lround(kNF4[i] * 127.0f)) + 128);
+        return c;
+      }();
+      for (int64_t b = 0; b < cols / 64; ++b) {
+        const uint8_t* x = src + b * 36;
+        float a;
+        std::memcpy(&a, x, 4);
+        const float s = a / 127.0f;
+        out.group(b * 2, s, -128.0f * s);
+        out.group(b * 2 + 1, s, -128.0f * s);
+        for (int j = 0; j < 32; ++j) {
+          out.code(b * 64 + 2 * j, codes[x[4 + j] >> 4]);
+          out.code(b * 64 + 2 * j + 1, codes[x[4 + j] & 0xF]);
+        }
+      }
+      break;
+    }
+    case GGML_IQ2_XXS:
+      for (int64_t b = 0; b < cols / 256; ++b) {
+        const uint8_t* x = src + b * 66;
+        const float d = h2f(x);
+        for (int ib = 0; ib < 8; ++ib) {
+          uint32_t a0, a1;  // 4 grid indices (bytes); 4 x 7-bit sign codes | 4-bit scale
+          std::memcpy(&a0, x + 2 + 8 * ib, 4);
+          std::memcpy(&a1, x + 2 + 8 * ib + 4, 4);
+          const float db = d * (0.5f + float(a1 >> 28)) * 0.25f;
+          out.group(b * 8 + ib, db, -43.0f * db);
+          for (int l = 0; l < 4; ++l) {
+            const uint64_t g = kIQ2XXSGrid[(a0 >> (8 * l)) & 0xFF];
+            const uint8_t sg = kKSignsIQ2XS[(a1 >> (7 * l)) & 127];
+            for (int j = 0; j < 8; ++j) {
+              const int v = int((g >> (8 * j)) & 0xFF);
+              out.code(b * 256 + ib * 32 + l * 8 + j, uint32_t(((sg >> j) & 1 ? -v : v) + 43));
+            }
+          }
+        }
+      }
+      break;
+    case GGML_IQ1_S:
+      for (int64_t b = 0; b < cols / 256; ++b) {
+        const uint8_t* x = src + b * 50;
+        const float d = h2f(x);
+        const uint8_t* qs = x + 2;
+        for (int ib = 0; ib < 8; ++ib) {
+          uint16_t h;  // 4 x 3 high index bits | 3-bit scale | delta sign
+          std::memcpy(&h, x + 34 + 2 * ib, 2);
+          const float dl = d * float(2 * ((h >> 12) & 7) + 1);
+          const float delta = h & 0x8000 ? -0.125f : 0.125f;
+          out.group(b * 8 + ib, dl, dl * (delta - 1.0f));
+          for (int l = 0; l < 4; ++l) {
+            const uint64_t g = kIQ1SGrid[qs[4 * ib + l] | (((h >> (3 * l)) & 7) << 8)];
+            for (int j = 0; j < 8; ++j) out.code(b * 256 + ib * 32 + l * 8 + j, uint32_t(int8_t((g >> (8 * j)) & 0xFF) + 1));
+          }
+        }
+      }
+      break;
+    case GGML_IQ1_M:
+      for (int64_t b = 0; b < cols / 256; ++b) {
+        const uint8_t* x = src + b * 56;
+        const uint8_t *qs = x, *qh = x + 32;
+        uint16_t sc[4];  // 3-bit scales, 6 per 16 bits; the block's fp16 scale in the top nibbles
+        std::memcpy(sc, x + 48, 8);
+        const float d = f16_to_f32(uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)));
+        for (int ib = 0; ib < 8; ++ib) {
+          const float dl[2] = {d * float(2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1),
+                               d * float(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1)};
+          out.group(b * 16 + ib * 2, dl[0] * 0.25f, -1.125f * dl[0]);
+          out.group(b * 16 + ib * 2 + 1, dl[1] * 0.25f, -1.125f * dl[1]);
+          const uint8_t* h = qh + 2 * ib;
+          const int idx[4] = {qs[4 * ib] | ((h[0] << 8) & 0x700), qs[4 * ib + 1] | ((h[0] << 4) & 0x700),
+                              qs[4 * ib + 2] | ((h[1] << 8) & 0x700), qs[4 * ib + 3] | ((h[1] << 4) & 0x700)};
+          const int sgn[4] = {h[0] & 0x08 ? -1 : 1, h[0] & 0x80 ? -1 : 1, h[1] & 0x08 ? -1 : 1, h[1] & 0x80 ? -1 : 1};
+          for (int l = 0; l < 4; ++l) {
+            const uint64_t g = kIQ1SGrid[idx[l]];
+            for (int j = 0; j < 8; ++j)
+              out.code(b * 256 + ib * 32 + l * 8 + j, uint32_t((8 * int(int8_t((g >> (8 * j)) & 0xFF)) + sgn[l] + 9) / 2));
+          }
+        }
+      }
+      break;
     case GGML_Q2_K:
       for (int64_t b = 0; b < cols / 256; ++b) {
         const uint8_t* x = src + b * 84;
@@ -1095,6 +1238,59 @@ inline void dequant_iq_row(int type, const uint8_t* src, int64_t cols, float* y)
           const uint32_t g1 = kIQ3XXSGrid[x[2 + 8 * ib + 2 * l]], g2 = kIQ3XXSGrid[x[2 + 8 * ib + 2 * l + 1]];
           for (int j = 0; j < 8; ++j)
             *y++ = db * float(((j < 4 ? g1 : g2) >> (8 * (j & 3))) & 0xFF) * ((sg >> j) & 1 ? -1.f : 1.f);
+        }
+      }
+    }
+  } else if (type == GGML_IQ2_XXS) {
+    for (int64_t b = 0; b < cols / 256; ++b) {
+      const uint8_t* x = src + b * 66;
+      const float d = h2f(x);
+      for (int ib = 0; ib < 8; ++ib) {
+        uint32_t a0, a1;
+        std::memcpy(&a0, x + 2 + 8 * ib, 4);
+        std::memcpy(&a1, x + 2 + 8 * ib + 4, 4);
+        const float db = d * (0.5f + float(a1 >> 28)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+          const uint64_t g = kIQ2XXSGrid[(a0 >> (8 * l)) & 0xFF];
+          const uint8_t sg = kKSignsIQ2XS[(a1 >> (7 * l)) & 127];
+          for (int j = 0; j < 8; ++j) *y++ = db * float((g >> (8 * j)) & 0xFF) * ((sg >> j) & 1 ? -1.f : 1.f);
+        }
+      }
+    }
+  } else if (type == GGML_IQ1_S) {
+    for (int64_t b = 0; b < cols / 256; ++b) {
+      const uint8_t* x = src + b * 50;
+      const float d = h2f(x);
+      for (int ib = 0; ib < 8; ++ib) {
+        uint16_t h;
+        std::memcpy(&h, x + 34 + 2 * ib, 2);
+        const float dl = d * float(2 * ((h >> 12) & 7) + 1);
+        const float delta = h & 0x8000 ? -0.125f : 0.125f;
+        for (int l = 0; l < 4; ++l) {
+          const uint64_t g = kIQ1SGrid[x[2 + 4 * ib + l] | (((h >> (3 * l)) & 7) << 8)];
+          for (int j = 0; j < 8; ++j) *y++ = dl * (float(int8_t((g >> (8 * j)) & 0xFF)) + delta);
+        }
+      }
+    }
+  } else if (type == GGML_IQ1_M) {
+    for (int64_t b = 0; b < cols / 256; ++b) {
+      const uint8_t* x = src + b * 56;
+      const uint8_t *qs = x, *qh = x + 32;
+      uint16_t sc[4];
+      std::memcpy(sc, x + 48, 8);
+      const float d = f16_to_f32(uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)));
+      for (int ib = 0; ib < 8; ++ib) {
+        const float dl1 = d * float(2 * ((sc[ib / 2] >> (6 * (ib % 2))) & 7) + 1);
+        const float dl2 = d * float(2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1);
+        const uint8_t* h = qh + 2 * ib;
+        const int idx[4] = {qs[4 * ib] | ((h[0] << 8) & 0x700), qs[4 * ib + 1] | ((h[0] << 4) & 0x700),
+                            qs[4 * ib + 2] | ((h[1] << 8) & 0x700), qs[4 * ib + 3] | ((h[1] << 4) & 0x700)};
+        const float delta[4] = {h[0] & 0x08 ? -0.125f : 0.125f, h[0] & 0x80 ? -0.125f : 0.125f,
+                                h[1] & 0x08 ? -0.125f : 0.125f, h[1] & 0x80 ? -0.125f : 0.125f};
+        for (int l = 0; l < 4; ++l) {
+          const uint64_t g = kIQ1SGrid[idx[l]];
+          const float dl = l < 2 ? dl1 : dl2;
+          for (int j = 0; j < 8; ++j) *y++ = dl * (float(int8_t((g >> (8 * j)) & 0xFF)) + delta[l]);
         }
       }
     }

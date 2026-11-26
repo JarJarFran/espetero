@@ -124,8 +124,10 @@ struct Footprint {
 // MLX: config.json and the repository's or directory's files (every
 // *.safetensors is read by its header).
 Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& files, const ReadFn& read);
-// GGUF: the model file, and the projector and MTP head when there are any.
-Footprint footprint_gguf(const FileRef& model, const FileRef* mmproj, const FileRef* mtp, const ReadFn& read);
+// GGUF: the model file (a split model's first part, `rest` its other parts),
+// and the projector and MTP head when there are any.
+Footprint footprint_gguf(const FileRef& model, const FileRef* mmproj, const FileRef* mtp, const ReadFn& read,
+                         const std::vector<FileRef>& rest = {});
 // A local model: an MLX directory (plus a Flash-Next drafter beside it) or a
 // .gguf file (plus the projector and MTP head the engine finds next to it, or
 // `mmproj` / `mtp` when given; "none" drops them). Throws std::runtime_error.

@@ -17,6 +17,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "../util/gguf_split.h"
 #include "../util/model_family.h"
 
 namespace espetero {
@@ -50,7 +51,8 @@ struct Scalar {
 class GgufMeta {
  public:
   // false: not a readable GGUF file (`why` says so).
-  bool read(const std::string& path, const std::map<std::string, bool>& wanted, std::string& why) {
+  bool read(const std::string& named, const std::map<std::string, bool>& wanted, std::string& why) {
+    const std::string path = gguf_split::first(named);  // a split model: the metadata is in its first part
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return why = "cannot open", false;
     struct stat st {};

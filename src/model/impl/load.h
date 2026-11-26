@@ -785,7 +785,13 @@ inline std::string find_q4_drafter(const std::string& path) {
 // language_model.mtp.*), else an MTP GGUF found next to a GGUF model; a path =
 // that GGUF or MLX directory; "none" = no drafting head.
 inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std::string mmproj,
-                 std::string mtp = "") {
+                 std::string mtp = "", const std::string& lora = "") {
+  // A LoRA adapter merges into a Hugging Face checkpoint's matrices (hf_source.h): BF16 / FP16 or bitsandbytes NF4.
+  auto no_lora = [&](const char* what) {
+    if (!lora.empty())
+      fail(std::string("--lora: ") + what + " " + path + " cannot take a LoRA adapter; pass the Hugging Face checkpoint it was "
+           "trained on (BF16, or unsloth's -bnb-4bit), or merge it first (Unsloth's save_pretrained_merged)");
+  };
   // An MTP head from another file: a GGUF with a nextn layer, or an MLX
   // directory whose safetensors carry language_model.mtp.* tensors.
   auto external_mtp = [&](const std::string& file) {
@@ -805,6 +811,7 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     }
   };
   if (ends_with(path, ".gguf")) {
+    no_lora("the GGUF file");
     GGUFSource text(path);
     m.format = "gguf";
     if (text.file().get_string("general.architecture", "") == "gemma4") {
@@ -861,6 +868,7 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
   }
   SafetensorsSource src(path);
   if (const std::string other = family::mlx_check(path, src.config()); !other.empty()) fail(other);
+  if (!HFSource::is_hf_dir(src)) no_lora("the MLX conversion");
   if (is_spark_type(src.config().get_string("model_type", ""))) {  // Spark-X2.5 / X2.6: HF, MLX or EQ (model.* names)
     if (!mtp.empty() && mtp != "none") fail("--mtp: Spark has no drafting head (prompt lookup drafts only)");
     m.format = src.config().get("quantization") ? "mlx" : "hf";
@@ -876,7 +884,7 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
       if (!mtp.empty() && mtp != "none") fail("--mtp: Gemma 4 has no drafting head (prompt lookup drafts only)");
       m.cfg = config_from_gemma(cfg);
       if (HFSource::is_hf_dir(src)) {  // BF16 as transformers writes it (espetero quantize's calibration)
-        HFSource hf(path);
+        HFSource hf(path, lora);
         m.format = "hf";
         load_gemma(m, hf);
         return;
@@ -918,7 +926,7 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     // without its MTP head (espetero quantize's calibration forward; dense
     // matrices served as fp16, experts as 8-bit copies or, with
     // ESPETERO_EXPERTS_F16=1, fp16).
-    HFSource hf(path);
+    HFSource hf(path, lora);
     m.format = "hf";
     m.cfg = config_from_mlx(hf.config());
     if (m.cfg.q4) fail(path + ": Hugging Face checkpoints of this family are not supported (convert it first)");
