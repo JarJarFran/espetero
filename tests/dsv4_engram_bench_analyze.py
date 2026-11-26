@@ -95,7 +95,7 @@ def med(xs):
 
 def cells(out):
     C = {}
-    for p in sorted(glob.glob(os.path.join(out, "*.jsonl"))):
+    for p in sorted(sum((glob.glob(os.path.join(o, "*.jsonl")) for o in out.split(",")), [])):  # OUT_DIR[,OUT_DIR...]
         b = os.path.basename(p)[:-6]
         parts = b.split("-")
         if parts[0] not in ("decode", "prefill"):
