@@ -112,6 +112,8 @@ def cells(out):
             C.setdefault((block, mode, arm), []).append({"life": b, "missing": True})
             continue
         pr = r["profile"]
+        if arm == "S":  # ENGRAM_BG=0 reads inline: the whole read is on the critical path (the wait counter stays 0)
+            pr = dict(pr, engram_wait_decode_ms=pr["engram_read_decode_ms"], engram_wait_prefill_ms=pr["engram_read_prefill_ms"])
         L = {"life": b, "round": rnd, "missing": False, "inv": inv(pr), "pf_issued": pr["engram_pf_issued"],
              "pf_used": pr["engram_pf_used"], "pf_wasted": pr["engram_pf_wasted"], "pf_pending": pr["engram_pf_pending"],
              "pf_read_ms": pr["engram_pf_read_ms"], "pf_wait_ms": pr["engram_pf_wait_ms"],
