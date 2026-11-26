@@ -4,6 +4,8 @@
 # BLOCK: gate1  (G-B1: arm D, plain decode, 3 consecutive generations in one process; then one long-prefill life of D)
 #        decode (4 arms x {plain, DSpark} x 3 lives, Latin square per mode)
 #        prefill (S, D, P x 3 lives of the ~32K prompt in 8192-row passes, Latin square)
+#        prefillW (block W, hub amendment 2: the prefill block without ESPETERO_DS4_ENGRAM_NC, reads through the
+#                 page cache; first one discarded life 0 of arm D, warmup0-prefill-D-r0, to put the rows in the cache)
 # Arms: S ESPETERO_DS4_ENGRAM_BG=0, D the default, P ESPETERO_DS4_ENGRAM_PREFETCH=1, Z ESPETERO_DS4_NO_ENGRAM=1.
 # Every life: ESPETERO_DS4_ENGRAM_NC=1 (Engram rows read cold), ESPETERO_DS4_WARM=0, a private HOME, the
 # engine's default expert cache. Prompts: tests/dsv4_engram_bench_ids.txt (1: 512 ids of docs/kernel-guidelines.md,
@@ -23,6 +25,8 @@ sed -n 2p $IDS >"$T/long.txt"
 sed -n 3p $IDS >"$T/warm.txt"
 H="$T/home"
 mkdir -p "$H"
+NC=ESPETERO_DS4_ENGRAM_NC=1
+[ "$BLOCK" = prefillW ] && NC=DS4_BENCH_NC=0
 git rev-parse HEAD >"$OUT/$BLOCK-commit.txt" 2>/dev/null || true
 arm_env() {  # arm -> env assignments
   case $1 in
@@ -39,9 +43,9 @@ life() {  # name arm mode(plain|spec|prefill) reps
     spec) extra="ESPETERO_DS4_SPEC=1" bm=chain ;;
     prefill) extra="ESPETERO_DS4_ROWS=8192" ids="$T/long.txt" gen=0 warm="$T/warm.txt" ;;
   esac
-  echo "== $name $(date '+%Y-%m-%d %H:%M:%S') arm=$arm mode=$mode $(arm_env "$arm") $extra" >&2
+  echo "== $name $(date '+%Y-%m-%d %H:%M:%S') arm=$arm mode=$mode $(arm_env "$arm") $extra $NC" >&2
   # shellcheck disable=SC2046,SC2086
-  env HOME="$H" ESPETERO_DS4_WARM=0 ESPETERO_DS4_ENGRAM_NC=1 $(arm_env "$arm") $extra \
+  env HOME="$H" ESPETERO_DS4_WARM=0 $NC $(arm_env "$arm") $extra \
     build/dsv4_engram_bench "$M" "$ids" "$bm" "$gen" "$reps" $warm >"$OUT/$name.jsonl" 2>"$OUT/$name.err"
   local n
   n=$(grep -c '"rep"' "$OUT/$name.jsonl" || true)
@@ -62,6 +66,14 @@ case $BLOCK in
     done
     ;;
   prefill)
+    r=0
+    for row in "S D P" "P S D" "D P S"; do
+      r=$((r + 1))
+      for a in $row; do life "prefill-prefill-$a-r$r" "$a" prefill 2; done
+    done
+    ;;
+  prefillW)
+    life warmup0-prefill-D-r0 D prefill 2
     r=0
     for row in "S D P" "P S D" "D P S"; do
       r=$((r + 1))
