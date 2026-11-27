@@ -16,6 +16,7 @@
 // checkpoint's). dump_dir: per-layer dumps of the first window's first pass.
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -55,6 +56,67 @@ int main(int argc, char** argv) {
     if (size_t(W) * size_t(N) > ids.size()) throw std::runtime_error("IDS holds fewer than W x N ids");
     ::mkdir(out.c_str(), 0755);
     if (!dump.empty()) ::mkdir(dump.c_str(), 0755);
+    if (mode.rfind("bench:", 0) == 0) {  // bench:P:G:R  a P-id prompt (IDS's first), G greedy tokens, R repetitions (medians)
+      int P = 0, G = 0, R = 0;
+      if (std::sscanf(mode.c_str(), "bench:%d:%d:%d", &P, &G, &R) != 3 || P < 1 || G < 1 || R < 1) throw std::runtime_error("bench:P:G:R");
+      if (size_t(P) > ids.size()) throw std::runtime_error("bench: IDS shorter than P");
+      ::mkdir(out.c_str(), 0755);
+      const auto tl = Clock::now();
+      inkling2::DevModel m(argv[1], std::string(espetero_kernels_metal, espetero_kernels_metal_len), P + G + 64, 1, std::min(1024, P),
+                           1, passes);
+      const double load_s = ms_since(tl) / 1e3;
+      const int V = m.cfg().Vu;
+      std::vector<float> lg(static_cast<size_t>(V), 0.0f);
+      std::vector<double> pre, dec;
+      std::vector<int32_t> gen;
+      size_t peak = 0;
+      // warmup: a short prefill and a few tokens (pipelines, first-touch of the weights)
+      {
+        inkling2::Seq& q = m.seq(0);
+        m.reset(q, passes);
+        m.forward(q, ids.data(), std::min(P, 16), lg.data(), 1);
+        for (int i = 0; i < 4; ++i) m.forward(q, ids.data() + i, 1, lg.data(), 1);
+      }
+      for (int r = 0; r < R; ++r) {
+        inkling2::Seq& q = m.seq(0);
+        m.reset(q, passes);
+        const auto t1 = Clock::now();
+        m.forward(q, ids.data(), P, lg.data(), 1);
+        pre.push_back(ms_since(t1));
+        std::vector<int32_t> g;
+        const auto t2 = Clock::now();
+        for (int i = 0; i < G; ++i) {
+          int am = 0;
+          for (int k = 1; k < V; ++k)
+            if (lg[size_t(k)] > lg[size_t(am)]) am = k;
+          g.push_back(am);
+          if (i + 1 < G) m.forward(q, &g.back(), 1, lg.data(), 1);
+        }
+        dec.push_back(ms_since(t2));
+        peak = std::max(peak, size_t([m.rt().dev currentAllocatedSize]));
+        if (r == 0) gen = g;
+        else if (g != gen) std::fprintf(stderr, "bench: repetition %d generated other tokens\n", r);
+      }
+      auto med = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+      };
+      const double pm = med(pre), dm = med(dec);
+      std::string gs;
+      for (int32_t x : gen) gs += (gs.empty() ? "" : ",") + std::to_string(x);
+      char buf[512];
+      std::snprintf(buf, sizeof buf,
+                    "{\"mode\":\"bench\",\"prompt\":%d,\"gen\":%d,\"reps\":%d,\"passes\":%d,\"load_s\":%.1f,\"prefill_ms\":%.1f,"
+                    "\"prefill_tok_s\":%.2f,\"decode_ms\":%.1f,\"decode_tok_s\":%.3f,\"ms_per_token\":%.3f,\"gpu_alloc_peak_gb\":%.2f,",
+                    P, G, R, passes > 0 ? passes : m.passes(), load_s, pm, P / pm * 1e3, dm, (G - 1) / dm * 1e3, dm / (G - 1), double(peak) / 1e9);
+      const std::string js = std::string(buf) + "\"tokens\":[" + gs + "]}\n";
+      if (FILE* f = std::fopen((out + "/bench.json").c_str(), "wb")) {
+        std::fputs(js.c_str(), f);
+        std::fclose(f);
+      }
+      std::fputs(js.c_str(), stdout);
+      return 0;
+    }
     const bool ppl = mode == "ppl";
     const int split = mode.rfind("split:", 0) == 0 ? std::atoi(mode.c_str() + 6) : mode == "decode" ? 1 : 0;
     const int first = ppl ? N / 2 : 0;           // first scored row
