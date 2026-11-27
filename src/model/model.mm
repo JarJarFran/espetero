@@ -14,6 +14,7 @@
 #include "impl/qwen4_load.h"
 #include "impl/dsv4_model.h"
 #include "impl/glm5_model.h"
+#include "impl/inkling2_model.h"
 #include "kernels_src.h"
 
 #include <fcntl.h>
@@ -1181,6 +1182,9 @@ std::unique_ptr<NativeModel> NativeModel::load(const std::string& path, const Lo
       if (mt.rfind("deepseek_v41", 0) == 0) return std::make_unique<native::ds4::Dsv4Model>(path, options, kernel_source_text());
       // GLM-5.3-Flash (glm5_next, impl/glm5_model.h): the FP8 checkpoint
       if (mt.rfind("glm5_next", 0) == 0) return std::make_unique<native::glm5::Glm5Model>(path, options, kernel_source_text());
+      // Inkling 2 (inkling2_loop, impl/inkling2_model.h): the release as it is (NVFP4 / MXFP8 experts)
+      if (mt.rfind("inkling2_loop", 0) == 0)
+        return std::make_unique<native::inkling2::Inkling2Model>(path, options, kernel_source_text());
     }
     // GLM-5.3-Flash GGUF (unsloth's split files): any shard names the model; its directory holds the rest
     if (path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0 && !is_dir(path)) {

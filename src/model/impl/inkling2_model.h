@@ -838,4 +838,407 @@ class DevModel {
   }
 };
 
+// ---------------------------------------------------------------- the engine's model (NativeModel)
+// Glm5Model's (glm5_model.h): slots are DevModel sequences (user slots, then scratch ones for trees without a
+// slot and for leaves); a pass runs its trees' segments one after another.
+class Inkling2Model final : public NativeModel {
+ public:
+  Inkling2Model(const std::string& dir, const LoadOptions& o, const std::string& kernels) {
+    const auto t0 = Clock::now();
+    max_ctx_ = std::max(256, o.max_ctx > 0 ? o.max_ctx : 16384);
+    nuser_ = o.slots > 0 ? o.slots : 4;
+    // the default pass count: LoadOptions::loop "passes:N", else ESPETERO_INKLING_PASSES, else the checkpoint's
+    int passes = 0;
+    if (!o.loop.empty() && o.loop != "none") {
+      if (o.loop.rfind("passes:", 0) != 0) fail("inkling2: --loop takes passes:N for this model");
+      passes = std::atoi(o.loop.c_str() + 7);
+      if (passes < 1 || passes > 64) fail("inkling2: --loop passes:N with N in [1, 64]");
+    } else if (const char* e = std::getenv("ESPETERO_INKLING_PASSES")) {
+      passes = std::atoi(e);
+    }
+    m_ = std::make_unique<DevModel>(dir, kernels, max_ctx_, nuser_ + kScratch, std::max(64, std::min(o.max_rows > 0 ? o.max_rows : 1024, 2048)),
+                                    std::max(1, std::min(o.max_readouts > 0 ? o.max_readouts : 64, 256)), passes, nuser_);
+    const Cfg& c = m_->cfg();
+    info_.device = [[m_->rt().dev name] UTF8String];
+    info_.format = "inkling2_loop";
+    info_.family = "inkling2";
+    info_.path = dir;
+    info_.hidden = c.D;
+    info_.intermediate = c.I;
+    info_.layers = c.nvirt(m_->passes());
+    info_.full_layers = int(std::count(c.full.begin(), c.full.end(), 1));
+    info_.linear_layers = 0;
+    info_.heads = c.H;
+    info_.kv_heads = c.KVH;
+    info_.vocab = c.Vu;
+    info_.eos_token_id = c.eos;
+    info_.end_ids = {c.eos};
+    info_.slots = nuser_;
+    info_.block_tokens = 64;
+    info_.kv_blocks = nuser_ * max_ctx_ / 64;
+    info_.max_ctx = max_ctx_;
+    info_.max_rows = m_->max_rows();
+    info_.max_readouts = m_->max_reads();
+    info_.weight_bytes = m_->weight_bytes();
+    info_.kv_bytes = m_->seq_bytes(m_->passes()) * size_t(nuser_);
+    info_.slot_state_bytes = m_->seq_bytes(m_->passes());
+    info_.leaves = true;
+    info_.prompt_lookup = false;  // verifying drafts as leaves forks whole states
+    info_.commit = false;
+    info_.hidden_states = false;
+    info_.hidden_rows = false;
+    info_.mtp = false;
+    info_.vision = false;
+    info_.loop = "passes:" + std::to_string(m_->passes());
+    info_.load_ms = ms_since(t0);
+    out_.clear();
+  }
+
+  const ModelInfo& info() const override { return info_; }
+
+  // ---- slots
+  int slot_alloc() override {
+    for (int i = 0; i < nuser_; ++i)
+      if (!m_->seq(i).used) {
+        m_->seq(i).used = true;
+        m_->reset(m_->seq(i));
+        return i;
+      }
+    return -1;
+  }
+  void slot_free(int s) override {
+    Seq& q = user(s);
+    q.used = false;
+    m_->reset(q);
+  }
+  void slot_reset(int s) override { m_->reset(user(s)); }
+  void slot_fork(int dst, int src) override { m_->fork(user(dst), user(src)); }
+  int slot_len(int s) const override { return m_->seq(s).len; }
+  int slot_next_pos(int s) const override { return m_->seq(s).len; }
+  bool slot_mtp(int) const override { return false; }
+  int free_slots() const override {
+    int n = 0;
+    for (int i = 0; i < nuser_; ++i) n += m_->seq(i).used ? 0 : 1;
+    return n;
+  }
+  int free_kv_tokens() const override {
+    int n = 0;
+    for (int i = 0; i < nuser_; ++i) n += max_ctx_ - (m_->seq(i).used ? m_->seq(i).len : 0);
+    return n;
+  }
+  int pass_kv_tokens(const std::vector<TreeSpec>&) const override { return 0; }
+  int freed_kv_tokens(const std::vector<int>& slots) const override {
+    int n = 0;
+    for (int s : slots) n += m_->seq(s).used ? m_->seq(s).len : 0;
+    return n;
+  }
+  struct CkptHead {
+    char magic[8];
+    int32_t version, len, layers, max_ctx;
+    uint64_t bytes;
+  };
+  bool slot_save(int slot, const std::string& path) override {
+    const Seq& q = m_->seq(slot);
+    const auto parts = m_->state_parts(q, q.len);
+    CkptHead h{};
+    std::memcpy(h.magic, "ESPINK2C", 8);
+    h.version = 1, h.len = q.len, h.layers = q.passes, h.max_ctx = max_ctx_;
+    for (const auto& [b, n] : parts) h.bytes += n;
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = std::fwrite(&h, sizeof h, 1, f) == 1;
+    for (const auto& [b, n] : parts) ok = ok && std::fwrite([b contents], 1, n, f) == n;
+    return std::fclose(f) == 0 && ok;
+  }
+  int slot_load(const std::string& path) override {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return -1;
+    struct Closer {
+      FILE* f;
+      ~Closer() { std::fclose(f); }
+    } closer{f};
+    CkptHead h{};
+    if (std::fread(&h, sizeof h, 1, f) != 1 || std::memcmp(h.magic, "ESPINK2C", 8) != 0 || h.version != 1 ||
+        h.layers < 1 || h.len < 0 || h.len > max_ctx_)
+      return -1;
+    const int slot = slot_alloc();
+    if (slot < 0) return -2;
+    Seq& q = m_->seq(slot);
+    m_->reset(q, h.layers);
+    const auto parts = m_->state_parts(q, h.len);
+    uint64_t total = 0;
+    for (const auto& [b, n] : parts) total += n;
+    bool ok = total == h.bytes;
+    for (const auto& [b, n] : parts) ok = ok && std::fread([b contents], 1, n, f) == n;
+    if (!ok) {
+      slot_free(slot);
+      return -1;
+    }
+    q.len = h.len;
+    return slot;
+  }
+  std::string state_signature() const override {
+    return "inkling2_loop-1|" + info_.path + "|" + std::to_string(max_ctx_) + "|" + std::to_string(m_->passes());
+  }
+
+  // ---- passes
+  void run(const std::vector<TreeSpec>& trees, PassStats* stats) override {
+    @autoreleasepool {
+      const auto t0 = Clock::now();
+      run_trees(trees);
+      int rows = 0;
+      for (const TreeSpec& t : trees) rows += t.root_len;
+      if (stats) {
+        stats->wall_ms = stats->gpu_ms = ms_since(t0);
+        stats->rows = rows;
+        stats->readouts = int(trees.size());
+      }
+    }
+  }
+  void run_chain(const std::vector<TreeSpec>& first, int steps, int32_t* out, PassStats* stats) override {
+    @autoreleasepool {
+      const auto t0 = Clock::now();
+      const size_t n = first.size();
+      std::vector<TreeSpec> cur = first;
+      std::vector<int32_t> tok(n);
+      for (int j = 0; j < steps; ++j) {
+        for (size_t t = 0; t < n; ++t) {
+          if (j > 0) {
+            tok[t] = out[size_t(j - 1) * n + t];
+            cur[t].root = &tok[t];
+            cur[t].draw_pos0 = first[t].draw_pos0 + j;
+          }
+          cur[t].out_argmax = nullptr;
+        }
+        run_trees(cur);
+        for (size_t t = 0; t < n; ++t) out[size_t(j) * n + t] = draw_token(cur[t], out_[t].back().logits.data(), cur[t].draw_pos0);
+      }
+      if (stats) {
+        stats->wall_ms = stats->gpu_ms = ms_since(t0);
+        stats->rows = int(n) * steps;
+        stats->readouts = int(n) * steps;
+      }
+    }
+  }
+  const float* logits(int tree, int readout) const override { return out_.at(size_t(tree)).at(size_t(readout)).logits.data(); }
+  TopK topk(int tree, int readout) const override {
+    TopK r;
+    if (size_t(tree) >= out_.size() || size_t(readout) >= out_[size_t(tree)].size()) return r;
+    const Readout& o = out_[size_t(tree)][size_t(readout)];
+    r.ids = o.tk_ids.data();
+    r.x = o.tk_x.data();
+    r.n = int(o.tk_ids.size());
+    r.max = o.tk_max;
+    r.total = o.tk_total;
+    r.sampled = o.sampled;
+    return r;
+  }
+  void draft(const std::vector<DraftRequest>&, PassStats*) override { fail("inkling2: no MTP drafts"); }
+  void commit(const std::vector<CommitRequest>&, PassStats*) override { fail("inkling2: no verify-commit"); }
+  void encode_images(const std::vector<ImageRef>&, float*, PassStats*) override { fail("inkling2: text only (no vision tower yet)"); }
+  void set_profile(bool) override {}
+  std::string profile_json() override { return "{}"; }
+  bool set_option(const std::string&, int) override { return false; }
+  std::string bench_json(const std::string&) override { return profile_json(); }
+  void set_activation_sink(ActivationSink* sink) override {
+    if (sink) fail("calibration taps: not supported for Inkling 2");
+  }
+
+ private:
+  static constexpr int kScratch = 4;  // trees without a slot, and leaves (in rounds)
+  struct Readout {
+    std::vector<float> logits;
+    int32_t argmax = -1, sampled = -1;
+    float lse = 0;
+    std::vector<int32_t> tk_ids;
+    std::vector<float> tk_x;
+    float tk_max = 0, tk_total = 0;
+  };
+  std::unique_ptr<DevModel> m_;
+  ModelInfo info_;
+  int max_ctx_ = 16384, nuser_ = 4;
+  std::vector<std::vector<Readout>> out_;  // [tree][readout]: leaves first, then the root
+
+  Seq& user(int s) {
+    if (s < 0 || s >= nuser_) fail("inkling2: bad slot " + std::to_string(s));
+    return m_->seq(s);
+  }
+  Seq& any(int s) { return m_->seq(s); }
+
+  // One segment: n tokens continuing q, the last row's logits into `logits` (null: none).
+  void segment(Seq& q, const int32_t* toks, int n, float* logits) { m_->forward(q, toks, n, logits, 1); }
+
+  void run_trees(const std::vector<TreeSpec>& trees) {
+    out_.assign(trees.size(), {});
+    int scratch = nuser_;
+    auto take_scratch = [&]() -> Seq& {
+      if (scratch >= m_->nseq()) fail("inkling2: too many trees without a slot in one pass");
+      return m_->seq(scratch++);
+    };
+    std::vector<Seq*> base(trees.size(), nullptr);
+    for (size_t i = 0; i < trees.size(); ++i) {
+      const TreeSpec& t = trees[i];
+      if (t.commit_chain > 0) fail("inkling2: no verify-commit");
+      if (t.n_images > 0) fail("inkling2: text only (no vision tower yet)");
+      if (t.out_hidden || t.out_last_hidden || t.out_rows_hidden) fail("inkling2: hidden-state readouts are not supported");
+      if (t.root_len <= 0 && t.n_leaves <= 0) fail("inkling2: empty tree");
+      out_[i].resize(size_t(std::max(0, t.n_leaves)) + (t.score_root ? 1 : 0));
+      if (t.root_len <= 0) {  // leaves straight off the parent
+        if (t.parent < 0) fail("inkling2: leaves without a root need a parent");
+        base[i] = &any(t.parent);
+        continue;
+      }
+      const int save_len = t.save_len > 0 ? std::min(t.save_len, t.root_len) : t.root_len;
+      Seq& tgt = t.save >= 0 ? user(t.save) : t.work >= 0 ? user(t.work) : take_scratch();
+      if (t.parent >= 0) {
+        m_->fork(tgt, any(t.parent));
+        if (t.loop_passes > 0 && t.loop_passes != tgt.passes)
+          fail("inkling2: a tree asks for " + std::to_string(t.loop_passes) + " loop passes on a sequence started with " +
+               std::to_string(tgt.passes));
+      } else {
+        m_->reset(tgt, t.loop_passes);
+      }
+      const int first = t.save >= 0 ? save_len : t.root_len;
+      float* lg = nullptr;
+      if (t.score_root && first == t.root_len) {
+        out_[i].back().logits.resize(size_t(m_->cfg().Vu));
+        lg = out_[i].back().logits.data();
+      }
+      segment(tgt, t.root, first, lg);
+      base[i] = &tgt;
+      if (first < t.root_len) {  // the checkpoint at save_len is taken: the rest continues in the work slot
+        Seq& rest = (t.work >= 0 && &user(t.work) != &tgt) ? user(t.work) : take_scratch();
+        m_->fork(rest, tgt);
+        float* lg2 = nullptr;
+        if (t.score_root) {
+          out_[i].back().logits.resize(size_t(m_->cfg().Vu));
+          lg2 = out_[i].back().logits.data();
+        }
+        segment(rest, t.root + first, t.root_len - first, lg2);
+        base[i] = &rest;
+      } else if (t.work >= 0 && &user(t.work) != &tgt) {
+        m_->fork(user(t.work), tgt);
+      }
+    }
+    // leaves: each continues its tree's root in a scratch slot, never seeing the others
+    for (size_t i = 0; i < trees.size(); ++i) {
+      const TreeSpec& t = trees[i];
+      for (int k = 0; k < t.n_leaves; ++k) {
+        const int n = t.leaf_offsets[k + 1] - t.leaf_offsets[k];
+        if (n <= 0) fail("inkling2: empty leaf");
+        Seq& s = scratch < m_->nseq() ? m_->seq(scratch) : take_scratch();
+        m_->fork(s, *base[i]);
+        Readout& r = out_[i][size_t(k)];
+        r.logits.resize(size_t(m_->cfg().Vu));
+        segment(s, t.leaf_tokens + t.leaf_offsets[k], n, r.logits.data());
+      }
+    }
+    for (size_t i = 0; i < trees.size(); ++i)
+      for (size_t r = 0; r < out_[i].size(); ++r)
+        if (!out_[i][r].logits.empty()) finish_readout(trees[i], out_[i][r], int(r));
+  }
+
+  static uint64_t tk_mix(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+  }
+  static float tk_uniform(uint64_t seed, uint64_t pos, uint64_t id) {
+    uint64_t x = tk_mix(seed + 0x9E3779B97F4A7C15ull);
+    x = tk_mix(x ^ (pos * 0xD1B54A32D192ED03ull));
+    x = tk_mix(x ^ id);
+    return float(x >> 40) * 0x1.0p-24f + 0x1.0p-25f;
+  }
+  int32_t draw_token(const TreeSpec& t, const float* L, int64_t pos) {
+    const int V = m_->cfg().Vu;
+    if (!(t.topk > 0 && t.gpu_draw)) {
+      int am = 0;
+      for (int i = 1; i < V; ++i)
+        if (L[i] > L[am]) am = i;
+      return am;
+    }
+    TreeSpec u = t;
+    u.draw_pos0 = pos;
+    u.out_argmax = nullptr, u.out_lse = nullptr, u.out_cand_logits = nullptr;
+    Readout r;
+    r.logits.assign(L, L + V);
+    finish_readout(u, r);
+    return r.sampled >= 0 ? r.sampled : r.argmax;
+  }
+  // Readout ri of tree t (leaves first, then the root): DeepSeek-V4.1's (dsv4_model.h finish_readout).
+  void finish_readout(const TreeSpec& t, Readout& o, int ri = 0) {
+    const bool leaf = ri < t.n_leaves;
+    const int64_t pos = t.draw_pos0 + (leaf ? int64_t(t.leaf_offsets[ri + 1] - t.leaf_offsets[ri]) : 0);
+    const int V = m_->cfg().Vu;
+    const float* L = o.logits.data();
+    int am = 0;
+    float mx = L[0];
+    for (int i = 1; i < V; ++i)
+      if (L[i] > mx) mx = L[i], am = i;
+    o.argmax = am;
+    double se = 0;
+    for (int i = 0; i < V; ++i) se += std::exp(double(L[i] - mx));
+    o.lse = float(double(mx) + std::log(se));
+    if (t.out_argmax) t.out_argmax[ri] = am;
+    if (t.out_lse) t.out_lse[ri] = o.lse;
+    const int K = std::min(32, std::max(t.topk, t.topk_min));
+    if (K > 0) {
+      const float it = (t.topk > 0 && t.temperature > 0) ? 1.0f / t.temperature : 1.0f;
+      std::vector<int32_t> id(static_cast<size_t>(V));
+      std::iota(id.begin(), id.end(), 0);
+      std::partial_sort(id.begin(), id.begin() + K, id.end(), [&](int a, int b) {
+        const float xa = L[a] * it, xb = L[b] * it;
+        return xa > xb || (xa == xb && a < b);
+      });
+      o.tk_ids.assign(id.begin(), id.begin() + K);
+      o.tk_x.resize(size_t(K));
+      for (int i = 0; i < K; ++i) o.tk_x[size_t(i)] = L[o.tk_ids[size_t(i)]] * it;
+      const float M = o.tk_x[0];
+      float tot = 0.0f;
+      for (int i = 0; i < V; ++i) tot += std::exp(L[i] * it - M);
+      o.tk_max = M, o.tk_total = tot;
+      o.sampled = -1;
+      if (t.topk > 0 && t.gpu_draw) {
+        const int head = std::min(K, std::max(1, t.topk));
+        float pr[32];
+        for (int q = 0; q < head; ++q) pr[q] = std::exp(o.tk_x[size_t(q)] - M) / tot;
+        int keep = head;
+        if (t.min_p > 0.0f) {
+          const float fl = t.min_p * pr[0];
+          keep = 0;
+          while (keep < head && pr[keep] >= fl) ++keep;
+        }
+        if (t.top_p < 1.0f) {
+          float sum = 0.0f;
+          for (int q = 0; q < keep; ++q) sum += pr[q];
+          const float target = t.top_p * sum;
+          float acc = 0.0f;
+          int cut = keep;
+          for (int q = 0; q < keep; ++q) {
+            acc += pr[q];
+            if (acc >= target) {
+              cut = q + 1;
+              break;
+            }
+          }
+          keep = cut;
+        }
+        float best = -INFINITY;
+        int sampled = o.tk_ids[0];
+        for (int q = 0; q < std::max(keep, 1); ++q) {
+          if (!(pr[q] > 0.0f)) continue;
+          const float g = -std::log(-std::log(tk_uniform(t.seed, uint64_t(pos), uint64_t(int64_t(o.tk_ids[size_t(q)])))));
+          const float sc = std::log(pr[q]) + g;
+          if (sc > best) best = sc, sampled = o.tk_ids[size_t(q)];
+        }
+        o.sampled = sampled;
+      }
+    }
+    if (leaf && t.out_cand_logits && t.cand_offsets && t.cand_ids)
+      for (int j = t.cand_offsets[ri]; j < t.cand_offsets[ri + 1]; ++j) t.out_cand_logits[j] = L[t.cand_ids[j]];
+  }
+};
+
 }  // namespace espetero::native::inkling2

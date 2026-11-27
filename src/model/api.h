@@ -132,6 +132,10 @@ struct TreeSpec {
   // (save == parent, whole root, no work slot); ModelInfo::commit says if the
   // model supports it.
   int commit_chain = 0;
+  // Looped models with a variable pass count (inkling2_loop): the loop passes of
+  // the tree's sequence, fixed when it starts from an empty context (0: the
+  // load default). A tree continuing a parent slot must ask for its count.
+  int loop_passes = 0;
   // Outputs (null: not wanted). Readout i of the tree: leaves first, then the root.
   float* out_cand_logits = nullptr;  // [cand_offsets[n_leaves]]
   float* out_lse = nullptr;          // [readouts]
