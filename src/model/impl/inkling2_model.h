@@ -247,7 +247,7 @@ class DevModel {
   // pass scratch (fp32 rows): see pass()
   id<MTLBuffer> ids_ = nil, pos_ = nil, H_ = nil, PRE_ = nil, ST_ = nil, X3_ = nil, MSG_ = nil, QG_ = nil, KG_ = nil, VG_ = nil,
                 KC_ = nil, VC_ = nil, AO_ = nil, A_ = nil, RES_ = nil, XM_ = nil, CM_ = nil, NC_ = nil, G64_ = nil, F_ = nil, GG_ = nil,
-                RL_ = nil, RSEL_ = nil, RW_ = nil, XR_ = nil, P1_ = nil, P2_ = nil, Y_ = nil, LOG_ = nil, XF_ = nil;
+                RL_ = nil, RSEL_ = nil, RW_ = nil, XR_ = nil, P1_ = nil, P2_ = nil, Y_ = nil, LOG_ = nil, XF_ = nil, XS_ = nil;
 
   bool vfull(int v, int np) const {  // the virtual layer's physical layer is a full-attention one
     for (int l = 0; l < c_.L; ++l)
@@ -462,6 +462,7 @@ class DevModel {
     RL_ = F(Ts * size_t(c_.E)), RSEL_ = F(Ts * size_t(c_.K)), RW_ = F(Ts * size_t(c_.K)), XR_ = F(Ts * size_t(c_.K) * 2 + 64);
     P1_ = F(Ts * size_t(2 * c_.I)), P2_ = F(Ts * size_t(c_.I)), Y_ = F(Ts * D), XF_ = F(Ts * D);
     LOG_ = F(size_t(max_reads_) * size_t(c_.Vu));
+    XS_ = F(size_t(max_reads_) * D);
     ident_ = F(Ts * size_t(c_.K)), ones_ = F(Ts * size_t(c_.K));
     for (int i = 0; i < T * c_.K; ++i) {
       static_cast<int32_t*>([ident_ contents])[i] = i;
@@ -601,9 +602,15 @@ class DevModel {
   }
 
   // ---------------------------------------------------------------- one layer visit
+  // A pass's rows: segments of sequences, each n rows continuing its sequence at p0 (rows row0 .. row0 + n - 1).
+  struct Seg {
+    Seq* q = nullptr;
+    int row0 = 0, n = 0, p0 = 0;
+  };
   // H_ (the layer input) -> H_ (its output). bs: the block-state slots before it (appended to at a boundary).
-  // msg: messages of the previous pass are in MSG_ (loop passes after the first).
-  void layer(Enc& E, Seq& q, int l, int v, std::vector<int>& bs, bool msg, int T, int p0, const std::string& dd) {
+  // msg: messages of the previous pass are in MSG_ (loop passes after the first). Row-wise work runs over all T
+  // rows at once; the convolutions, the caches and the attention per segment.
+  void layer(Enc& E, const std::vector<Seg>& segs, int l, int v, std::vector<int>& bs, bool msg, int T, const std::string& dd) {
     const LayerW& w = L[size_t(l)];
     const int D = c_.D, TD = T * D, H = c_.H, KVH = c_.KVH, KD = KVH * 128;
     const size_t td4 = size_t(TD) * 4;
@@ -637,42 +644,48 @@ class DevModel {
     gemv(E, w.k, X3_, xk, D, KG_, 0, w.kn, T);
     gemv(E, w.v, X3_, xv, D, VG_, 0, w.kn, T);
     // ---- K / V: conv, clip / norm, into the caches
-    id<MTLBuffer> cs = q.cs[size_t(v)];
     const size_t cs_k = 0, cs_v = size_t(3) * KD * 4, cs_a = 2 * cs_v, cs_m = cs_a + size_t(3) * D * 4;
-    sconv(E, KG_, 0, w.kn, cs, cs_k, w.ksw, w.full ? KG_ : nil, size_t(KD) * 4, w.kn, KC_, 0, KD, KD, T, w.full);
-    sconv(E, VG_, 0, w.kn, cs, cs_v, w.vsw, w.full ? VG_ : nil, size_t(KD) * 4, w.kn, VC_, 0, KD, KD, T, w.full);
+    for (const Seg& g : segs) {
+      id<MTLBuffer> cs = g.q->cs[size_t(v)];
+      const size_t r0 = size_t(g.row0);
+      sconv(E, KG_, r0 * w.kn * 4, w.kn, cs, cs_k, w.ksw, w.full ? KG_ : nil, (r0 * w.kn + KD) * 4, w.kn, KC_, r0 * KD * 4, KD, KD, g.n,
+            w.full);
+      sconv(E, VG_, r0 * w.kn * 4, w.kn, cs, cs_v, w.vsw, w.full ? VG_ : nil, (r0 * w.kn + KD) * 4, w.kn, VC_, r0 * KD * 4, KD, KD, g.n,
+            w.full);
+    }
     clip(E, KC_, 0, KD, KVH, 128, nullptr, c_.qk_clip, false, T);
     norm(E, VC_, 0, 128, nullptr, VC_, 0, 128, T * KVH, 128);
     const int cap = w.full ? max_ctx_ : swa_cap();
-    {
-      const int32_t p[4] = {KD, KD, p0, cap};
+    for (const Seg& g : segs) {
+      const int32_t p[4] = {KD, KD, g.p0, cap};
       for (int i = 0; i < 2; ++i) {
         E.pipe("ink_kv_store");
-        E.set(0, i ? VC_ : KC_);
-        E.set(1, i ? q.vc[size_t(v)] : q.kc[size_t(v)]);
+        E.set(0, i ? VC_ : KC_, size_t(g.row0) * KD * 4);
+        E.set(1, i ? g.q->vc[size_t(v)] : g.q->kc[size_t(v)]);
         E.bytes(2, p);
-        E.threads(size_t(KD), size_t(T), 1, 256);
+        E.threads(size_t(KD), size_t(g.n), 1, 256);
       }
     }
     // ---- Q and the relative states
     const int qo_gate = H * 128, qo_rel = 2 * H * 128, qo_sink = qo_rel + H * c_.d_rel;
     clip(E, QG_, 0, w.qn, H, 128, &w.q_scale, c_.qk_clip, w.full, T);
     clip(E, QG_, size_t(qo_rel) * 4, w.qn, H, c_.d_rel, &w.rel_scale, c_.rel_clip, w.full, T);
-    {
+    for (const Seg& g : segs) {
       struct {
         int T, p0, H, KVH, cap, window, extent, qs, rss, sks, os;
         float scale;
-      } p{T, p0, H, KVH, cap, w.full ? 0 : c_.window, c_.rel_extent, w.qn, w.qn, w.qn, H * 128, 1.0f / std::sqrt(128.0f)};
+      } p{g.n, g.p0, H, KVH, cap, w.full ? 0 : c_.window, c_.rel_extent, w.qn, w.qn, w.qn, H * 128, 1.0f / std::sqrt(128.0f)};
+      const size_t qr = size_t(g.row0) * size_t(w.qn) * 4;
       E.pipe("ink_attn");
-      E.set(0, QG_);
-      E.set(1, q.kc[size_t(v)]);
-      E.set(2, q.vc[size_t(v)]);
-      E.set(3, QG_, size_t(qo_rel) * 4);
+      E.set(0, QG_, qr);
+      E.set(1, g.q->kc[size_t(v)]);
+      E.set(2, g.q->vc[size_t(v)]);
+      E.set(3, QG_, qr + size_t(qo_rel) * 4);
       E.set(4, w.proj);
-      E.set(5, QG_, size_t(qo_sink) * 4);
-      E.set(6, AO_);
+      E.set(5, QG_, qr + size_t(qo_sink) * 4);
+      E.set(6, AO_, size_t(g.row0) * size_t(H) * 128 * 4);
       E.bytes(7, p);
-      E.groups(size_t(H), size_t(T), 1, 32);
+      E.groups(size_t(H), size_t(g.n), 1, 32);
     }
     {
       const int32_t p[3] = {H * 128, H * 128, w.qn};
@@ -685,7 +698,9 @@ class DevModel {
     gemv(E, w.o, AO_, 0, H * 128, A_, 0, D, T);
     dump(E, dd, tag + "_attn", A_, 0, td4);
     // ---- attention output conv, the residual (a block boundary restarts it and appends the layer input)
-    sconv(E, A_, 0, D, cs, cs_a, w.attn_conv, nil, 0, 0, RES_, 0, D, D, T, false);
+    for (const Seg& g : segs)
+      sconv(E, A_, size_t(g.row0) * D * 4, D, g.q->cs[size_t(v)], cs_a, w.attn_conv, nil, 0, 0, RES_, size_t(g.row0) * D * 4, D, D, g.n,
+            false);
     if (w.boundary) {
       const int slot = int(bs.size());
       rows(E, "glm5_copy_rows", H_, 0, D, ST_, st_off(slot, T), D, D, T);
@@ -699,7 +714,9 @@ class DevModel {
     norm(E, XM_, 0, D, &w.post_norm, XM_, 0, D, T, D);
     moe(E, w, l, T, dd, tag);
     dump(E, dd, tag + "_mlp", Y_, 0, td4);
-    sconv(E, Y_, 0, D, cs, cs_m, w.mlp_conv, nil, 0, 0, CM_, 0, D, D, T, false);
+    for (const Seg& g : segs)
+      sconv(E, Y_, size_t(g.row0) * D * 4, D, g.q->cs[size_t(v)], cs_m, w.mlp_conv, nil, 0, 0, CM_, size_t(g.row0) * D * 4, D, D, g.n,
+            false);
     rows(E, "glm5_copy_rows", RES_, 0, D, H_, 0, D, D, T);
     rows(E, "glm5_add_rows", CM_, 0, D, H_, 0, D, D, T);
     dump(E, dd, tag + "_h", H_, 0, td4);
@@ -765,16 +782,43 @@ class DevModel {
     }
   }
 
-  // ---------------------------------------------------------------- a pass over T rows of q
+  // ---------------------------------------------------------------- a pass
+ public:
+  // Segments of sequences of the same pass count, each continuing its sequence with n tokens; out[i] (when given)
+  // gets the logits [nlog[i]][Vu] of segment i's last nlog[i] rows (at most max_reads in all).
+  struct Part {
+    Seq* q = nullptr;
+    const int32_t* toks = nullptr;
+    int n = 0, nlog = 0;
+    float* out = nullptr;
+  };
   void pass(Seq& q, const int32_t* toks, int T, float* logits, int nlog, const std::string& dd) {
-    const int D = c_.D, p0 = q.len, np = q.passes;
-    if (T <= 0) return;
-    if (p0 + T > max_ctx_) fail("inkling2: context full (" + std::to_string(max_ctx_) + " tokens)");
-    for (int i = 0; i < T; ++i) {
-      if (toks[i] < 0 || toks[i] >= c_.V) fail("inkling2: token id out of range");
-      static_cast<int32_t*>([ids_ contents])[i] = toks[i];
-      static_cast<int32_t*>([pos_ contents])[i] = p0 + i;
+    std::vector<Part> parts{Part{&q, toks, T, logits ? nlog : 0, logits}};
+    pass(parts, dd);
+  }
+  void pass(const std::vector<Part>& parts, const std::string& dd = "") {
+    const int D = c_.D;
+    if (parts.empty()) return;
+    const int np = parts[0].q->passes;
+    std::vector<Seg> segs;
+    int T = 0, nread = 0;
+    for (const Part& pt : parts) {
+      if (pt.n <= 0) fail("inkling2: empty segment");
+      if (pt.q->passes != np) fail("inkling2: one pass mixes sequences of different loop pass counts");
+      if (pt.q->len + pt.n > max_ctx_) fail("inkling2: context full (" + std::to_string(max_ctx_) + " tokens)");
+      for (const Seg& g : segs)
+        if (g.q == pt.q) fail("inkling2: a sequence twice in one pass");
+      segs.push_back(Seg{pt.q, T, pt.n, pt.q->len});
+      for (int i = 0; i < pt.n; ++i) {
+        if (pt.toks[i] < 0 || pt.toks[i] >= c_.V) fail("inkling2: token id out of range");
+        static_cast<int32_t*>([ids_ contents])[T + i] = pt.toks[i];
+        static_cast<int32_t*>([pos_ contents])[T + i] = pt.q->len + i;
+      }
+      T += pt.n;
+      if (pt.out) nread += std::clamp(pt.nlog, 1, pt.n);
     }
+    if (T > T_) fail("inkling2: a pass of more than max_rows rows");
+    if (nread > max_reads_) fail("inkling2: more readouts than max_reads in one pass");
     const size_t td4 = size_t(T) * size_t(D) * 4;
     Enc E(rt_);
     {
@@ -789,7 +833,7 @@ class DevModel {
     }
     dump(E, dd, "embed", H_, 0, td4);
     std::vector<int> bs;
-    for (int l = 0; l < c_.loop_lo; ++l) layer(E, q, l, c_.virt(l, 0, np), bs, false, T, p0, dd);
+    for (int l = 0; l < c_.loop_lo; ++l) layer(E, segs, l, c_.virt(l, 0, np), bs, false, T, dd);
     const std::vector<int> pre_bs = bs;
     const int npre = int(bs.size());
     if (np > 1) rows(E, "glm5_copy_rows", H_, 0, D, PRE_, 0, D, D, T);
@@ -809,31 +853,44 @@ class DevModel {
           const int j = l - c_.loop_lo;
           blockres(E, {4}, ST_, st_off(5, T), msg_q_.b, msg_q_.off + size_t(4 * j) * size_t(D) * 4, 4, MSG_, 0, T);
         }
-        layer(E, q, l, c_.virt(l, k, np), bs, k > 0, T, p0, dd);
+        layer(E, segs, l, c_.virt(l, k, np), bs, k > 0, T, dd);
       }
     }
-    for (int l = c_.loop_hi; l < c_.L; ++l) layer(E, q, l, c_.virt(l, 0, np), bs, false, T, p0, dd);
-    nlog = std::clamp(nlog, 1, T);
-    if (logits) {
-      const int r0 = T - nlog;
+    for (int l = c_.loop_hi; l < c_.L; ++l) layer(E, segs, l, c_.virt(l, 0, np), bs, false, T, dd);
+    if (nread > 0) {
       blockres(E, bs, H_, final_q_, 1, XF_, 0, T);
-      norm(E, XF_, size_t(r0) * D * 4, D, &norm_, XF_, size_t(r0) * D * 4, D, nlog, D);
-      dump(E, dd, "final", XF_, 0, td4);
-      gemv(E, head_, XF_, size_t(r0) * D * 4, D, LOG_, 0, c_.Vu, nlog);
+      dump(E, dd, "final_in", XF_, 0, td4);
+      // the read rows, compact in XS_
+      int at = 0;
+      for (size_t i = 0; i < parts.size(); ++i) {
+        if (!parts[i].out) continue;
+        const int nl = std::clamp(parts[i].nlog, 1, parts[i].n), r0 = segs[i].row0 + segs[i].n - nl;
+        rows(E, "glm5_copy_rows", XF_, size_t(r0) * D * 4, D, XS_, size_t(at) * D * 4, D, D, nl);
+        at += nl;
+      }
+      norm(E, XS_, 0, D, &norm_, XS_, 0, D, nread, D);
+      dump(E, dd, "final", XS_, 0, size_t(nread) * D * 4);
+      gemv(E, head_, XS_, 0, D, LOG_, 0, c_.Vu, nread);
       struct {
         uint32_t n;
         float c;
-      } p{uint32_t(size_t(nlog) * size_t(c_.Vu)), c_.logit_cap};
+      } p{uint32_t(size_t(nread) * size_t(c_.Vu)), c_.logit_cap};
       E.pipe("ink_softcap");
       E.set(0, LOG_);
       E.bytes(1, p);
       E.threads(size_t(p.n), 1, 1, 256);
       E.end();
-      std::memcpy(logits, [LOG_ contents], size_t(nlog) * size_t(c_.Vu) * 4);
+      at = 0;
+      for (const Part& pt : parts) {
+        if (!pt.out) continue;
+        const int nl = std::clamp(pt.nlog, 1, pt.n);
+        std::memcpy(pt.out, static_cast<const float*>([LOG_ contents]) + size_t(at) * size_t(c_.Vu), size_t(nl) * size_t(c_.Vu) * 4);
+        at += nl;
+      }
     } else {
       E.end();
     }
-    q.len += T;
+    for (const Seg& g : segs) g.q->len += g.n;
     gpu_ms_ += E.gpu_ms;
   }
 };
@@ -1069,7 +1126,41 @@ class Inkling2Model final : public NativeModel {
   // One segment: n tokens continuing q, the last row's logits into `logits` (null: none).
   void segment(Seq& q, const int32_t* toks, int n, float* logits) { m_->forward(q, toks, n, logits, 1); }
 
+  // Trees that are one-token continuations of distinct slots in place (decode steps): one batched pass.
+  bool batchable(const std::vector<TreeSpec>& trees) const {
+    if (trees.size() < 2 || int(trees.size()) > m_->max_reads()) return false;
+    std::vector<int> seen;
+    int np = -1;
+    for (const TreeSpec& t : trees) {
+      if (t.parent < 0 || t.save != t.parent || t.work >= 0 || t.root_len != 1 || t.n_leaves > 0 || !t.score_root ||
+          t.commit_chain > 0 || t.n_images > 0 || t.out_hidden || t.out_last_hidden || t.out_rows_hidden || (t.save_len > 1))
+        return false;
+      if (t.parent >= nuser_ || std::find(seen.begin(), seen.end(), t.parent) != seen.end()) return false;
+      const Seq& q = m_->seq(t.parent);
+      const int qp = q.passes > 0 ? q.passes : m_->passes();
+      if (t.loop_passes > 0 && t.loop_passes != qp) return false;
+      if (np >= 0 && qp != np) return false;
+      np = qp;
+      seen.push_back(t.parent);
+    }
+    return true;
+  }
+  void run_batched(const std::vector<TreeSpec>& trees) {
+    out_.assign(trees.size(), {});
+    std::vector<DevModel::Part> parts;
+    for (size_t i = 0; i < trees.size(); ++i) {
+      out_[i].resize(1);
+      out_[i][0].logits.resize(size_t(m_->cfg().Vu));
+      Seq& q = user(trees[i].parent);
+      if (q.passes <= 0) m_->reset(q);
+      parts.push_back(DevModel::Part{&q, trees[i].root, 1, 1, out_[i][0].logits.data()});
+    }
+    m_->pass(parts);
+    for (size_t i = 0; i < trees.size(); ++i) finish_readout(trees[i], out_[i][0], 0);
+  }
+
   void run_trees(const std::vector<TreeSpec>& trees) {
+    if (batchable(trees)) return run_batched(trees);
     out_.assign(trees.size(), {});
     int scratch = nuser_;
     auto take_scratch = [&]() -> Seq& {

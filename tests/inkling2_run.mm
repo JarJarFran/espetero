@@ -118,6 +118,40 @@ int main(int argc, char** argv) {
       std::fputs(js.c_str(), stdout);
       return 0;
     }
+    if (mode == "batch") {  // the W windows decoded together, one token of each per pass (batched decode)
+      ::mkdir(out.c_str(), 0755);
+      const int rows0 = std::max(W, 8);
+      inkling2::DevModel m(argv[1], std::string(espetero_kernels_metal, espetero_kernels_metal_len), N + 16, W, rows0, W, passes);
+      const int V = m.cfg().Vu;
+      std::vector<float> nll(size_t(W) * size_t(N - 1)), lse(nll.size());
+      std::vector<int32_t> am(nll.size());
+      std::vector<std::vector<float>> lg(size_t(W), std::vector<float>(static_cast<size_t>(V), 0.0f));
+      for (int w = 0; w < W; ++w) m.reset(m.seq(w), passes);
+      const double g0 = m.gpu_ms();
+      for (int i = 0; i < N - 1; ++i) {
+        std::vector<inkling2::DevModel::Part> parts;
+        for (int w = 0; w < W; ++w) parts.push_back({&m.seq(w), ids.data() + size_t(w) * size_t(N) + size_t(i), 1, 1, lg[size_t(w)].data()});
+        m.pass(parts);
+        for (int w = 0; w < W; ++w) {
+          const size_t o = size_t(w) * size_t(N - 1) + size_t(i);
+          score(lg[size_t(w)].data(), V, ids[size_t(w) * size_t(N) + size_t(i) + 1], nll[o], am[o], lse[o]);
+        }
+      }
+      auto wr2 = [&](const std::string& n, const void* p, size_t b) {
+        if (FILE* f = std::fopen((out + "/" + n).c_str(), "wb")) {
+          std::fwrite(p, 1, b, f);
+          std::fclose(f);
+        }
+      };
+      wr2("nll.f32", nll.data(), nll.size() * 4);
+      wr2("lse.f32", lse.data(), lse.size() * 4);
+      wr2("argmax.i32", am.data(), am.size() * 4);
+      double sm = 0;
+      for (float v : nll) sm += v;
+      std::printf("{\"mode\":\"batch\",\"windows\":%d,\"n\":%d,\"mean_nll\":%.6f,\"decode_steps\":%d,\"gpu_ms\":%.1f}\n", W, N,
+                  sm / double(nll.size()), N - 1, m.gpu_ms() - g0);
+      return 0;
+    }
     const bool ppl = mode == "ppl";
     const int split = mode.rfind("split:", 0) == 0 ? std::atoi(mode.c_str() + 6) : mode == "decode" ? 1 : 0;
     const int first = ppl ? N / 2 : 0;           // first scored row
