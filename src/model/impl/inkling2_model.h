@@ -238,6 +238,7 @@ class DevModel {
   Cfg c_;
   int passes_ = 3, max_ctx_ = 4096, T_ = 1024, max_reads_ = 64;
   // routed experts on the GPU without a readback up to this many (token, expert) assignments (ESPETERO_INKLING_GPU_ROUTE)
+  bool attn8_ = !std::getenv("ESPETERO_INKLING_ATTN8") || std::atoi(std::getenv("ESPETERO_INKLING_ATTN8")) != 0;  // blocked prefill attention
   int gpu_route_max_ = std::getenv("ESPETERO_INKLING_GPU_ROUTE") ? std::atoi(std::getenv("ESPETERO_INKLING_GPU_ROUTE")) : 64;
   std::vector<Seq> seqs_;
   Runtime rt_;
@@ -682,7 +683,8 @@ class DevModel {
         float scale;
       } p{g.n, g.p0, H, KVH, cap, w.full ? 0 : c_.window, c_.rel_extent, w.qn, w.qn, w.qn, H * 128, 1.0f / std::sqrt(128.0f)};
       const size_t qr = size_t(g.row0) * size_t(w.qn) * 4;
-      E.pipe("ink_attn");
+      const bool blk = g.n >= 8 && attn8_;
+      E.pipe(blk ? "ink_attn8" : "ink_attn");
       E.set(0, QG_, qr);
       E.set(1, g.q->kc[size_t(v)]);
       E.set(2, g.q->vc[size_t(v)]);
@@ -691,7 +693,8 @@ class DevModel {
       E.set(5, QG_, qr + size_t(qo_sink) * 4);
       E.set(6, AO_, size_t(g.row0) * size_t(H) * 128 * 4);
       E.bytes(7, p);
-      E.groups(size_t(H), size_t(g.n), 1, 32);
+      if (blk) E.groups(size_t(H), size_t((g.n + 7) / 8), 1, 256);
+      else E.groups(size_t(H), size_t(g.n), 1, 32);
     }
     {
       const int32_t p[3] = {H * 128, H * 128, w.qn};

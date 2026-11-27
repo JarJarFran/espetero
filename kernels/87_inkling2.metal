@@ -452,3 +452,79 @@ kernel void ink_moe_reduce(device const float* Z [[buffer(0)]], device const int
   }
   Y[ulong(g.y) * ulong(p.x) + g.x] = s;
 }
+
+// ink_attn for blocks of 8 consecutive rows of one head: the 8 simdgroups (one query row each) share every chunk
+// of 16 keys and values, read once into threadgroup memory. Grid (H, ceil(T / 8)), 256 threads.
+kernel void ink_attn8(device const float* Q [[buffer(0)]], device const float* Kc [[buffer(1)]], device const float* Vc [[buffer(2)]],
+                      device const float* RS [[buffer(3)]], device const float* proj [[buffer(4)]], device const float* SK [[buffer(5)]],
+                      device float* O [[buffer(6)]], constant InkAttnP& p [[buffer(7)]], uint2 g [[threadgroup_position_in_grid]],
+                      uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  const int h = int(g.x), rb = int(g.y) * 8;
+  const int r = rb + int(sg);
+  const bool live = r < p.T;
+  const int rr = live ? r : p.T - 1;
+  const int i = p.p0 + rr;
+  const int kvh = h / (p.H / p.KVH);
+  threadgroup float qs[8][128];
+  threadgroup float rss[8][16];
+  threadgroup float kt[16][129];  // +1: no bank conflicts when lane j reads row j
+  threadgroup float vt[16][128];
+  for (int j = 0; j < 4; ++j) qs[sg][lane + 32 * j] = Q[ulong(rr) * ulong(p.qs) + ulong(h * 128) + lane + 32 * j];
+  if (lane < 16) rss[sg][lane] = RS[ulong(rr) * ulong(p.rss) + ulong(h * 16) + lane];
+  const int last = min(p.T - 1, rb + 7);
+  const int i_hi = p.p0 + last;                                         // the block's last query position
+  const int lo_blk = p.window > 0 ? max(0, p.p0 + rb - p.window + 1) : 0;  // the first key any row needs
+  const int lo = p.window > 0 ? max(0, i - p.window + 1) : 0;
+  float m = -INFINITY, l = 0.0f;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int base = lo_blk; base <= i_hi; base += 16) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // load 16 keys / values (j = base .. base + 15, clamped)
+    for (int e = int(t); e < 16 * 32; e += 256) {
+      const int kr = e / 32, c4 = e % 32;
+      const int j = min(base + kr, i_hi);
+      device const float4* ks = (device const float4*)(Kc + (ulong(j % p.cap) * ulong(p.KVH) + ulong(kvh)) * 128);
+      device const float4* vs = (device const float4*)(Vc + (ulong(j % p.cap) * ulong(p.KVH) + ulong(kvh)) * 128);
+      const float4 kv = ks[c4], vv = vs[c4];
+      kt[kr][4 * c4] = kv.x, kt[kr][4 * c4 + 1] = kv.y, kt[kr][4 * c4 + 2] = kv.z, kt[kr][4 * c4 + 3] = kv.w;
+      vt[kr][4 * c4] = vv.x, vt[kr][4 * c4 + 1] = vv.y, vt[kr][4 * c4 + 2] = vv.z, vt[kr][4 * c4 + 3] = vv.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (base + 15 < lo || base > i) continue;  // nothing of this chunk is visible to this row
+    const int j = base + int(lane);
+    const bool vis = lane < 16 && j >= lo && j <= i;
+    float sc = -INFINITY;
+    if (vis) {
+      float s = 0.0f;
+      for (int d = 0; d < 128; ++d) s += qs[sg][d] * kt[lane][d];
+      s *= p.scale;
+      const int dist = i - j;
+      if (dist < p.extent) {
+        float b = 0.0f;
+        for (int q = 0; q < 16; ++q) b += rss[sg][q] * proj[q * p.extent + dist];
+        s += b;
+      }
+      sc = s;
+    }
+    const float mc = simd_max(sc);
+    if (mc == -INFINITY) continue;
+    const float mn = max(m, mc);
+    const float corr = exp(m - mn);
+    const float pj = vis ? exp(sc - mn) : 0.0f;
+    l = l * corr + simd_sum(pj);
+    for (int d = 0; d < 4; ++d) acc[d] *= corr;
+    for (int q = 0; q < 16; ++q) {
+      const float pt = simd_shuffle(pj, ushort(q));
+      if (pt != 0.0f)
+        for (int d = 0; d < 4; ++d) acc[d] += pt * vt[q][lane + 32 * d];
+    }
+    m = mn;
+  }
+  if (!live) return;
+  const float s = SK[ulong(r) * ulong(p.sks) + ulong(h)];
+  const float mn = max(m, s);
+  const float c = exp(m - mn);
+  l = l * c + exp(s - mn);
+  for (int d = 0; d < 4; ++d) O[ulong(r) * ulong(p.os) + ulong(h * 128) + lane + 32 * d] = acc[d] * c / l;
+}
