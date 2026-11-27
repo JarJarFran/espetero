@@ -528,3 +528,56 @@ kernel void ink_attn8(device const float* Q [[buffer(0)]], device const float* K
   l = l * c + exp(s - mn);
   for (int d = 0; d < 4; ++d) O[ulong(r) * ulong(p.os) + ulong(h * 128) + lane + 32 * d] = acc[d] * c / l;
 }
+
+// ---------------------------------------------------------------------------
+// Dense projections of many rows (prefill): Y[m][n] = sum_k W[n][k] X[m][k], W bf16 [N][K], X / Y fp32 with row
+// strides xs / ys. Tiles of 32 x 32 outputs, 4 simdgroups of 16 x 16 (2 x 2 fp32 8 x 8 accumulators); K in steps
+// of 32 through threadgroup memory (bf16 widened to fp32: the products are the GEMV's up to the summation order).
+// Grid (ceil(N / 32), ceil(M / 32)), 128 threads. K a multiple of 32.
+struct InkGemmP {
+  int M, N, K, xs, ys;
+};
+kernel void ink_gemm_bf16(device const ushort* W [[buffer(0)]], device const float* X [[buffer(1)]], device float* Y [[buffer(2)]],
+                          constant InkGemmP& p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                          uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float xs[32][36];
+  threadgroup float ws[32][36];
+  threadgroup float ys_[4][16][16];
+  const int n0 = int(tg.x) * 32, m0 = int(tg.y) * 32;
+  const int sm = (int(sg) / 2) * 16, sn = (int(sg) % 2) * 16;
+  simdgroup_float8x8 acc[2][2];
+  for (int a = 0; a < 2; ++a)
+    for (int b = 0; b < 2; ++b) acc[a][b] = simdgroup_float8x8(0.0f);
+  for (int k0 = 0; k0 < p.K; k0 += 32) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(t); e < 32 * 8; e += 128) {  // 32 rows x 8 float4
+      const int r = e / 8, c = (e % 8) * 4;
+      const int m = m0 + r, n = n0 + r;
+      float4 xv = float4(0.0f), wv = float4(0.0f);
+      if (m < p.M) xv = *(device const float4*)(X + ulong(m) * ulong(p.xs) + ulong(k0 + c));
+      if (n < p.N) {
+        const ushort4 w4 = *(device const ushort4*)(W + ulong(n) * ulong(p.K) + ulong(k0 + c));
+        wv = float4(bf2f(w4.x), bf2f(w4.y), bf2f(w4.z), bf2f(w4.w));
+      }
+      xs[r][c] = xv.x, xs[r][c + 1] = xv.y, xs[r][c + 2] = xv.z, xs[r][c + 3] = xv.w;
+      ws[r][c] = wv.x, ws[r][c + 1] = wv.y, ws[r][c + 2] = wv.z, ws[r][c + 3] = wv.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int kk = 0; kk < 32; kk += 8) {
+      simdgroup_float8x8 A[2], B[2];
+      for (int a = 0; a < 2; ++a) simdgroup_load(A[a], &xs[sm + 8 * a][kk], 36);
+      for (int b = 0; b < 2; ++b) simdgroup_load(B[b], &ws[sn + 8 * b][kk], 36, ulong2(0, 0), true);
+      for (int a = 0; a < 2; ++a)
+        for (int b = 0; b < 2; ++b) simdgroup_multiply_accumulate(acc[a][b], A[a], B[b], acc[a][b]);
+    }
+  }
+  for (int a = 0; a < 2; ++a)
+    for (int b = 0; b < 2; ++b) simdgroup_store(acc[a][b], &ys_[sg][8 * a][8 * b], 16);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint lane = t % 32;
+  for (int e = int(lane); e < 256; e += 32) {
+    const int r = e / 16, c = e % 16;
+    const int m = m0 + sm + r, n = n0 + sn + c;
+    if (m < p.M && n < p.N) Y[ulong(m) * ulong(p.ys) + ulong(n)] = ys_[sg][r][c];
+  }
+}

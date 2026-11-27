@@ -239,6 +239,7 @@ class DevModel {
   int passes_ = 3, max_ctx_ = 4096, T_ = 1024, max_reads_ = 64;
   // routed experts on the GPU without a readback up to this many (token, expert) assignments (ESPETERO_INKLING_GPU_ROUTE)
   bool attn8_ = !std::getenv("ESPETERO_INKLING_ATTN8") || std::atoi(std::getenv("ESPETERO_INKLING_ATTN8")) != 0;  // blocked prefill attention
+  int gemm_min_ = std::getenv("ESPETERO_INKLING_GEMM_MIN") ? std::atoi(std::getenv("ESPETERO_INKLING_GEMM_MIN")) : 16;  // rows from which dense projections use the GEMM
   int gpu_route_max_ = std::getenv("ESPETERO_INKLING_GPU_ROUTE") ? std::atoi(std::getenv("ESPETERO_INKLING_GPU_ROUTE")) : 64;
   std::vector<Seq> seqs_;
   Runtime rt_;
@@ -499,6 +500,18 @@ class DevModel {
     E.groups(size_t((N + 7) / 8), size_t((M + 7) / 8), 1, 256);
   }
   void gemv(Enc& E, const Mat& m, id<MTLBuffer> X, size_t xoff, int xs, id<MTLBuffer> Y, size_t yoff, int ys, int M) {
+    if (M >= gemm_min_ && m.fmt == kBF16 && m.K % 32 == 0 && xs % 4 == 0 && xoff % 16 == 0) {  // many rows: the tiled GEMM
+      struct {
+        int M, N, K, xs, ys;
+      } p{M, m.N, m.K, xs, ys};
+      E.pipe("ink_gemm_bf16");
+      E.set(0, m.w);
+      E.set(1, X, xoff);
+      E.set(2, Y, yoff);
+      E.bytes(3, p);
+      E.groups(size_t((m.N + 31) / 32), size_t((M + 31) / 32), 1, 128);
+      return;
+    }
     gemv_raw(E, m.fmt == kBF16 ? "ds4_gemv_bf16" : "ds4_gemv_f32", m.w.b, m.w.off, nil, 0, m.N, m.K, X, xoff, xs, Y, yoff, ys, M);
   }
   // Y = norm(X) (* w): rows of n at strides xs / ys
