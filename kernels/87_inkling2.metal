@@ -364,3 +364,91 @@ kernel void ink_softcap(device float* X [[buffer(0)]], constant InkCapP& p [[buf
   if (i >= p.n) return;
   X[i] = p.c * tanh(X[i] / p.c);
 }
+
+// ---------------------------------------------------------------------------
+// Routed experts without a CPU readback (small passes: decode): one threadgroup per (row tile, assignment);
+// assignment a is (token a / k, expert sel[a]). mode 0: Y[a] = W_e . X[a / k] (gate | up rows); mode 1:
+// Y[a] = W_e . X[a] (down). Weights: the layer's [E][N][..] codes and scales, wexp / sexp bytes per expert.
+struct InkXP {
+  int N, K, xs, ys, mode, k, nrow_tg;
+  ulong wexp, sexp;
+};
+template <int FMT>
+static inline void ink_xgemv_impl(device const uchar* W, device const uchar* S, device const float* X, device float* Y,
+                                  device const int* sel, constant InkXP& p, uint2 tg, uint sg, uint lane) {
+  constexpr int E = FMT == 0 ? 32 : 16;
+  const int a = int(tg.y), e = sel[a];
+  device const float* x = X + ulong(p.mode == 0 ? a / p.k : a) * ulong(p.xs);
+  device float* y = Y + ulong(a) * ulong(p.ys);
+  const int chunks = p.K / E;
+  const ulong row_bytes = FMT == 0 ? ulong(p.K / 2) : ulong(p.K);
+  const ulong srow = FMT == 0 ? ulong(p.K / 16) : ulong(p.K / 32);
+  device const uchar* We = W + ulong(e) * p.wexp;
+  device const uchar* Se = S + ulong(e) * p.sexp;
+  const int n_end = min(p.N, int(tg.x + 1) * p.nrow_tg);
+  for (int n = int(tg.x) * p.nrow_tg + int(sg); n < n_end; n += 8) {
+    device const uint4* wr = (device const uint4*)(We + ulong(n) * row_bytes);
+    device const uchar* sr = Se + ulong(n) * srow;
+    float acc = 0.0f;
+    for (int c = int(lane); c < chunks; c += 32) {
+      const uint4 w = wr[c];
+      const uint ws[4] = {w.x, w.y, w.z, w.w};
+      device const float4* xv = (device const float4*)(x + c * E);
+      float s = 0.0f;
+      if (FMT == 0) {
+        const half2 sc2 = ds4_e4m3x2(uint(sr[2 * c]) | (uint(sr[2 * c + 1]) << 8));
+        const float s0 = float(sc2.x) * (256.0f * 16384.0f), s1 = float(sc2.y) * (256.0f * 16384.0f);
+        for (int j = 0; j < 4; ++j) {
+          const float4 x0 = xv[2 * j], x1 = xv[2 * j + 1];
+          const half2 a0 = ds4_e2m1x2(ws[j]), a1 = ds4_e2m1x2(ws[j] >> 8), a2 = ds4_e2m1x2(ws[j] >> 16), a3 = ds4_e2m1x2(ws[j] >> 24);
+          const float t = float(a0.x) * x0.x + float(a0.y) * x0.y + float(a1.x) * x0.z + float(a1.y) * x0.w +
+                          float(a2.x) * x1.x + float(a2.y) * x1.y + float(a3.x) * x1.z + float(a3.y) * x1.w;
+          s += t * (j < 2 ? s0 : s1);
+        }
+      } else {
+        const float sc = ds4_e8m0(sr[c / 2]) * 256.0f;
+        for (int j = 0; j < 4; ++j) {
+          const float4 x4 = xv[j];
+          const half2 a0 = ds4_e4m3x2(ws[j]), a1 = ds4_e4m3x2(ws[j] >> 16);
+          s += float(a0.x) * x4.x + float(a0.y) * x4.y + float(a1.x) * x4.z + float(a1.y) * x4.w;
+        }
+        s *= sc;
+      }
+      acc += s;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) y[n] = acc;
+  }
+}
+#define INK_XGEMV(NAME, FMT)                                                                                           \
+  kernel void NAME(device const uchar* W [[buffer(0)]], device const uchar* S [[buffer(1)]], device const float* X [[buffer(2)]], \
+                   device float* Y [[buffer(3)]], device const int* sel [[buffer(4)]], constant InkXP& p [[buffer(5)]],          \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],                      \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                                  \
+    ink_xgemv_impl<FMT>(W, S, X, Y, sel, p, tg, sg, lane);                                                                     \
+  }
+INK_XGEMV(ink_xgemv_nvfp4, 0)
+INK_XGEMV(ink_xgemv_mxfp8, 1)
+
+// The softcapped SwiGLU of assignment rows, the expert factor from f[sel[a]]. Grid (I, A).
+kernel void ink_swiglu_cap_x(device const float* U [[buffer(0)]], device float* O [[buffer(1)]], device const int* sel [[buffer(2)]],
+                             device const float* fe [[buffer(3)]], constant InkActP& p [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+  if (int(g.x) >= p.I) return;
+  const float f = fe[sel[g.y]];
+  device const float* u = U + ulong(g.y) * ulong(p.us);
+  const float gt = u[2 * g.x] * f, up = u[2 * g.x + 1] * f;
+  O[ulong(g.y) * ulong(p.os) + g.x] = p.cg * tanh(gt / p.cg) * (1.0f / (1.0f + exp(-gt))) * p.cu * tanh(up / p.cu);
+}
+
+// Y[t] = sum_j Z[t k + j] * rw[t k + j] * f[sel[t k + j]] (the routed experts' outputs of each token). Grid (D, T).
+kernel void ink_moe_reduce(device const float* Z [[buffer(0)]], device const int* sel [[buffer(1)]], device const float* rw [[buffer(2)]],
+                           device const float* fe [[buffer(3)]], device float* Y [[buffer(4)]], constant int2& p [[buffer(5)]],  // (D, k)
+                           uint2 g [[thread_position_in_grid]]) {
+  if (int(g.x) >= p.x) return;
+  float s = 0.0f;
+  for (int j = 0; j < p.y; ++j) {
+    const ulong a = ulong(g.y) * ulong(p.y) + ulong(j);
+    s += Z[a * ulong(p.x) + g.x] * rw[a] * fe[sel[a]];
+  }
+  Y[ulong(g.y) * ulong(p.x) + g.x] = s;
+}

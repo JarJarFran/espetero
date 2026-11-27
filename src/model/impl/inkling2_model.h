@@ -113,6 +113,7 @@ struct XW {  // one layer's routed experts: [E][N][..] codes and scales (NVFP4: 
   int fmt = 0;  // 0 NVFP4, 1 MXFP8
   Buf w13, s13, w2, s2;
   std::vector<float> f13, f2;  // per-expert factors (NVFP4: amax / outer_scale_denominator; MXFP8: 1)
+  Buf f13g, f2g;               // the same on the GPU
   uint64_t w13_e = 0, s13_e = 0, w2_e = 0, s2_e = 0;  // bytes per expert
 };
 struct LayerW {
@@ -236,6 +237,8 @@ class DevModel {
   ds4::Ckpt ck_;
   Cfg c_;
   int passes_ = 3, max_ctx_ = 4096, T_ = 1024, max_reads_ = 64;
+  // routed experts on the GPU without a readback up to this many (token, expert) assignments (ESPETERO_INKLING_GPU_ROUTE)
+  int gpu_route_max_ = std::getenv("ESPETERO_INKLING_GPU_ROUTE") ? std::atoi(std::getenv("ESPETERO_INKLING_GPU_ROUTE")) : 64;
   std::vector<Seq> seqs_;
   Runtime rt_;
   std::vector<LayerW> L;
@@ -247,7 +250,7 @@ class DevModel {
   // pass scratch (fp32 rows): see pass()
   id<MTLBuffer> ids_ = nil, pos_ = nil, H_ = nil, PRE_ = nil, ST_ = nil, X3_ = nil, MSG_ = nil, QG_ = nil, KG_ = nil, VG_ = nil,
                 KC_ = nil, VC_ = nil, AO_ = nil, A_ = nil, RES_ = nil, XM_ = nil, CM_ = nil, NC_ = nil, G64_ = nil, F_ = nil, GG_ = nil,
-                RL_ = nil, RSEL_ = nil, RW_ = nil, XR_ = nil, P1_ = nil, P2_ = nil, Y_ = nil, LOG_ = nil, XF_ = nil, XS_ = nil;
+                RL_ = nil, RSEL_ = nil, RW_ = nil, XR_ = nil, P1_ = nil, P2_ = nil, Y_ = nil, LOG_ = nil, XF_ = nil, XS_ = nil, ZX_ = nil;
 
   bool vfull(int v, int np) const {  // the virtual layer's physical layer is a full-attention one
     for (int l = 0; l < c_.L; ++l)
@@ -412,6 +415,7 @@ class DevModel {
       } else {
         fail("inkling2: " + x + "w13_weight: " + t13.dtype + " experts are not supported");
       }
+      e.f13g = vecf(e.f13), e.f2g = vecf(e.f2);
       e.w13 = raw(x + "w13_weight"), e.s13 = raw(x + "w13_weight_scale");
       e.w2 = raw(x + "w2_weight"), e.s2 = raw(x + "w2_weight_scale");
       e.w13_e = t13.nbytes / uint64_t(c_.E), e.s13_e = t(x + "w13_weight_scale").nbytes / uint64_t(c_.E);
@@ -460,7 +464,9 @@ class DevModel {
     A_ = F(Ts * D), RES_ = F(Ts * D), XM_ = F(Ts * D), CM_ = F(Ts * D), NC_ = F(Ts * 2 * D), G64_ = F(Ts * size_t(c_.gate_rank));
     F_ = F(Ts * D), GG_ = F(Ts * D);
     RL_ = F(Ts * size_t(c_.E)), RSEL_ = F(Ts * size_t(c_.K)), RW_ = F(Ts * size_t(c_.K)), XR_ = F(Ts * size_t(c_.K) * 2 + 64);
-    P1_ = F(Ts * size_t(2 * c_.I)), P2_ = F(Ts * size_t(c_.I)), Y_ = F(Ts * D), XF_ = F(Ts * D);
+    const size_t Rx = std::max(Ts, size_t(std::max(0, gpu_route_max_)));  // expert rows: tokens, or assignments (GPU routing)
+    P1_ = F(Rx * size_t(2 * c_.I)), P2_ = F(Rx * size_t(c_.I)), Y_ = F(Ts * D), XF_ = F(Ts * D);
+    ZX_ = F(size_t(std::max(1, gpu_route_max_)) * D);
     LOG_ = F(size_t(max_reads_) * size_t(c_.Vu));
     XS_ = F(size_t(max_reads_) * D);
     ident_ = F(Ts * size_t(c_.K)), ones_ = F(Ts * size_t(c_.K));
@@ -738,6 +744,56 @@ class DevModel {
       E.set(3, RW_);
       E.bytes(4, p);
       E.groups(size_t(T), 1, 1, 32);
+    }
+    const XW& xg = w.x;
+    if (T * K <= gpu_route_max_ && dd.empty()) {  // small passes: the experts by assignment, no readback
+      const int A = T * K;
+      const char* kx = xg.fmt == 0 ? "ink_xgemv_nvfp4" : "ink_xgemv_mxfp8";
+      struct {
+        int N, K, xs, ys, mode, k, nrow_tg;
+        uint64_t wexp, sexp;
+      } p0{2 * c_.I, D, D, 2 * c_.I, 0, K, 8, xg.w13_e, xg.s13_e}, p1{D, c_.I, c_.I, D, 1, K, 8, xg.w2_e, xg.s2_e};
+      E.pipe(kx);
+      E.set(0, xg.w13);
+      E.set(1, xg.s13);
+      E.set(2, XM_);
+      E.set(3, P1_);
+      E.set(4, RSEL_);
+      E.bytes(5, p0);
+      E.groups(size_t((2 * c_.I + 7) / 8), size_t(A), 1, 256);
+      {
+        struct {
+          int I, us, os;
+          float f, cg, cu;
+        } p{c_.I, 2 * c_.I, c_.I, 1.0f, c_.gate_cap, c_.up_cap};
+        E.pipe("ink_swiglu_cap_x");
+        E.set(0, P1_);
+        E.set(1, P2_);
+        E.set(2, RSEL_);
+        E.set(3, xg.f13g);
+        E.bytes(4, p);
+        E.threads(size_t(c_.I), size_t(A), 1, 256);
+      }
+      E.pipe(kx);
+      E.set(0, xg.w2);
+      E.set(1, xg.s2);
+      E.set(2, P2_);
+      E.set(3, ZX_);  // Z [A][D]
+      E.set(4, RSEL_);
+      E.bytes(5, p1);
+      E.groups(size_t((D + 7) / 8), size_t(A), 1, 256);
+      {
+        const int32_t p[2] = {D, K};
+        E.pipe("ink_moe_reduce");
+        E.set(0, ZX_);
+        E.set(1, RSEL_);
+        E.set(2, RW_);
+        E.set(3, xg.f2g);
+        E.set(4, Y_);
+        E.bytes(5, p);
+        E.threads(size_t(D), size_t(T), 1, 256);
+      }
+      return;
     }
     E.flush();
     std::memset([Y_ contents], 0, size_t(T) * size_t(D) * 4);
