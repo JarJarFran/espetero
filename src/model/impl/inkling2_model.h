@@ -915,6 +915,7 @@ class Inkling2Model final : public NativeModel {
   void slot_fork(int dst, int src) override { m_->fork(user(dst), user(src)); }
   int slot_len(int s) const override { return m_->seq(s).len; }
   int slot_next_pos(int s) const override { return m_->seq(s).len; }
+  int loop_passes(int s) const override { return s < 0 ? m_->passes() : (m_->seq(s).passes > 0 ? m_->seq(s).passes : m_->passes()); }
   bool slot_mtp(int) const override { return false; }
   int free_slots() const override {
     int n = 0;

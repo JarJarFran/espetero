@@ -267,6 +267,9 @@ class NativeModel {
   virtual void slot_reset(int slot) = 0;        // empty (keeps the slot allocated)
   virtual void slot_fork(int dst, int src) = 0; // dst := src (KV shared, state copied)
   virtual int slot_len(int slot) const = 0;
+  // Looped models with a variable pass count: the loop passes of a slot's sequence (slot -1: the load
+  // default); 0 for every other model.
+  virtual int loop_passes(int slot) const { return 0; }
   virtual int slot_next_pos(int slot) const = 0;
   virtual bool slot_mtp(int slot) const = 0;
   virtual int free_slots() const = 0;

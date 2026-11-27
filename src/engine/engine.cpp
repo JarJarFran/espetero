@@ -2027,6 +2027,8 @@ std::shared_ptr<GenStream> Engine::generate(GenRequest request) {
   seq->t_wait = seq->t_start;
   const ModelInfo& I = model_->info();
   if (request.prompt.empty()) throw RequestError(422, "empty prompt");
+  if (request.loop_passes > 0 && model_->loop_passes(-1) <= 0)
+    throw RequestError(422, "loop_passes: this model has no variable loop");
   if (request.constraint && !request.forced.empty())
     throw RequestError(422, "structured output: not with teacher-forced scoring");
   for (int32_t t : request.prompt)
@@ -3009,10 +3011,14 @@ void Engine::step() {
   };
   // Longest cached chat checkpoint that is a strict prefix of the prompt,
   // longer than `longer_than` tokens, with the same images inside it.
+  // Looped models: a checkpoint serves only requests with its loop pass count.
+  const int loop_default = model_->loop_passes(-1);
+  auto passes_of = [&](const Seq& r) { return r.req.loop_passes > 0 ? r.req.loop_passes : loop_default; };
   auto best_chat_ckpt = [&](const Seq& r, bool want_mtp, size_t longer_than) -> CacheEntry* {
     CacheEntry* best = nullptr;
     for (auto& [k, e] : cache_) {
       if (want_mtp && !e.mtp) continue;
+      if (loop_default > 0 && (e.slot < 0 || model_->loop_passes(e.slot) != passes_of(r))) continue;
       if (e.tokens.size() <= longer_than || (best && e.tokens.size() <= best->tokens.size())) continue;
       if (on_path(r, e)) best = &e;
     }
@@ -3100,6 +3106,7 @@ void Engine::step() {
         // blocks) to save a few hundred rows.
         CacheEntry* disk = prefix_store_restore(toks, best ? best->tokens.size() + 2047 : 0, limit, want_mtp);
         if (bslot >= 0) pinned_.erase(std::find(pinned_.begin(), pinned_.end(), bslot));
+        if (disk && loop_default > 0 && model_->loop_passes(disk->slot) != passes_of(*s)) disk = nullptr;
         if (disk) best = disk;
       }
       std::vector<int> avoid;
@@ -3443,6 +3450,7 @@ void Engine::step() {
         TreeSpec t;
         t.parent = s->work;
         t.save = s->work;
+        t.loop_passes = s->req.loop_passes;
         t.root = s->pending.data();
         t.root_len = 1;
         t.score_root = true;
@@ -3602,6 +3610,7 @@ void Engine::step() {
     TreeSpec t;
     t.parent = s->work;
     t.save = s->work;
+    t.loop_passes = s->req.loop_passes;
     t.root = s->root.data();
     t.root_len = int(s->root.size());
     t.n_leaves = nr - 1;
@@ -3877,6 +3886,7 @@ void Engine::step() {
     s->final_chunk = end == total;
     s->chunk_end = end;
     TreeSpec t;
+    t.loop_passes = s->req.loop_passes;
     if (first) {
       t.parent = s->parent;
       t.work = s->work;

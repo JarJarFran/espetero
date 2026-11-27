@@ -194,6 +194,7 @@ struct GenRequest {
   int cache_prompt = -1;                // save the prompt-end checkpoint: 1 yes, 0 no (a flow never re-sends the prompt), -1 the server's default
   SamplingParams sampling;
   int max_tokens = 512;
+  int loop_passes = 0;                  // looped models (inkling2_loop): the request's loop passes (0: the load default)
   std::vector<int32_t> stop_ids;        // besides the model's end tokens
   bool ignore_eos = false;
   uint64_t seed = 0;

@@ -137,6 +137,10 @@ void sampling_options(const json::Value& body, ChatJob& job, int default_max, co
     }
   }
   g.max_tokens = max_tokens;
+  if (const json::Value* lp = body.get("loop_passes"); lp && !lp->is_null()) {
+    if (!lp->is_int() || lp->as_int() < 1 || lp->as_int() > 64) invalid("loop_passes: an integer in [1, 64]");
+    g.loop_passes = int(lp->as_int());
+  }
   if (const json::Value* s = body.get("seed"); s && s->is_int()) {
     g.seed = uint64_t(s->as_int());
     g.has_seed = true;
