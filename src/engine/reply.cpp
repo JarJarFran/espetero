@@ -43,8 +43,22 @@ struct Split {
   size_t held = 0;        // trailing bytes held back as a partial tag (their tokens' logprobs wait too)
   size_t content_at = 0;  // where `content` starts in `raw`
 };
+Split split_reasoning_(const std::string& raw, bool opened, const ChatMarkers& mk, const std::vector<size_t>* close_at);
+// Inkling 2: the text part's own header and its "<|end_message|>" are not content.
 Split split_reasoning(const std::string& raw, bool opened, const ChatMarkers& mk,
                       const std::vector<size_t>* close_at = nullptr) {
+  Split out = split_reasoning_(raw, opened, mk, close_at);
+  if (!mk.inkling) return out;
+  static const std::string head = "<|message_model|><|content_text|>", tail = "<|end_message|>";
+  if (out.content.compare(0, head.size(), head) == 0) {
+    out.content.erase(0, head.size());
+    out.content_at += head.size();
+  }
+  if (out.content.size() >= tail.size() && out.content.compare(out.content.size() - tail.size(), tail.size(), tail) == 0)
+    out.content.resize(out.content.size() - tail.size());
+  return out;
+}
+Split split_reasoning_(const std::string& raw, bool opened, const ChatMarkers& mk, const std::vector<size_t>* close_at) {
   const std::string& open = mk.think_open;
   const std::string& close = mk.think_close;
   Split out;

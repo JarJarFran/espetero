@@ -240,6 +240,21 @@ void test_reply(const Vocab& v) {
     check(w.content == "Answer.", "the generated </think> ends it");
   }
 
+  // Inkling 2: a thinking part and a text part; their headers and end marks are not content.
+  {
+    const ChatMarkers ink{"<|message_model|><|content_thinking|>", "<|end_message|><|message_model|><|content_text|>",
+                          "", "<|content_invoke_tool_json|>", "<|end_message|>", "", "", "", false, true};
+    ReplyText both(*v.tok, ink, ink.tool_open, false, true);
+    both.add_text("<|message_model|><|content_thinking|>3 + 5 = 8.<|end_message|><|message_model|><|content_text|>"
+                  "The answer is 8.<|end_message|>");
+    const ReplyText::View w = both.view(true);
+    check(w.reasoning == "3 + 5 = 8." && w.content == "The answer is 8.", "Inkling: thinking and text parts");
+    ReplyText text(*v.tok, ink, ink.tool_open, false, true);
+    text.add_text("<|message_model|><|content_text|>The answer is 8.<|end_message|>");
+    const ReplyText::View t = text.view(true);
+    check(t.reasoning.empty() && t.content == "The answer is 8.", "Inkling: a text part alone");
+  }
+
   // Qwen: a spelled call is text, a generated one is a call.
   for (bool generated : {false, true}) {
     Reply r;

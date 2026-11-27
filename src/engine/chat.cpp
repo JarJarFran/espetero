@@ -260,6 +260,11 @@ const ChatMarkers& chat_markers(const Engine& engine) {
   // Gemma 4: the thought channel, its tool-call marks and turns.
   static const ChatMarkers gemma{"<|channel>thought", "<channel|>", "<|channel>thought\n", "<|tool_call>", "<tool_call|>",
                                  "<|turn>", "model\n", "system\n", true};
+  // Inkling 2: a thinking part, then a text part. Its turns are single role tokens with no assistant header
+  // to anchor a prompt checkpoint at (empty: none).
+  static const ChatMarkers inkling{"<|message_model|><|content_thinking|>", "<|end_message|><|message_model|><|content_text|>",
+                                   "", "<|content_invoke_tool_json|>", "<|end_message|>", "", "", "", false, true};
+  if (engine.info().family == "inkling2") return inkling;
   return engine.info().family == "gemma4" ? gemma : qwen;
 }
 

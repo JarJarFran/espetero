@@ -152,6 +152,7 @@ struct ChatMarkers {
   std::string tool_open, tool_close;    // around one tool call
   std::string turn, assistant, system;  // turn headers: turn + role
   bool gemma = false;
+  bool inkling = false;  // Inkling 2: every part of a reply is "<|message_model|><|content_KIND|>...<|end_message|>"
 };
 const ChatMarkers& chat_markers(const Engine& engine);
 
