@@ -13,7 +13,8 @@
 //   ppl     W chunks of N consecutive ids from the start of IDS, each from an empty context; rows N/2 .. N-2
 //           are scored (the perplexity convention of scoring the second half of every chunk)
 // OUT_DIR gets nll.f32 / argmax.i32 / lse.f32 ([W][scored]) and summary.json. passes: loop passes (0: the
-// checkpoint's). dump_dir: per-layer dumps of the first window's first pass.
+// checkpoint's). dump_dir: per-layer dumps of the first window's first pass. INK_ROWS: rows per pass (default
+// min(1024, N)).
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -121,7 +122,7 @@ int main(int argc, char** argv) {
     const int split = mode.rfind("split:", 0) == 0 ? std::atoi(mode.c_str() + 6) : mode == "decode" ? 1 : 0;
     const int first = ppl ? N / 2 : 0;           // first scored row
     const int nsc = N - 1 - first;               // scored rows per window
-    const int rows = std::min(1024, N);
+    const int rows = std::getenv("INK_ROWS") ? std::max(8, std::atoi(std::getenv("INK_ROWS"))) : std::min(1024, N);  // rows per pass
     const auto t0 = Clock::now();
     inkling2::DevModel m(argv[1], std::string(espetero_kernels_metal, espetero_kernels_metal_len), std::max(N + 16, 256), 1, rows,
                          std::max(1, std::min(N, rows)), passes);
