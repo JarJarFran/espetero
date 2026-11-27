@@ -164,6 +164,10 @@ $(BUILD)/gguf_gemv_test: tests/gguf_gemv_test.mm $(BUILD)/kernels_src.h $(MODEL_
 $(BUILD)/glm5_run: tests/glm5_run.mm $(BUILD)/kernels_src.h $(BUILD)/json.o $(MODEL_HDRS)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/glm5_run.mm $(BUILD)/json.o $(FRAMEWORKS) -o $@
 
+# Inkling 2 (inkling2_loop) development driver: per-token NLL over token windows (docs/inkling2.md)
+$(BUILD)/inkling2_run: tests/inkling2_run.mm $(BUILD)/kernels_src.h $(BUILD)/json.o $(MODEL_HDRS)
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/inkling2_run.mm $(BUILD)/json.o $(FRAMEWORKS) -o $@
+
 # GLM-5.3-Flash loader skeleton without a GPU: config and checkpoint index on a (fake) checkpoint directory
 # (python3 -I tests/ref/glm5_ref.py fake-ckpt DIR; build/glm5_load_test DIR).
 $(BUILD)/glm5_load_test: tests/glm5_load_test.mm $(BUILD)/json.o
