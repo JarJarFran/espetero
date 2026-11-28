@@ -284,7 +284,7 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
-      $(BUILD)/llama_compat_test $(BUILD)/inspect_test
+      $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -306,6 +306,12 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http
 	$(BUILD)/finite_check_test
 	$(BUILD)/weights_check_test
 	$(BUILD)/inspect_test
+	sh tests/quantize_plan_test.sh $(BUILD)/espetero
+
+# espetero quantize --plan on a tiny synthetic BF16 checkpoint in a temporary directory (CPU only).
+.PHONY: quantize-plan-test
+quantize-plan-test: $(BUILD)/espetero
+	sh tests/quantize_plan_test.sh $(BUILD)/espetero
 
 # ---- install / package
 # make install [PREFIX=/usr/local] [DESTDIR=staging]: the espetero binary in

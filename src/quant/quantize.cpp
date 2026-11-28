@@ -18,9 +18,11 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <regex>
 #include <set>
 
@@ -329,6 +331,7 @@ struct Item {
   // experts (in the --keep-experts order) this item holds; e1 0: the whole module `path`.
   std::string src;
   int e0 = 0, e1 = 0;
+  int rule = -1;  // the index of the rule that chose `f`, -1 the model's predicate (MoE routers 8-bit); for --plan
   const std::string& source() const { return src.empty() ? path : src; }
 };
 
@@ -849,6 +852,8 @@ const char* kUsage =
     "         [--hessian-max N] [--hessian-pack N] [--no-mtp] [--shard-gb G] [--tiles]\n"
     "         [--calib-model DIR|ORG/NAME[@REV]] [--keep-experts FILE] [--expert-split H|FILE] [--ple-bits 4|8] [--base DIR]\n"
     "       espetero quantize --preset NAME --print-rules [--model HF_DIR | --layers N]\n"
+    "       espetero quantize --model HF_DIR [--preset NAME | --fmt RULES] --plan  (the plan only: per rule\n"
+    "             matrices, parameters, bits per weight, GB; totals; no calibration, no GPU, no writes)\n"
     "\n"
     "A Hugging Face BF16 checkpoint (Qwen3.5 / Qwen3.6, dense Gemma 4, Qwen4-Exp) to an EQ checkpoint;\n"
     "Qwen4-Exp (Qwen3.8-Flash-Next) also from an MLX checkpoint (its affine matrices dequantized).\n"
@@ -933,11 +938,121 @@ struct Args {
   bool has(const std::string& k) const { return flags.count(k) || kv.count(k); }
 };
 
+// --plan's measured rows (docs/quantize.md, "Time and memory"): a model (a part of its directory name,
+// lower case) and a preset.
+struct Measured {
+  const char *model, *preset, *mac, *time, *peak;
+};
+const Measured kMeasured[] = {
+    {"qwen3.6-35b-a3b", "eq4dhb", "M4 Max", "30 min single-threaded BLAS, 8.5 min all cores", "6 GB (7.5 GB all cores)"},
+    {"qwen3.6-35b-a3b", "eq6h", "M4 Max", "20 min single-threaded BLAS", "6 GB"},
+    {"qwen3.6-35b-a3b", "eq3dhb", "M4 Max", "34 min single-threaded BLAS", "6 GB"},
+    {"qwen3.8-27b", "eqd6-27b", "M4 Max", "43 min single-threaded BLAS", "12 GB"},
+    {"qwen3.5-9b", "eqd4m", "M1 Max", "34 min single-threaded BLAS", "11 GB"},
+    {"qwen3.5-9b", "eqd4l", "M1 Max", "31 min single-threaded BLAS", "11 GB"},
+    {"qwen3.5-9b", "eqd5", "M1 Max", "23 min single-threaded BLAS", "11 GB"},
+    {"qwen3.5-9b", "eqd6", "M1 Max", "19 min single-threaded BLAS", "11 GB"},
+    {"qwen3.8-flash-next", "fnxmix", "M4 Max", "88 min all cores", "15 GB"},
+    {"qwen3.8-flash-next", "fnxvq", "M4 Max", "117 min all cores", "12 GB"},
+};
+
+// espetero quantize --plan: per rule, the matrices it takes, their parameters, bits per weight and output
+// size; the totals; what stays as in the source; the measured time and peak memory when known.
+void print_plan(const std::string& model, const std::string& pname, const std::vector<Rule>& rules, const std::vector<Item>& plan,
+                const std::vector<MtpPart>& mtp, const std::vector<StTensor>& tensors, const std::vector<std::string>& kept,
+                const std::vector<std::string>& base_kept, const std::vector<std::pair<std::string, std::string>>& unplanned,
+                const std::vector<int>& unplanned_rule, int64_t params, bool captures) {
+  struct Sum {
+    int64_t n = 0, params = 0;
+    size_t bytes = 0;
+  };
+  std::vector<Sum> per(rules.size() + 1);  // [0]: the model's predicate, [i + 1]: rule i
+  size_t encoded = 0;
+  for (const Item& it : plan) {
+    Sum& s = per[size_t(it.rule + 1)];
+    ++s.n;
+    s.params += numel(it.shape);
+    for (const StTensor& t : outputs(it)) s.bytes += t.nbytes(), encoded += t.nbytes();
+  }
+  size_t total = 0;
+  for (const StTensor& t : tensors) total += t.nbytes();
+  std::map<std::string, size_t> size_of;
+  for (const StTensor& t : tensors) size_of[t.name] = t.nbytes();
+  auto bytes_of = [&](const std::vector<std::string>& v) {
+    size_t b = 0;
+    for (const std::string& n : v) b += size_of[n];
+    return b;
+  };
+  size_t mtp_bytes = 0, mtp_mats = 0;  // (mtp_mats: the encoded matrices, not the norms and raw tensors)
+  int64_t mtp_params = 0;
+  for (const MtpPart& p : mtp) {
+    if (p.kind == MtpPart::Norm || p.kind == MtpPart::Raw) {
+      mtp_bytes += p.raw.nbytes();
+      mtp_params += numel(p.raw.shape);
+    } else {
+      for (const StTensor& t : outputs(p.item)) mtp_bytes += t.nbytes();
+      mtp_params += numel(p.item.shape);
+      ++mtp_mats;
+    }
+  }
+  const size_t kept_bytes = bytes_of(kept), base_bytes = bytes_of(base_kept);
+  const size_t known = encoded + kept_bytes + base_bytes + mtp_bytes;
+  const size_t other = total > known ? total - known : 0;  // Qwen4-Exp's n-gram table
+  auto bpw = [](size_t b, int64_t n) { return n > 0 ? 8.0 * double(b) / double(n) : 0.0; };
+  std::printf("plan: %s, %s, %zu rules (no calibration, no encoding, nothing written)\n", model.c_str(),
+              pname.empty() ? "--fmt" : ("preset " + pname).c_str(), rules.size());
+  std::printf("%-4s %-48s %9s %14s %8s %9s\n", "rule", "glob = format", "matrices", "parameters", "bits/w", "GB");
+  for (size_t i = 0; i <= rules.size(); ++i) {
+    const Sum& s = per[i];
+    if (i == 0 && s.n == 0) continue;
+    const std::string what = i == 0 ? "MoE routers (the model's predicate) = affine:8:64" : rules[i - 1].glob + " = " + rules[i - 1].f.spec;
+    std::printf("%-4s %-48s %9lld %14lld %8.3f %9.3f\n", i == 0 ? "-" : std::to_string(i).c_str(), what.c_str(), (long long)s.n,
+                (long long)s.params, bpw(s.bytes, s.params), double(s.bytes) / 1e9);
+  }
+  if (!mtp.empty())
+    std::printf("%-4s %-48s %9zu %14lld %8.3f %9.3f\n", "-", "MTP head (affine 8-bit, experts 4-bit)", mtp_mats, (long long)mtp_params,
+                bpw(mtp_bytes, mtp_params), double(mtp_bytes) / 1e9);
+  if (other) std::printf("%-4s %-48s %9s %14s %8s %9.3f\n", "-", "n-gram table (MLX affine, --ple-bits)", "", "", "", double(other) / 1e9);
+  std::printf("kept as in the source: %zu tensors, %.3f GB", kept.size(), double(kept_bytes) / 1e9);
+  if (!base_kept.empty()) std::printf("; from --base: %zu tensors, %.3f GB", base_kept.size(), double(base_bytes) / 1e9);
+  std::printf("\n");
+  size_t no_rule = 0;
+  for (const auto& [n, why] : unplanned) {
+    std::printf("  matrix kept: %s (%s)\n", n.c_str(), why.c_str());
+    no_rule += why == "matches no rule";
+  }
+  std::printf("matrices that match no rule: %zu\n", no_rule);
+  std::vector<bool> hit(rules.size());  // a rule that chose a kept matrix (bf16, or a width it cannot divide) matches it too
+  for (int r : unplanned_rule)
+    if (r >= 0) hit[size_t(r)] = true;
+  for (size_t i = 0; i < rules.size(); ++i)
+    if (per[i + 1].n == 0 && !hit[i]) std::printf("rule %zu matches no matrix: %s\n", i + 1, rules[i].glob.c_str());
+  if (base_kept.empty())
+    std::printf("total: %.3f GB, %.3f bits per weight (%lld parameters)\n", double(total) / 1e9, bpw(total, params), (long long)params);
+  else
+    std::printf("total: %.3f GB; the encoded %.3f GB, %.3f bits per weight (%lld parameters)\n", double(total) / 1e9, double(encoded) / 1e9,
+                bpw(encoded, params), (long long)params);
+  std::string m = model;
+  std::transform(m.begin(), m.end(), m.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  const Measured* row = nullptr;
+  for (const Measured& r : kMeasured)
+    if (!pname.empty() && pname == r.preset && m.find(r.model) != std::string::npos) row = &r;
+  if (row)
+    std::printf("time and peak memory (measured, docs/quantize.md): %s, %s, peak footprint %s\n", row->mac, row->time, row->peak);
+  else
+    std::printf("time and peak memory: unknown (no measured row for this model and preset in docs/quantize.md)\n");
+  if (captures)
+    std::printf("calibration capture first (no --calib): %s\n",
+                m.find("qwen3.6-35b-a3b") != std::string::npos
+                    ? "measured on M4 Max: 4 min, 64 GB peak (112K tokens); 36 min, 94 GB (262K tokens, router-weighted)"
+                    : "time and peak memory unknown for this model");
+}
+
 }  // namespace
 
 int cmd_quantize(int argc, char** argv) {
   Args a;
-  static const std::set<std::string> bare = {"no-mtp", "tiles", "calib-only", "help", "print-rules"};
+  static const std::set<std::string> bare = {"no-mtp", "tiles", "calib-only", "help", "print-rules", "plan"};
   for (int i = 0; i < argc; ++i) {
     std::string s = argv[i];
     if (s.rfind("--", 0) != 0) fail("quantize: unexpected argument " + s + "\n" + kUsage);
@@ -961,7 +1076,7 @@ int cmd_quantize(int argc, char** argv) {
     std::puts((a.has("fmt") ? a.get("fmt") : preset(p)).c_str());
     return 0;
   }
-  if (a.has("help") || !a.has("model") || (!a.has("out") && !a.has("calib-only"))) {
+  if (a.has("help") || !a.has("model") || (!a.has("out") && !a.has("calib-only") && !a.has("plan"))) {
     std::fputs(kUsage, stderr);
     return a.has("help") ? 0 : 2;
   }
@@ -990,8 +1105,11 @@ int cmd_quantize(int argc, char** argv) {
                    r.f.spec.c_str(), r.f.bits);
 
   // Calibration statistics: given, none, or captured now.
+  // --plan: what the rules make of the source, before any calibration or encoding (no GPU, no writes)
+  const bool plan_only = a.has("plan");
+  if (plan_only && a.has("calib-only")) fail("--plan: not with --calib-only");
   std::string calib = a.get("calib");
-  if (calib.empty()) {
+  if (calib.empty() && !plan_only) {
     calib = a.get("calib-out", (out.empty() ? model : out) + ".calib.safetensors");
     CaptureOptions co;
     co.model = a.get("calib-model", model);  // (another checkpoint of the model: its forward, its taps)
@@ -1027,7 +1145,7 @@ int cmd_quantize(int argc, char** argv) {
   }
   if (a.has("calib-only")) return 0;
   std::unique_ptr<CalibFile> stats;
-  if (calib != "none") stats = std::make_unique<CalibFile>(calib);
+  if (calib != "none" && !plan_only) stats = std::make_unique<CalibFile>(calib);
 
   std::unique_ptr<QSource> srcp;
   // --base DIR: an MLX checkpoint of the same model whose tensors the plan does not encode are copied
@@ -1094,6 +1212,8 @@ int cmd_quantize(int argc, char** argv) {
   // bf16 and widths the format cannot divide stay as they are.
   std::vector<Item> plan;
   std::set<std::string> replaced;
+  std::vector<std::pair<std::string, std::string>> unplanned;  // matrices kept as in the source, and why (--plan)
+  std::vector<int> unplanned_rule;                             // the rule that chose each (-1: none)
   int64_t params = 0;
   for (const std::string& name : src.names()) {
     if (skipped(name)) continue;
@@ -1101,7 +1221,12 @@ int cmd_quantize(int argc, char** argv) {
     if (const auto* kl = keep.of(name)) shape[0] = int64_t(kl->size());
     params += numel(shape);
     if (is_ple(name)) continue;
-    if (!ends_with(name, ".weight") || shape.size() < 2 || name.find("conv1d") != std::string::npos) continue;
+    if (!ends_with(name, ".weight") || shape.size() < 2) continue;
+    if (name.find("conv1d") != std::string::npos) {
+      unplanned.push_back({name, "conv1d"});
+      unplanned_rule.push_back(-1);
+      continue;
+    }
     const std::string p = name.substr(0, name.size() - 7);
     // The format of module `q`: an explicit rule first, then the predicate, then the first match.
     auto fmt_of = [&](const std::string& q) -> const Fmt* {
@@ -1122,6 +1247,11 @@ int cmd_quantize(int argc, char** argv) {
       return f && f->kind != Fmt::BF16 &&
              shape.back() % (f->kind == Fmt::EQ || f->kind == Fmt::EQC ? 64 : f->kind == Fmt::VQ ? 8 : f->group) == 0;
     };
+    auto rule_ix = [&](const Fmt* f) {
+      for (size_t i = 0; i < rules.size(); ++i)
+        if (&rules[i].f == f) return int(i);
+      return -1;
+    };
     auto add = [&](Item it) {
       if (it.f.kind == Fmt::VQ && it.shape.size() != 3) fail(it.path + ": EQV (" + it.f.spec + ") is for routed expert stacks only");
       if (it.f.kind == Fmt::EQ && !(it.f.bits == 3 || it.f.bits == 4 || it.f.bits == 5 || it.f.bits == 6 || it.f.bits == 8))
@@ -1138,14 +1268,21 @@ int cmd_quantize(int argc, char** argv) {
       std::vector<int64_t> sa = shape, sb = shape;
       sa[0] = H;
       sb[0] = Ex - H;
-      add(Item{p, *fa, sa, p, 0, H});
-      add(Item{pb, *fb, sb, p, H, Ex});
+      add(Item{p, *fa, sa, p, 0, H, rule_ix(fa)});
+      add(Item{pb, *fb, sb, p, H, Ex, rule_ix(fb)});
       replaced.insert(name);
       continue;
     }
     const Fmt* f = fmt_of(p);
-    if (!encodable(f)) continue;
-    add(Item{p, *f, shape});
+    if (!encodable(f)) {  // (the divisor as in encodable: EQ's super-block of 64, EQV's 8, else the group)
+      const int64_t g = !f ? 0 : f->kind == Fmt::EQ || f->kind == Fmt::EQC ? 64 : f->kind == Fmt::VQ ? 8 : int64_t(f->group);
+      unplanned.push_back({name, !f                    ? std::string("matches no rule")
+                                 : f->kind == Fmt::BF16 ? "rule " + f->spec
+                                                        : "width " + std::to_string(shape.back()) + " not a multiple of " + std::to_string(g) + ", " + f->spec});
+      unplanned_rule.push_back(rule_ix(f));
+      continue;
+    }
+    add(Item{p, *f, shape, "", 0, 0, rule_ix(f)});
     replaced.insert(name);
   }
 
@@ -1221,6 +1358,11 @@ int cmd_quantize(int argc, char** argv) {
     if (p.kind == MtpPart::Norm || p.kind == MtpPart::Raw) tensors.push_back(p.raw);
     else
       for (StTensor t : outputs(p.item)) tensors.push_back(std::move(t));
+  }
+  if (plan_only) {
+    print_plan(model, a.has("fmt") ? "" : pname, rules, plan, mtp, tensors, kept, base_kept, unplanned, unplanned_rule, params,
+               a.get("calib").empty());
+    return 0;
   }
   mkdirs(out);
   {  // shards of an earlier conversion into --out

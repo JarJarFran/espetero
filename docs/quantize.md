@@ -124,7 +124,8 @@ the attention projections to EQ6 and the down projections to EQ5.
 
 A 4-bit preset with a trailing `c` (`eq4dhc`, `eq4xc`, ...) gives its EQ4
 experts codebooks. `espetero quantize --preset NAME --print-rules` prints a
-preset's rules. Rules: `GLOB=FMT;...` matched against module paths in order,
+preset's rules; `--plan` with `--model` shows what they make of a model
+(below, "Planning a conversion"). Rules: `GLOB=FMT;...` matched against module paths in order,
 FMT one of `eql:B:16[+enc]` (B = 3, 4, 5, 6, 8), `eql:4:16:cb[:ROWS][+enc]`,
 `eql:3:16:cb[:ROWS][+enc]` (8-entry codebooks; Espetero runs EQ3 for routed
 expert stacks only),
@@ -240,6 +241,29 @@ ranges (`--calib-layers A:B`, merged with `tools/calib_merge.py`) or, for
 Flash-Next, with the forward of a smaller checkpoint (`--calib-model`).
 Captures of different texts mix with `tools/calib_mix.py OUTDIR W:FILES ...`
 (a weighted sum of their E[x x^T], with no new forward).
+
+### Planning a conversion: `--plan`
+
+`espetero quantize --plan --model HF_DIR [--preset NAME | --fmt RULES]` resolves
+the rules for every matrix of the source before any calibration or encoding,
+with the plan code a real run uses (the same rule order, the MoE router
+predicate, the width checks, `--only`, `--no-mtp`, `--keep-experts`,
+`--expert-split`, `--base`). It needs no `--out`, uses no GPU, writes nothing
+and exits 0; a source a real run refuses before encoding (an MLX source other
+than Qwen4-Exp, LingSante without `--base`, a tensor no rule takes with
+`--base`) it refuses the same way. It prints, per rule, the matrices it takes, their parameters, the
+bits per weight and the output size of its tensors; the MTP head and
+Qwen4-Exp's n-gram table, which have formats of their own; the tensors kept as
+in the source, each kept matrix with its reason (it matches no rule, a `bf16`
+rule, or a width the format's group does not divide); the rules that match no
+matrix; and the totals, output size and bits per weight as the end of a real
+run reports them. When the model directory's name and the preset match a row of
+the table above (`eq4dhb`, `eq6h`, `eq3dhb` on Qwen3.6-35B-A3B, `eqd6-27b` on
+Qwen3.8-27B, the four `eqd*` presets on Qwen3.5-9B, `fnxmix` and `fnxvq` on
+Qwen3.8-Flash-Next), it prints that row's time and peak footprint; otherwise
+it says they are unknown, and the same for the calibration capture a run
+without `--calib` starts with. The sizes are exact for the tensors the plan
+writes; config and tokenizer files are not counted.
 
 GPTQ sums in the order the BLAS threads take: with
 `VECLIB_MAXIMUM_THREADS=1` a conversion is byte-for-byte reproducible (every
