@@ -117,6 +117,8 @@ make                                   # Xcode Command Line Tools only
 build/espetero serve --model mlx-community/Qwen3.8-27B-4bit
 ```
 
+With Unsloth Studio, as its engine in place of llama.cpp: [docs/unsloth.md](docs/unsloth.md#set-up-espetero-and-unsloth-studio).
+
 `--model` takes a Hugging Face repo id, a local MLX directory or a `.gguf` file. A repo id is read from the Hugging Face cache (`~/.cache/huggingface/hub`, or `$HF_HUB_CACHE` / `$HF_HOME/hub`) and downloaded there first when it is missing, by Espetero itself (no Python needed): in the cache's own layout, so `hf`, transformers, mlx-lm and Espetero share one copy, verified against the Hub's checksums and resumed after an interruption (`HF_TOKEN` for gated models; `--offline` or `HF_HUB_OFFLINE=1` never downloads). For a GGUF repository, name the quantization after a colon: `--model unsloth/Qwen3.8-27B-GGUF:UD-Q6_K` fetches that file, the model's MTP head and its vision projector.
 
 Before downloading or loading a model, Espetero checks that it fits this Mac: one that cannot (its weights, the conversation state and the scratch against the GPU memory macOS gives one process) is refused with what it needs, a `--context` that fits and smaller files of the same model; `--skip-memory-check` tries anyway.

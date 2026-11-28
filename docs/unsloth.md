@@ -2,7 +2,143 @@
 
 Espetero reads what Unsloth publishes and what an Unsloth fine-tune writes,
 and it can stand in for llama.cpp's `llama-server` under Unsloth Studio on a
-Mac. This page lists what is read, how, and where the limits are.
+Mac. The guide below sets the two up together; the sections after it list
+what is read, how, and where the limits are.
+
+## Set up Espetero and Unsloth Studio
+
+Checked with Unsloth Studio 2026.10.3 on an M1 Max (macOS 26).
+
+**1. Install both.**
+
+```bash
+brew install JarJarFran/espetero/espetero
+```
+
+```bash
+curl -fsSL https://unsloth.ai/install.sh | sh
+```
+
+The first builds Espetero from source (Xcode Command Line Tools needed);
+the second is Unsloth's own installer, which puts `unsloth` in
+`~/.local/bin` and Studio in `~/.unsloth/studio`. Unsloth Desktop (the
+`.dmg`) is the same Studio in an app. Check that your Espetero has the
+llama-server mode: `espetero llama-server --version` prints
+`version: 1 (espetero-X)`; a release without it prints only
+`espetero X`.
+
+**2. Give Studio Espetero as its llama-server.** Studio runs GGUF models
+with a program named `llama-server`; a link of that name to Espetero is
+enough:
+
+```bash
+mkdir -p ~/.local/espetero-llama && ln -sf "$(command -v espetero)" ~/.local/espetero-llama/llama-server
+```
+
+The link points at Homebrew's `espetero`, so it survives `brew upgrade`.
+Then tell Studio where it is, in one of three ways (Studio reads them in
+this order):
+
+- For `unsloth studio` started from a terminal, in `~/.zshrc`:
+
+  ```bash
+  export LLAMA_SERVER_PATH="$HOME/.local/espetero-llama/llama-server"
+  ```
+
+  Open a new terminal afterwards.
+- For Unsloth Desktop or anything started from the Dock or Finder, which
+  does not read the shell profile:
+
+  ```bash
+  launchctl setenv LLAMA_SERVER_PATH "$HOME/.local/espetero-llama/llama-server"
+  ```
+
+  then quit Desktop completely and open it again. `launchctl setenv`
+  lasts until you log out or restart the Mac; run it again then, or use
+  the next way.
+- In Studio itself: Settings, *GGUF inference engine*, *Custom llama.cpp
+  folder*: choose `~/.local/espetero-llama`. Studio keeps it across
+  restarts and updates; an environment variable, if set, wins over it.
+  (The check above used `LLAMA_SERVER_PATH`; this setting is read by the
+  same code but was not part of it.)
+
+**3. Start Studio and load a model.**
+
+```bash
+unsloth studio
+```
+
+Choose a GGUF model of a family Espetero runs, such as
+`unsloth/Qwen3.8-27B-GGUF` with a quantization that fits your Mac
+(`espetero recommend` lists them), or a Qwen3.5, Qwen3.6 or Gemma 4
+GGUF. In the model's run settings, *Speculative decoding*:
+
+- *Auto* (or *MTP*): Espetero drafts with the model's MTP head
+  (Unsloth publishes it beside the file, in `MTP/`), while the drafts pay.
+- *Off*: no drafts.
+
+To check that Espetero is the one answering: Studio writes the engine's
+log to `~/.unsloth/studio/logs/llama-server/llama-…-port-P-try0.log`, and
+its first line is
+
+```
+[espetero] as llama-server: espetero serve --model … --port P …
+```
+
+with the options Studio's settings became (`--speculation off` under
+*Off*). Studio gives the engine its own API key, so `GET /props` on that
+port answers only with it; when it does, its `build_info` reads
+`espetero X`.
+
+**4. Serve a fine-tune.** After a fine-tune (in Studio, or with Unsloth
+Core anywhere), its export gives one of three things; for the owner
+account Studio keeps them under `~/.unsloth/studio/outputs/` and
+`~/.unsloth/studio/exports/`:
+
+- **A GGUF export** of a supported family is a GGUF like Unsloth's own:
+  Studio loads it through Espetero, as in step 3.
+- **The LoRA adapter** (`adapter_config.json`,
+  `adapter_model.safetensors`): serve it on the base checkpoint it was
+  trained on, merged at load:
+
+  ```bash
+  espetero serve --model unsloth/Qwen3.5-0.8B --lora ~/path/to/lora_model
+  ```
+
+- **The merged 16-bit export** (`merged_16bit`): `espetero serve --model
+  ~/path/to/merged` (text only).
+
+Studio itself runs safetensors models (the adapter, the merged export) in
+its own MLX process, not through llama-server, so these two reach
+Espetero only through `espetero serve`, which any OpenAI or Anthropic
+client can then use. One caveat for QLoRA runs (`load_in_4bit=True`): the
+adapter learned its update on the 4-bit base, so to get the trained
+model's replies pass `--lora` with the `-bnb-4bit` checkpoint it was
+trained on (`--model unsloth/X-unsloth-bnb-4bit --lora …`); on the 16-bit
+base its replies differ by the base's 4-bit rounding, and so does
+Unsloth's merged export ([details](#files)).
+
+**5. When something goes wrong.**
+
+- *The model does not load and Studio's log shows Espetero's refusal.*
+  Studio's memory estimate is llama.cpp's; Espetero checks the model
+  against the Mac again at start and refuses one that cannot fit, with
+  what it needs and a context that fits. Lower the context length in the
+  run settings or take a smaller quantization.
+- *A safetensors or MLX model runs, but not through Espetero.* Expected:
+  Studio sends only GGUF models to llama-server. Use `espetero serve` for
+  the others (step 4).
+- *A Studio setting has no effect.* Options Espetero sizes itself (GPU
+  layers, batch sizes, threads, flash attention, KV cache types, CPU MoE)
+  are accepted and ignored, and Studio does not offer what Espetero's
+  `--help` does not list (reasoning budgets, DSpark and DFlash drafters,
+  the KV cache saved to disk). Model families Espetero does not run are refused with
+  the list, also for Studio's GGUF embedding and voice models.
+- *Back to llama.cpp:* remove the `LLAMA_SERVER_PATH` line from
+  `~/.zshrc`, run `launchctl unsetenv LLAMA_SERVER_PATH`, set the
+  *Custom llama.cpp folder* back to *Automatic (bundled)*, and restart
+  Studio. The link in `~/.local/espetero-llama` can stay; nothing else
+  was changed.
 
 ## Files
 
@@ -63,17 +199,9 @@ tower are left out with a note: a 16-bit or bnb checkpoint is served as text.
 On a Mac, Unsloth Studio runs every GGUF model through llama.cpp's
 `llama-server`, which it looks for first in `LLAMA_SERVER_PATH`. Started under
 that name, Espetero takes llama-server's command line and answers the
-llama.cpp endpoints Studio calls, so Studio drives it without changes:
-
-```bash
-mkdir -p ~/.local/espetero-llama && ln -sf "$(command -v espetero)" ~/.local/espetero-llama/llama-server
-```
-
-```bash
-LLAMA_SERVER_PATH=~/.local/espetero-llama/llama-server unsloth studio
-```
-
-(`espetero llama-server ARGS` is the same without the link.)
+llama.cpp endpoints Studio calls, so Studio drives it without changes
+(setup: [above](#set-up-espetero-and-unsloth-studio);
+`espetero llama-server ARGS` is the same as the link).
 
 What Studio relies on, and what Espetero does with it:
 
