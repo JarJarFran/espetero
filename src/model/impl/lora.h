@@ -144,6 +144,8 @@ class LoraAdapter {
   static void affine_dequantize(const uint8_t* q, const uint8_t* scales, const uint8_t* biases, const std::string& sdtype,
                                 int64_t out, int64_t in, int bits, int group, float* w) {
     if (bits != 2 && bits != 4 && bits != 8) fail("--lora: MLX affine width " + std::to_string(bits) + " (2, 4 and 8 are read)");
+    // checked here: dense_at's own refusal would throw inside parallel_for's workers
+    if (sdtype != "F16" && sdtype != "BF16" && sdtype != "F32") fail("--lora: MLX affine scales of dtype " + sdtype);
     if (group <= 0 || in % group || (in * bits) % 32) fail("--lora: MLX affine matrix of " + std::to_string(in) + " columns, group " +
                                                            std::to_string(group));
     const int per = 32 / bits;
