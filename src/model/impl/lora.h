@@ -9,6 +9,14 @@
 // names its matrices base_model.model.<module>.lora_A.weight [r, in] and
 // .lora_B.weight [out, r]. DoRA, embedding and LM-head adapters
 // (modules_to_save) are refused.
+//
+// Also the adapters mlx_lm.lora writes (adapter_config.json with
+// "lora_parameters" {rank, scale, ...}, adapters.safetensors): NAME.lora_a
+// [in, r] and NAME.lora_b [r, out], forward y = W x + scale (x a) b, so
+// W' = W + scale (a b)^T. Names under model.layers.* or
+// language_model.model.layers.*; DoRA and full fine-tunes are refused.
+// affine_dequantize() expands an MLX affine matrix (w = scale q + bias per
+// group) to fp32 for a merge.
 #pragma once
 
 #include <cmath>
@@ -28,12 +36,18 @@ class LoraAdapter {
     std::string a, b;  // adapter tensor names
     float scale = 1;
     int64_t rank = 0;
+    bool mlx = false;  // mlx_lm layout: a [in, r], b [r, out] (PEFT: A [r, in], B [out, r])
   };
 
   explicit LoraAdapter(const std::string& dir) : dir_(dir) {
     const std::string cfg_path = dir + "/adapter_config.json";
-    if (!file_exists(cfg_path)) fail("--lora " + dir + ": no adapter_config.json (a PEFT / Unsloth LoRA adapter directory)");
+    if (!file_exists(cfg_path)) fail("--lora " + dir + ": no adapter_config.json (a PEFT / Unsloth or mlx_lm LoRA adapter directory)");
     const json::Value cfg = json::parse(read_file(cfg_path));
+    if (cfg.get("lora_parameters") || cfg.get("fine_tune_type") ||
+        (file_exists(dir + "/adapters.safetensors") && !file_exists(dir + "/adapter_model.safetensors"))) {
+      load_mlx_lm(cfg);
+      return;
+    }
     if (cfg.get_bool("use_dora", false)) fail("--lora " + dir + ": DoRA adapters are not supported (plain LoRA is)");
     if (const json::Value* m = cfg.get("modules_to_save"); m && m->is_array() && m->size())
       fail("--lora " + dir + ": modules_to_save (full copies of the embedding or LM head) is not supported");
@@ -92,16 +106,26 @@ class LoraAdapter {
     return v;
   }
 
-  // w [out, in] (fp32, in place) += scale B A.
+  // w [out, in] (fp32, in place) += scale B A (mlx_lm: += scale (a b)^T).
   void merge(const Pair& p, float* w, int64_t out, int64_t in) const {
     const auto a = st_->view(p.a), b = st_->view(p.b);
     const int64_t r = p.rank;
-    if (st_->shape(p.a) != std::vector<int64_t>{r, in} || st_->shape(p.b) != std::vector<int64_t>{out, r})
-      fail("--lora " + dir_ + ": " + p.a + " / lora_B do not match the [" + std::to_string(out) + ", " + std::to_string(in) +
+    const bool fits = p.mlx ? st_->shape(p.a) == std::vector<int64_t>{in, r} && st_->shape(p.b) == std::vector<int64_t>{r, out}
+                            : st_->shape(p.a) == std::vector<int64_t>{r, in} && st_->shape(p.b) == std::vector<int64_t>{out, r};
+    if (!fits)
+      fail("--lora " + dir_ + ": " + p.a + " / " + p.b + " do not match the [" + std::to_string(out) + ", " + std::to_string(in) +
            "] matrix");
+    // A [r, in] and B [out, r] (scaled), whichever layout the adapter stores
     std::vector<float> A(size_t(r * in)), B(size_t(out * r));
-    for (size_t i = 0; i < A.size(); ++i) A[i] = dense_at(a.data, a.dtype, i);
-    for (size_t i = 0; i < B.size(); ++i) B[i] = dense_at(b.data, b.dtype, i) * p.scale;
+    if (p.mlx) {
+      for (int64_t i = 0; i < in; ++i)
+        for (int64_t k = 0; k < r; ++k) A[size_t(k * in + i)] = dense_at(a.data, a.dtype, size_t(i * r + k));
+      for (int64_t k = 0; k < r; ++k)
+        for (int64_t o = 0; o < out; ++o) B[size_t(o * r + k)] = dense_at(b.data, b.dtype, size_t(k * out + o)) * p.scale;
+    } else {
+      for (size_t i = 0; i < A.size(); ++i) A[i] = dense_at(a.data, a.dtype, i);
+      for (size_t i = 0; i < B.size(); ++i) B[i] = dense_at(b.data, b.dtype, i) * p.scale;
+    }
     parallel_for(size_t(out), [&](size_t o) {
       float* row = w + o * size_t(in);
       for (int64_t k = 0; k < r; ++k) {
@@ -113,7 +137,86 @@ class LoraAdapter {
     ++merged;
   }
 
+  // An MLX affine matrix [out, in] as fp32: w = scale q + bias per group of
+  // `group` columns. `q`: the packed U32 weight (codes of `bits` bits, the
+  // lowest bits first within each little-endian word); `scales` / `biases`:
+  // [out, in / group] of `sdtype` (F16, BF16 or F32). Widths 2, 4 and 8.
+  static void affine_dequantize(const uint8_t* q, const uint8_t* scales, const uint8_t* biases, const std::string& sdtype,
+                                int64_t out, int64_t in, int bits, int group, float* w) {
+    if (bits != 2 && bits != 4 && bits != 8) fail("--lora: MLX affine width " + std::to_string(bits) + " (2, 4 and 8 are read)");
+    // checked here: dense_at's own refusal would throw inside parallel_for's workers
+    if (sdtype != "F16" && sdtype != "BF16" && sdtype != "F32") fail("--lora: MLX affine scales of dtype " + sdtype);
+    if (group <= 0 || in % group || (in * bits) % 32) fail("--lora: MLX affine matrix of " + std::to_string(in) + " columns, group " +
+                                                           std::to_string(group));
+    const int per = 32 / bits;
+    const uint32_t mask = (1u << bits) - 1;
+    const int64_t words = in * bits / 32, groups = in / group;
+    parallel_for(size_t(out), [&](size_t o) {
+      for (int64_t i = 0; i < in; ++i) {
+        uint32_t wd;
+        std::memcpy(&wd, q + (int64_t(o) * words + i / per) * 4, 4);
+        const uint32_t c = (wd >> ((i % per) * bits)) & mask;
+        const size_t g = o * size_t(groups) + size_t(i / group);
+        w[o * size_t(in) + size_t(i)] = dense_at(scales, sdtype, g) * float(c) + dense_at(biases, sdtype, g);
+      }
+    });
+  }
+
  private:
+  // mlx_lm.lora's output: adapter_config.json {"fine_tune_type": "lora",
+  // "lora_parameters": {"rank", "scale", "dropout", "keys"?}, "num_layers"},
+  // adapters.safetensors with NAME.lora_a [in, r] and NAME.lora_b [r, out].
+  void load_mlx_lm(const json::Value& cfg) {
+    const std::string& dir = dir_;
+    const std::string ft = cfg.get_string("fine_tune_type", "lora");
+    if (ft == "dora") fail("--lora " + dir + ": mlx_lm DoRA adapters (fine_tune_type dora) are not supported (plain LoRA is)");
+    if (ft != "lora")
+      fail("--lora " + dir + ": fine_tune_type " + ft + " is not a LoRA adapter (a full fine-tune is a checkpoint: pass it as --model)");
+    const json::Value* lp = cfg.get("lora_parameters");
+    if (!lp || !lp->is_object()) fail("--lora " + dir + ": adapter_config.json has no lora_parameters (an mlx_lm adapter)");
+    const json::Value* sv = lp->get("scale");
+    if (!sv || !sv->is_number()) fail("--lora " + dir + ": lora_parameters has no numeric scale");
+    // older mlx_lm configs carried an alpha beside scale, with another effective scale: refused rather than guessed
+    if (lp->get("alpha")) fail("--lora " + dir + ": lora_parameters has an alpha (an older mlx_lm format) that is not supported");
+    const float scale = float(sv->as_double());
+    const std::string file = dir + "/adapters.safetensors";
+    if (!file_exists(file)) fail("--lora " + dir + ": no adapters.safetensors (mlx_lm.lora's weights)");
+    st_ = std::make_unique<SafetensorsTensors>(file);
+    static const std::regex lora_a(R"(^(.*)\.lora_a$)");
+    for (const std::string& n : st_->names()) {
+      std::smatch m;
+      if (std::regex_match(n, m, lora_a)) {
+        std::string mod = m[1].str();
+        const std::string b = mod + ".lora_b";
+        if (!st_->has(b)) fail("--lora " + dir + ": " + n + " has no lora_b");
+        if (st_->shape(n).size() != 2 || st_->shape(b).size() != 2 || st_->shape(n)[1] != st_->shape(b)[0])
+          fail("--lora " + dir + ": " + n + " " + shape_str(st_->shape(n)) + " / lora_b " + shape_str(st_->shape(b)) +
+               ": not a [in, r] / [r, out] pair (LoRA on stacked experts is not supported)");
+        Pair pr;
+        pr.a = n;
+        pr.b = b;
+        pr.rank = st_->shape(n)[1];
+        pr.scale = scale;
+        pr.mlx = true;
+        // mlx_lm names the text model model.layers.*, mlx-vlm language_model.model.layers.*
+        if (mod.rfind("language_model.model.layers.", 0) == 0) mod = "model.language_model.layers." + mod.substr(28);
+        else if (mod.rfind("model.layers.", 0) == 0) mod = "model.language_model.layers." + mod.substr(13);
+        pairs_[mod + ".weight"] = pr;
+      } else if (ends_with(n, ".lora_b")) {
+        if (!st_->has(n.substr(0, n.size() - 7) + ".lora_a")) fail("--lora " + dir + ": " + n + " has no lora_a");
+      } else {
+        fail("--lora " + dir + ": " + n + ": not a lora_a / lora_b matrix (DoRA magnitudes and other weights are not supported)");
+      }
+    }
+    if (pairs_.empty()) fail("--lora " + dir + ": adapters.safetensors holds no lora_a / lora_b matrices");
+  }
+
+  static std::string shape_str(const std::vector<int64_t>& s) {
+    std::string r = "[";
+    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
+    return r + "]";
+  }
+
   // A single safetensors file, mapped (the adapter is small: kept whole).
   class SafetensorsTensors {
    public:
