@@ -48,6 +48,10 @@ echo "$OUT" | grep -q '^rule 5 matches no matrix: \*unused\*$' || fail "rule 5 m
 echo "$OUT" | grep -q '^total: ' || fail "total line"
 echo "$OUT" | grep -q '^time and peak memory: unknown' || fail "time unknown for a synthetic model"
 [ "$(ls -la "$D")" = "$before" ] || fail "--plan wrote into the model directory"
+# A rule that keeps its matrices (bf16) matches them: it is not reported as matching nothing
+OUT2=$("$BIN" quantize --plan --model "$D" --fmt '*lm_head=bf16;*mlp*=eql:4:16')
+echo "$OUT2" | grep -q 'matrix kept: lm_head.weight (rule bf16)' || fail "lm_head kept by its bf16 rule"
+if echo "$OUT2" | grep -q '^rule 1 matches no matrix'; then fail "a bf16 rule that keeps lm_head reported as matching nothing"; fi
 # A preset (dense presets take the layer count from the config) and an unknown preset
 "$BIN" quantize --plan --model "$D" --preset eq4 > /dev/null || fail "--preset eq4"
 if "$BIN" quantize --plan --model "$D" --preset nosuch 2> /dev/null; then fail "unknown preset accepted"; fi

@@ -942,7 +942,7 @@ const Measured kMeasured[] = {
 void print_plan(const std::string& model, const std::string& pname, const std::vector<Rule>& rules, const std::vector<Item>& plan,
                 const std::vector<MtpPart>& mtp, const std::vector<StTensor>& tensors, const std::vector<std::string>& kept,
                 const std::vector<std::string>& base_kept, const std::vector<std::pair<std::string, std::string>>& unplanned,
-                int64_t params, bool captures) {
+                const std::vector<int>& unplanned_rule, int64_t params, bool captures) {
   struct Sum {
     int64_t n = 0, params = 0;
     size_t bytes = 0;
@@ -1003,8 +1003,11 @@ void print_plan(const std::string& model, const std::string& pname, const std::v
     no_rule += why == "matches no rule";
   }
   std::printf("matrices that match no rule: %zu\n", no_rule);
+  std::vector<bool> hit(rules.size());  // a rule that chose a kept matrix (bf16, or a width it cannot divide) matches it too
+  for (int r : unplanned_rule)
+    if (r >= 0) hit[size_t(r)] = true;
   for (size_t i = 0; i < rules.size(); ++i)
-    if (per[i + 1].n == 0) std::printf("rule %zu matches no matrix: %s\n", i + 1, rules[i].glob.c_str());
+    if (per[i + 1].n == 0 && !hit[i]) std::printf("rule %zu matches no matrix: %s\n", i + 1, rules[i].glob.c_str());
   if (base_kept.empty())
     std::printf("total: %.3f GB, %.3f bits per weight (%lld parameters)\n", double(total) / 1e9, bpw(total, params), (long long)params);
   else
@@ -1183,6 +1186,7 @@ int cmd_quantize(int argc, char** argv) {
   std::vector<Item> plan;
   std::set<std::string> replaced;
   std::vector<std::pair<std::string, std::string>> unplanned;  // matrices kept as in the source, and why (--plan)
+  std::vector<int> unplanned_rule;                             // the rule that chose each (-1: none)
   int64_t params = 0;
   for (const std::string& name : src.names()) {
     if (skipped(name)) continue;
@@ -1193,6 +1197,7 @@ int cmd_quantize(int argc, char** argv) {
     if (!ends_with(name, ".weight") || shape.size() < 2) continue;
     if (name.find("conv1d") != std::string::npos) {
       unplanned.push_back({name, "conv1d"});
+      unplanned_rule.push_back(-1);
       continue;
     }
     const std::string p = name.substr(0, name.size() - 7);
@@ -1247,6 +1252,7 @@ int cmd_quantize(int argc, char** argv) {
       unplanned.push_back({name, !f                    ? std::string("matches no rule")
                                  : f->kind == Fmt::BF16 ? "rule " + f->spec
                                                         : "width " + std::to_string(shape.back()) + " not a multiple of " + std::to_string(g) + ", " + f->spec});
+      unplanned_rule.push_back(rule_ix(f));
       continue;
     }
     add(Item{p, *f, shape, "", 0, 0, rule_ix(f)});
@@ -1327,7 +1333,8 @@ int cmd_quantize(int argc, char** argv) {
       for (StTensor t : outputs(p.item)) tensors.push_back(std::move(t));
   }
   if (plan_only) {
-    print_plan(model, a.has("fmt") ? "" : pname, rules, plan, mtp, tensors, kept, base_kept, unplanned, params, a.get("calib").empty());
+    print_plan(model, a.has("fmt") ? "" : pname, rules, plan, mtp, tensors, kept, base_kept, unplanned, unplanned_rule, params,
+               a.get("calib").empty());
     return 0;
   }
   mkdirs(out);
