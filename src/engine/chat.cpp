@@ -484,6 +484,57 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     if (const json::Value* nm = m.get("name"); nm && nm->is_string()) out.set("name", *nm);
     conv.push_back(std::move(out));
   }
+  // continue_final_message (vLLM, llama.cpp): the final assistant message is
+  // left open and the reply continues it (only the continuation is returned).
+  // add_generation_prompt: false (and no continue_final_message) with a final
+  // assistant message asks the same when that message can be continued, and
+  // renders a new turn as before when it cannot (no refusal: the field was
+  // ignored before). The template renders without a generation prompt and
+  // the text is cut right after that message's content
+  // (tmpl::cut_after_final_content).
+  std::string cont_text;    // the final assistant content the prompt ends with ("" : a new turn)
+  bool cont_asked = false;  // continue_final_message: true (what cannot be continued is a 400)
+  {
+    const json::Value* cf = body.get("continue_final_message");
+    const json::Value* agp = body.get("add_generation_prompt");
+    if (cf && cf->is_null()) cf = nullptr;
+    if (cf && !cf->is_bool()) invalid("continue_final_message: a boolean");
+    if (agp && !agp->is_bool()) agp = nullptr;  // as before: only a boolean false asks for anything
+    cont_asked = cf && cf->as_bool();
+    const json::Value& last = conv[conv.size() - 1];
+    const bool last_assistant = last.get_string("role", "") == "assistant";
+    if (cont_asked && agp && agp->as_bool())
+      throw RequestError(400, "continue_final_message: not with add_generation_prompt true");
+    if (cont_asked && !last_assistant)
+      throw RequestError(400, "continue_final_message: the last message must be an assistant message");
+    if (cont_asked || (!cf && agp && !agp->as_bool() && last_assistant)) {
+      const json::Value* c = last.get("content");
+      std::string why;  // why it cannot be continued
+      if (const json::Value* tc = last.get("tool_calls"); tc && tc->is_array() && tc->size()) {
+        why = "the final assistant message has tool_calls (only text continues)";
+      } else if (forced) {
+        why = "not with a forced tool_choice";
+      } else if (parse_response_format(body.get("response_format")).type != ResponseFormat::Text) {
+        why = "not with a json_object or json_schema response_format (its grammar would take the continuation for a whole reply)";
+      } else if (c && c->is_array() && c->size() && (*c)[c->size() - 1].get_string("type", "") != "text") {
+        why = "the final assistant message ends with an image (only text continues)";
+      } else {
+        // Its text: a string, or the last text part (the cut goes after it).
+        if (c && c->is_string()) {
+          cont_text = c->as_string();
+        } else if (c && c->is_array()) {
+          for (const json::Value& part : c->as_array())
+            if (part.is_object() && part.get_string("type", "") == "text") cont_text = part.get_string("text", "");
+        }
+        if (cont_text.find_first_not_of(" \t\r\n") == std::string::npos)
+          why = "the final assistant message has no text to continue";
+      }
+      if (!why.empty()) {
+        if (cont_asked) throw RequestError(400, "continue_final_message: " + why);
+        cont_text.clear();  // add_generation_prompt false: a new turn, as before
+      }
+    }  // add_generation_prompt false after another message: a new turn, as before
+  }
   json::Value kwargs = json::Value::object();
   if (const json::Value* k = body.get("chat_template_kwargs"); k && k->is_object()) kwargs = *k;
   if (const json::Value* t = body.get("enable_thinking"); t && t->is_bool()) kwargs.set("enable_thinking", *t);
@@ -526,13 +577,26 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
       parse_bool(body.get("parse_special"), raw_mode && raw_mode->is_bool() && raw_mode->as_bool());
   std::string text;
   Tokenizer::Ranges plain;  // byte ranges of `text` from the request
-  try {
-    text = tmpl::apply_chat_template(*engine.chat_template(), conv, job.tools, true, kwargs,
-                                     template_special_tokens(engine.tokenizer()), tmpl::RenderOptions(),
-                                     parse_special_content ? nullptr : &plain);
-  } catch (const std::exception& e) {
-    invalid(std::string("chat template: ") + e.what());
+  // (A continued turn always takes the ranges: they place the cut, parse_special or not.)
+  auto render = [&](bool generation_prompt) {
+    try {
+      text = tmpl::apply_chat_template(*engine.chat_template(), conv, job.tools, generation_prompt, kwargs,
+                                       template_special_tokens(engine.tokenizer()), tmpl::RenderOptions(),
+                                       parse_special_content && generation_prompt ? nullptr : &plain);
+    } catch (const std::exception& e) {
+      invalid(std::string("chat template: ") + e.what());
+    }
+  };
+  render(cont_text.empty());
+  if (!cont_text.empty() && !tmpl::cut_after_final_content(text, cont_text, &plain)) {
+    if (cont_asked)
+      throw RequestError(400, "continue_final_message: this model's chat template does not render the final assistant "
+                              "message's text as it was sent");
+    cont_text.clear();  // add_generation_prompt false: a new turn, as before
+    render(true);
   }
+  if (parse_special_content) plain.clear();  // added tokens read everywhere: the ranges only placed the cut
+  job.continued = !cont_text.empty();
   // A forced call. The reply begins with the call's opening, as the
   // template renders an assistant turn with calls: "<tool_call>\n<function="
   // and the name (a named function), else "<tool_call>\n<function", whose
@@ -740,6 +804,10 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     }
     return h;
   };
+  // A continued turn is still open: its prompt checkpoint (after the turn
+  // header) is a prefix later turns share, but its reply is not saved as a
+  // finished turn (EngineOptions::reply_checkpoint).
+  if (job.continued) g.reply_checkpoint = false;
   if (g.sys_split > 0) g.sys_hash = fnv(g.sys_split);
   if (g.pre_split > 0) g.pre_hash = fnv(g.pre_split);
   // (Gemma 4's <|channel> is a special token: parsed as one, as the prompt was.)

@@ -192,6 +192,7 @@ struct GenRequest {
   int pre_split = -1;                   // fourth boundary: end of the user's own text before the first image (instructions shared by a set of photos); -1: none
   uint64_t sys_hash = 0, pre_hash = 0;  // hashes of the prompt up to sys_split / pre_split (single-flight prefixes)
   int cache_prompt = -1;                // save the prompt-end checkpoint: 1 yes, 0 no (a flow never re-sends the prompt), -1 the server's default
+  bool reply_checkpoint = true;         // false: the finished reply is not saved as a checkpoint (a continued, still open turn)
   SamplingParams sampling;
   int max_tokens = 512;
   std::vector<int32_t> stop_ids;        // besides the model's end tokens

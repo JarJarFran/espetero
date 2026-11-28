@@ -3172,7 +3172,7 @@ void Engine::step() {
         if (on_path(*s, e) && (!want_mtp || e.mtp)) s->keep.push_back(k);
       s->chain_key = best ? best->key : std::string();
       // (a prompt that is not cached for later turns is not continued by one either)
-      s->reply_ck = opt_.reply_checkpoint && keep_prompt && split >= 0 && s->req.forced.empty();
+      s->reply_ck = opt_.reply_checkpoint && s->req.reply_checkpoint && keep_prompt && split >= 0 && s->req.forced.empty();
       s->cached = cached;
       s->done = cached;
       s->mtp = want_mtp;

@@ -116,4 +116,19 @@ std::string apply_chat_template(const Template& tmpl, const json::Value& message
                                 const RenderOptions& opts = RenderOptions(),
                                 std::vector<std::pair<size_t, size_t>>* data = nullptr);
 
+// continue_final_message (vLLM, llama.cpp): `text` is a conversation
+// rendered without a generation prompt whose last message is an assistant
+// turn with `content`. Cuts `text` right after `content` (or `content`
+// without its trailing whitespace, which templates often trim), so generation
+// continues that turn: whatever the template wrote before it (the turn
+// header, an empty or filled thinking block) stays, the turn's closing goes.
+// With `data` (apply_chat_template's ranges) the text must end where the last
+// range ends, since the final message's text is the last request text the
+// template writes (a match inside the turn's closing, such as "end" in
+// "<|im_end|>", does not count); without it, the last occurrence anywhere is
+// taken. `data` is clipped to the cut. Returns false, `text` and `data`
+// unchanged, when `content` is empty or whitespace only, or is not found.
+bool cut_after_final_content(std::string& text, const std::string& content,
+                             std::vector<std::pair<size_t, size_t>>* data = nullptr);
+
 }  // namespace espetero::tmpl

@@ -1184,6 +1184,34 @@ stray web page or an abusive request could do with it:
   tool calls count only where the model generated their tokens: the same
   characters spelled with ordinary tokens (echoing a document that contains
   them) stay text, never a tool call.
+- **Continuing an assistant message.** `"continue_final_message": true` on
+  `/v1/chat/completions` (vLLM's and llama.cpp's field) leaves the final
+  assistant message open: the template renders the conversation without a
+  generation prompt, the prompt is cut right after that message's text, and
+  the reply carries only the continuation. `"add_generation_prompt": false`
+  with a final assistant message asks the same. On `/v1/messages` a final
+  `assistant` message is a prefill, continued the same way (Anthropic's
+  semantics). What the template writes before the text stays as it renders
+  it: Qwen3.5's empty thinking block before the final turn's content, or
+  none for Gemma 4, whose rendered model turns carry no thought channel.
+  The cut goes where the request's own text ends in the rendered prompt, so
+  a short text that the turn's closing also holds (`end` in `<|im_end|>`)
+  is still cut right after the message.
+  Refused with 400: `continue_final_message` when the last message is not an
+  assistant message, a final message with no text (or whitespace only), with
+  `tool_calls` or ending with an image, a forced `tool_choice`, a
+  `json_object` or `json_schema` `response_format` (its grammar would treat
+  the continuation as a whole reply), `add_generation_prompt: true` with it,
+  or a template that does not render the text as it was sent (the cut needs
+  it verbatim; trailing whitespace the template trims is allowed).
+  `add_generation_prompt: false` alone never refuses: where the final
+  message cannot be continued in one of those ways, it renders a new turn,
+  as before; after any other message, or with `continue_final_message:
+  false`, it is ignored, as before. On `/v1/messages` a final assistant turn
+  with `tool_use` blocks or no text at its end still renders a new turn.
+  A continued turn keeps its prompt checkpoint after the turn header, but
+  its finished reply is not saved as a reply checkpoint: the turn is still
+  open.
 - **Batch API.** Two batches run at once, the next 100 wait their turn (429
   beyond); uploads stop with a 413 once the data directory holds
   `--batch-disk-gb` (4 GB by default); a batch that fails to run is marked

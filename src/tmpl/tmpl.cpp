@@ -86,4 +86,39 @@ std::string apply_chat_template(const Template& tmpl, const json::Value& message
   return out;
 }
 
+bool cut_after_final_content(std::string& text, const std::string& content,
+                             std::vector<std::pair<size_t, size_t>>* data) {
+  // Its text without the trailing whitespace (for a template that trims the content); whitespace only is no text.
+  std::string trimmed = content;
+  while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\n' || trimmed.back() == '\t' || trimmed.back() == '\r'))
+    trimmed.pop_back();
+  if (trimmed.empty()) return false;
+  // With the data ranges, the final message's text is the last request text the template writes: it ends where
+  // the last range ends. (A plain rfind finds "end" inside "<|im_end|>" or "turn" inside "<turn|>", the turn's
+  // closing, or a text an earlier message holds when the template rewrote the final one.)
+  auto find = [&](const std::string& c) {
+    if (!data) return text.rfind(c);
+    if (data->empty()) return std::string::npos;
+    const size_t end = data->back().second;
+    return end >= c.size() && end <= text.size() && text.compare(end - c.size(), c.size(), c) == 0 ? end - c.size()
+                                                                                                    : std::string::npos;
+  };
+  std::string c = content;
+  size_t at = find(c);
+  if (at == std::string::npos) {
+    c = trimmed;
+    at = find(c);
+    if (at == std::string::npos) return false;
+  }
+  const size_t cut = at + c.size();
+  text.resize(cut);
+  if (data) {
+    std::vector<std::pair<size_t, size_t>> kept;
+    for (const auto& [b, e] : *data)
+      if (b < cut) kept.emplace_back(b, std::min(e, cut));
+    *data = std::move(kept);
+  }
+  return true;
+}
+
 }  // namespace espetero::tmpl

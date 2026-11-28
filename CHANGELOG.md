@@ -8,6 +8,15 @@
 - **`espetero quantize --calib A.calib.safetensors:0.6,B.calib.safetensors:0.4`**: encodes with the weighted mix of earlier calibration captures of the model (weights normalized to sum 1, parts of a capture joined with `+`), the math of `tools/calib_mix.py` bit for bit, saved to `--calib-out` (default `OUT.calib.safetensors`). Every statistic is mixed: full or packed E[x x^T] (diagonals when a source has only those), per-expert diagonals and E[x x^T], routing counts and token counts. Sources of another model (another matrix set, width or expert shape, expert weighting or metadata `model`) are refused with the file and tensor named. A `--calib` value without weights is read as before ([docs/quantize.md](docs/quantize.md)); `make test` runs `build/calib_mix_test`.
 - **`espetero quantize --lora DIR`**: a PEFT / Unsloth LoRA adapter merged into the BF16 source before calibration and encoding (W + s B A in fp32, rsLoRA, `rank_pattern` / `alpha_pattern`, as `serve --lora`), so a fine-tune becomes an EQ checkpoint in one command. The calibration forward and the encoders both see the merged weights; `config.json` records the adapter's path and hash under `eq_format.lora`; adapters `serve --lora` refuses, MLX and LingSante sources and `--base` are refused. Without `--lora` nothing changes. Checked by `tests/quant_lora_test.cpp` (in `make test`). See [docs/quantize.md](docs/quantize.md#fine-tunes).
 - **`--lora` takes mlx_lm adapters** (the output directory of `mlx_lm.lora`: `adapter_config.json` with `"lora_parameters"` {`rank`, `scale`}, `adapters.safetensors` with `NAME.lora_a` [in, r] and `NAME.lora_b` [r, out]): merged at load as W + scale (a b)^T into the Hugging Face 16-bit or bitsandbytes 4-bit checkpoint, names under `model.layers.*` or `language_model.model.layers.*`. DoRA (`"fine_tune_type": "dora"`, `.m` magnitudes), full fine-tunes, older configs with an `alpha` beside `scale`, a `scale` that is not a number, a `lora_b` without its `lora_a` and adapters on stacked experts are refused with a message. `lora.h` also gains the MLX affine dequantize (w = scale q + bias per group, 2, 4 and 8 bits) a merge into an MLX checkpoint needs; the loader still refuses `--lora` on MLX conversions (not wired yet). Checked on tiny tensors against an fp64 reference (`tests/lora_mlx_test.mm`, in `make test`): merge within 1e-7, dequantize exact, dequantize + merge within 2e-6.
+- `/v1/chat/completions` takes `continue_final_message: true` (vLLM and
+  llama.cpp semantics; `add_generation_prompt: false` with a final assistant
+  message asks the same): the final assistant message is left open and the
+  reply continues it, holding only the continuation. `/v1/messages` treats a
+  final `assistant` message as a prefill and continues it (Anthropic
+  semantics). The prompt is the template's rendering cut right after that
+  message's text; a continued turn's reply is not saved as a reply
+  checkpoint. Unsloth Studio's resume of a cut reply now continues it.
+  Refusals (400) and details in docs/configuration.md.
 
 ## 0.3.0 (2026-11-28)
 
