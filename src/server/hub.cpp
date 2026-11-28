@@ -745,13 +745,18 @@ std::string resolve_source(const SourceRef& ref, bool offline) {
   for (const std::string& f : files) weights = weights || ends_with(lower(f), ".safetensors");
   if (!info.find("config.json") || !info.find("tokenizer.json") || !weights)
     throw Error(id + " has no config.json, tokenizer.json and *.safetensors weights: not a checkpoint quantize reads");
-  // The disk, before anything is written: the bytes not in the cache's blobs.
+  // The disk, before anything is written: the bytes not in the cache's blobs (an interrupted
+  // download resumes from its blobs/<blob>.incomplete, so those bytes are there already, as
+  // download() counts them).
   int64_t total = 0, need = 0;
   for (const std::string& f : files) {
     const RepoFile* rf = info.find(f);
     total += rf->size;
+    const std::string blob = repo + "/blobs/" + rf->blob;
     struct stat st;
-    if (::stat((repo + "/blobs/" + rf->blob).c_str(), &st) != 0 || int64_t(st.st_size) != rf->size) need += rf->size;
+    if (::stat(blob.c_str(), &st) == 0 && int64_t(st.st_size) == rf->size) continue;
+    const int64_t have = ::stat((blob + ".incomplete").c_str(), &st) == 0 ? std::min<int64_t>(rf->size, int64_t(st.st_size)) : 0;
+    need += rf->size - have;
   }
   std::string probe = repo;  // the nearest directory that exists (the cache may not yet)
   struct stat pst;

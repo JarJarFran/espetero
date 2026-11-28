@@ -1392,14 +1392,7 @@ static void test_manage(FakeHub& hub) {
   env("HF_HUB_CACHE", "");
 }
 
-// ---------------------------------------------------------------- live (network)
-// build/hub_test --live: downloads two tiny public repositories (~30 MB:
-// tiny-random/qwen3.5 as MLX files, a 0.3 MB qwen35 GGUF) from huggingface.co
-// into a temporary cache, checks them with Espetero's resolver, and with
-// Python's huggingface_hub when one of the Pythons here has it: its own
-// reader (scan_cache_dir, hf_hub_download with local_files_only) and its
-// own download of two of the files into a second cache, which must be laid
-// out the same (blob names, links, refs/main).
+// ---------------------------------------------------------------- quantize sources
 // `espetero quantize --model ORG/NAME[@REVISION]`: the source's repo id, its
 // files, the disk check before anything is written, the download, the cache
 // afterwards (offline, a named revision).
@@ -1452,9 +1445,28 @@ static void test_quantize_source(FakeHub& hub) {
   for (size_t i = before; i < reqs.size(); ++i) fetched = fetched || !contains(reqs[i], "/api/models/");
   CHECK(!fetched);  // the listing only
 
+  // An interrupted download (blobs/<blob>.incomplete: 2.5 of the 3 GB, a sparse file, no data
+  // written): only the rest counts, as download() resumes from it.
+  const hub::RepoInfo qi = hub::repo_info("acme/Bf16");
+  const std::string part = repo + "/blobs/" + qi.find("model.safetensors")->blob + ".incomplete";
+  mkdirs(repo + "/blobs");
+  {
+    const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0 && ::ftruncate(fd, 2500000000) == 0);
+    if (fd >= 0) ::close(fd);
+  }
+  env("ESPETERO_HUB_DISK_FREE", "600000000");
+  e = error_of([] { hub::resolve_source({"acme/Bf16", ""}, false); });
+  CHECK_MSG(contains(e, "needs 0.5 GB") && contains(e, "3.0 GB in all") && contains(e, "nothing was downloaded"), e);
+  ::unlink(part.c_str());
+  ::rmdir((repo + "/blobs").c_str());
+  ::rmdir(repo.c_str());
+
   // Offline and not cached: refused, nothing fetched.
+  const size_t offline_before = hub.requests().size();
   e = error_of([] { hub::resolve_source({"acme/Bf16", ""}, true); });
   CHECK_MSG(contains(e, "not in the Hugging Face cache"), e);
+  CHECK(hub.requests().size() == offline_before);
 
   // Enough space: downloaded (the safetensors, JSON and tokenizer files only), the snapshot returned.
   hub.repos["acme/Bf16"].files["model.safetensors"].size = -1;  // its real bytes from here on (no 3 GB write)
@@ -1491,8 +1503,17 @@ static void test_quantize_source(FakeHub& hub) {
   struct stat nst;
   CHECK(::stat((cache + "/models--acme--NoTok").c_str(), &nst) != 0);  // nothing written
   env("HF_ENDPOINT", "");
+  env("HF_HUB_CACHE", "");
 }
 
+// ---------------------------------------------------------------- live (network)
+// build/hub_test --live: downloads two tiny public repositories (~30 MB:
+// tiny-random/qwen3.5 as MLX files, a 0.3 MB qwen35 GGUF) from huggingface.co
+// into a temporary cache, checks them with Espetero's resolver, and with
+// Python's huggingface_hub when one of the Pythons here has it: its own
+// reader (scan_cache_dir, hf_hub_download with local_files_only) and its
+// own download of two of the files into a second cache, which must be laid
+// out the same (blob names, links, refs/main).
 static const char* kLiveCheck = R"PY(
 import os, sys
 import huggingface_hub as h
