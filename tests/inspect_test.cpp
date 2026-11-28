@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Francisco José García Barbero
 
 // espetero inspect on a tiny synthetic MLX directory (affine 4- and 8-bit,
-// EQ 4-bit with and without a codebook, bf16, an MTP tensor), a tiny GGUF file
+// EQ 4-bit with and without a codebook, bf16, an MTP tensor), EQ tensors of an
+// eq_format version the loader refuses, a tiny GGUF file
 // (Q4_K, F16) and a two-part split GGUF, metadata only.
 #include <unistd.h>
 
@@ -164,6 +165,22 @@ int main() {
     CHECK(!r.supported);
     CHECK(r.why.find("llama") != std::string::npos);
     CHECK(r.rows.size() == 1 && r.rows[0].format == "fp16" && r.bpw() == 16.0);
+  }
+
+  // ---- EQ tensors of an eq_format version the loader does not read: not served
+  {
+    const std::string d3 = dir + "/eq3";
+    std::filesystem::create_directory(d3);
+    std::ofstream(d3 + "/config.json") << R"({"model_type":"qwen3_5","quantization":{"bits":4,"group_size":16},)"
+                                          R"("eq_format":{"version":3}})";
+    write_safetensors(d3 + "/model.safetensors", {{"model.layers.0.mlp.up_proj.weight", "U32", {8, 8}, 256},
+                                                  {"model.layers.0.mlp.up_proj.scales", "I8", {8, 4}, 32},
+                                                  {"model.layers.0.mlp.up_proj.super", "F16", {8, 1}, 16}});
+    inspect::Report r = inspect::inspect_path(d3);
+    CHECK(r.arch == "qwen3_5");
+    CHECK(!r.supported);
+    CHECK(r.why.find("EQ format version 3") != std::string::npos);
+    CHECK(r.rows.size() == 1 && r.rows[0].format == "EQ 4-bit");
   }
 
   // ---- GGUF: v3 header, one string key, a Q4_K and an F16 tensor

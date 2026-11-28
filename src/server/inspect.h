@@ -41,9 +41,11 @@ struct Report {
   double bpw() const { return params ? double(bytes) * 8.0 / double(params) : 0.0; }
 };
 
-// An MLX directory or a .gguf file (a split model's any part). Throws
+// An MLX directory or a .gguf file (a split model's any part). A GGUF's
+// projector and MTP head are `mmproj` / `mtp` when given (a repo id's, from
+// the hub resolution), else the ones the engine finds next to it. Throws
 // std::runtime_error.
-Report inspect_path(const std::string& path);
+Report inspect_path(const std::string& path, const std::string& mmproj = "", const std::string& mtp = "");
 std::string text(const Report& r);
 json::Value to_json(const Report& r);
 

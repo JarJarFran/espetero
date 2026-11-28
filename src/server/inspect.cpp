@@ -145,6 +145,7 @@ Report inspect_mlx(const std::string& dir) {
   }
   std::set<std::string> consumed;  // scales, biases and super of quantized weights
   std::map<std::string, Row> rows;
+  bool has_eq = false;
   for (const auto& [name, t] : all) {
     if (mtp_name(name)) r.mtp = true;
     if (vision_name(name)) r.vision = true;
@@ -171,6 +172,7 @@ Report inspect_mlx(const std::string& dir) {
     if (s->second.dtype == "I8" && sup != all.end()) {
       bytes += sup->second.bytes;
       consumed.insert(sup->first);
+      has_eq = true;
       format = "EQ " + std::to_string(bits) + "-bit";
       if (auto cb = all.find(base + ".codebook"); cb != all.end()) {  // codebook rules (cb): fp16 levels per row group
         bytes += cb->second.bytes;
@@ -188,11 +190,17 @@ Report inspect_mlx(const std::string& dir) {
   }
   for (const auto& [name, t] : all)
     if (!consumed.count(name)) add(rows, float_name(t.dtype), t.elements(), t.bytes);
+  // The loader reads EQ tensors of eq_format version 2 only (model/impl/tensors.h).
+  if (has_eq && r.eq_version != 2 && r.supported) {
+    r.supported = false;
+    r.why = dir + ": EQ format version " + std::to_string(r.eq_version) +
+            " (this build reads version 2, lane sub-blocks): convert the checkpoint again with espetero quantize";
+  }
   finish(r, rows);
   return r;
 }
 
-Report inspect_gguf(const std::string& path) {
+Report inspect_gguf(const std::string& path, const std::string& mmproj, const std::string& mtp) {
   Report r;
   r.path = path;
   r.kind = "GGUF";
@@ -226,7 +234,7 @@ Report inspect_gguf(const std::string& path) {
   if (r.arch == "clip") r.vision = true;
   // The projector and MTP head the engine finds next to the model file.
   try {
-    const models::Footprint fp = models::footprint_local(path);
+    const models::Footprint fp = models::footprint_local(path, mmproj, mtp);
     r.vision = r.vision || fp.has_vision;
     r.mtp = r.mtp || fp.has_mtp;
   } catch (const std::exception&) {
@@ -253,9 +261,9 @@ std::string fixed(double v, int prec) {
 
 }  // namespace
 
-Report inspect_path(const std::string& path) {
+Report inspect_path(const std::string& path, const std::string& mmproj, const std::string& mtp) {
   if (fs::is_directory(path)) return inspect_mlx(path);
-  if (fs::is_regular_file(path) && ends_with(path, ".gguf")) return inspect_gguf(path);
+  if (fs::is_regular_file(path) && ends_with(path, ".gguf")) return inspect_gguf(path, mmproj, mtp);
   if (!fs::exists(path)) throw std::runtime_error(path + ": no such file or directory");
   throw std::runtime_error(path + ": neither an MLX directory nor a .gguf file");
 }
@@ -343,7 +351,7 @@ int cmd_inspect(int argc, char** argv) {
     else throw std::runtime_error("inspect takes one model, got '" + target + "' and '" + a + "'");
   }
   if (target.empty()) throw std::runtime_error("usage: espetero inspect PATH|ORG/NAME[:QUANT] [--json]");
-  std::string path = target;
+  std::string path = target, mmproj, mtp;
   hub::Ref ref;
   if (!fs::exists(target) && hub::parse_ref(target, ref)) {
     hub::Model m;
@@ -351,8 +359,10 @@ int cmd_inspect(int argc, char** argv) {
       throw std::runtime_error(target + ": not in the Hugging Face cache (" + hub::cache_dir() +
                                "); inspect never downloads");
     path = m.path;
+    mmproj = m.mmproj;  // a projector or MTP head elsewhere in the repository, as serve and list take them
+    mtp = m.mtp;
   }
-  const Report r = inspect_path(path);
+  const Report r = inspect_path(path, mmproj, mtp);
   if (as_json) std::printf("%s\n", json::dump(to_json(r)).c_str());
   else std::fputs(text(r).c_str(), stdout);
   return 0;
