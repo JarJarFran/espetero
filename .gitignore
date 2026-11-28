@@ -4,4 +4,3 @@ build*/
 .DS_Store
 __pycache__/
 deploy/
-/e2e-out/

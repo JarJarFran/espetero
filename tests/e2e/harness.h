@@ -708,7 +708,7 @@ struct Register {
 
 // The output directory of a run (--out, created) and the espetero binary (--bin, default build/espetero).
 inline std::string out_dir(const Args& a) {
-  const std::string o = a.get("out", "e2e-out/" + a.group);
+  const std::string o = a.get("out", "build/e2e-out/" + a.group);
   mkdirs(o);
   return o;
 }
