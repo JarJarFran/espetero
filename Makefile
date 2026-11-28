@@ -111,7 +111,10 @@ all: $(BUILD)/espetero
 $(BUILD)/ab_native: tests/ab_native.mm $(BUILD)/model.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
-LIB_OBJS := $(filter-out $(BUILD)/obj/server/%,$(OBJS))
+# Everything but the server, and the server's hub code that `espetero quantize
+# --model ORG/NAME` resolves repo ids with (quant/quantize.o calls it).
+LIB_OBJS := $(filter-out $(BUILD)/obj/server/%,$(OBJS)) \
+            $(addprefix $(BUILD)/obj/server/,hub.o download.o models.o catalog.o mac.o)
 $(BUILD)/decisions_test: tests/decisions_test.cpp $(LIB_OBJS) $(BUILD)/model.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ $(FRAMEWORKS) -framework Accelerate -o $@
 
