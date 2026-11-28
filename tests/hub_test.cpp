@@ -1392,6 +1392,127 @@ static void test_manage(FakeHub& hub) {
   env("HF_HUB_CACHE", "");
 }
 
+// ---------------------------------------------------------------- quantize sources
+// `espetero quantize --model ORG/NAME[@REVISION]`: the source's repo id, its
+// files, the disk check before anything is written, the download, the cache
+// afterwards (offline, a named revision).
+static void test_quantize_source(FakeHub& hub) {
+  std::printf("quantize sources from the hub\n");
+  hub::SourceRef s;
+  CHECK(hub::parse_source("acme/Bf16", s) && s.repo == "acme/Bf16" && s.revision.empty());
+  CHECK(hub::parse_source("acme/Bf16@v1.0", s) && s.repo == "acme/Bf16" && s.revision == "v1.0");
+  CHECK(hub::parse_source("acme/Bf16@refs/pr/1", s) && s.revision == "refs/pr/1");
+  CHECK(!hub::parse_source("acme/Bf16@", s));
+  CHECK(!hub::parse_source("acme/Bf16@a b", s));
+  CHECK(!hub::parse_source("acme/Bf16@../../x", s) && !hub::parse_source("acme/Bf16@/x", s));
+  CHECK(!hub::parse_source("acme/Bf16:Q4_K_M", s));
+  CHECK(!hub::parse_source("a/b/c", s));
+  CHECK(!hub::parse_source("", s));
+  mkdirs(g_root + "/qsrc/local");
+  CHECK(!hub::parse_source(g_root + "/qsrc/local", s));  // an existing path stays a path
+  const std::vector<std::string> picked = hub::source_files(
+      {"config.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+       "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json", "tokenizer.model",
+       "chat_template.jinja", "merges.txt", "pytorch_model.bin", "model.gguf", "original/params.json",
+       "original/consolidated.00.pth", "README.md", ".gitattributes", "assets/logo.png"});
+  CHECK(picked == (std::vector<std::string>{"chat_template.jinja", "config.json", "merges.txt",
+                                            "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+                                            "model.safetensors.index.json", "tokenizer.json", "tokenizer.model",
+                                            "tokenizer_config.json"}));
+
+  const std::string cache = g_root + "/qcache";
+  env("HF_HUB_CACHE", cache);
+  env("HF_ENDPOINT", hub.url());
+  const std::string commit = "0123456789abcdef0123456789abcdef01234567";
+  FakeRepoDef d = small_repo(commit, {{"config.json", k4BConfig},
+                                      {"tokenizer.json", "{\"model\": {}}"},
+                                      {"model.safetensors", safetensors({{"w", {"BF16", 64}}})},
+                                      {"pytorch_model.bin", std::string(64, 'x')},
+                                      {"README.md", "# card"}});
+  d.files["model.safetensors"].size = 3000000000;  // 3 GB of weights in the listing (zeros past the header)
+  hub.repos["acme/Bf16"] = d;
+  const std::string repo = cache + "/models--acme--Bf16";
+
+  // Too little space: refused with the numbers, before any file or ref is written.
+  env("ESPETERO_HUB_DISK_FREE", "1000000000");
+  const size_t before = hub.requests().size();
+  std::string e = error_of([] { hub::resolve_source({"acme/Bf16", ""}, false); });
+  CHECK_MSG(contains(e, "needs 3.0 GB") && contains(e, "1.0 GB free") && contains(e, "nothing was downloaded"), e);
+  struct stat st;
+  CHECK(::stat((repo + "/blobs").c_str(), &st) != 0 && ::stat((repo + "/refs").c_str(), &st) != 0);
+  bool fetched = false;
+  const std::vector<std::string> reqs = hub.requests();
+  for (size_t i = before; i < reqs.size(); ++i) fetched = fetched || !contains(reqs[i], "/api/models/");
+  CHECK(!fetched);  // the listing only
+
+  // An interrupted download (blobs/<blob>.incomplete: 2.5 of the 3 GB, a sparse file, no data
+  // written): only the rest counts, as download() resumes from it.
+  const hub::RepoInfo qi = hub::repo_info("acme/Bf16");
+  const std::string part = repo + "/blobs/" + qi.find("model.safetensors")->blob + ".incomplete";
+  mkdirs(repo + "/blobs");
+  {
+    const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0 && ::ftruncate(fd, 2500000000) == 0);
+    if (fd >= 0) ::close(fd);
+  }
+  env("ESPETERO_HUB_DISK_FREE", "600000000");
+  e = error_of([] { hub::resolve_source({"acme/Bf16", ""}, false); });
+  CHECK_MSG(contains(e, "needs 0.5 GB") && contains(e, "3.0 GB in all") && contains(e, "nothing was downloaded"), e);
+  ::unlink(part.c_str());
+  ::rmdir((repo + "/blobs").c_str());
+  ::rmdir(repo.c_str());
+
+  // Offline and not cached: refused, nothing fetched.
+  const size_t offline_before = hub.requests().size();
+  e = error_of([] { hub::resolve_source({"acme/Bf16", ""}, true); });
+  CHECK_MSG(contains(e, "not in the Hugging Face cache"), e);
+  CHECK(hub.requests().size() == offline_before);
+
+  // Enough space: downloaded (the safetensors, JSON and tokenizer files only), the snapshot returned.
+  hub.repos["acme/Bf16"].files["model.safetensors"].size = -1;  // its real bytes from here on (no 3 GB write)
+  env("ESPETERO_HUB_DISK_FREE", "100000000000");
+  std::string path;
+  e = error_of([&] { path = hub::resolve_source({"acme/Bf16", "v1"}, false); });
+  CHECK_MSG(e.empty(), e);
+  CHECK(path == repo + "/snapshots/" + commit);
+  CHECK(is_regular(path + "/config.json") && is_regular(path + "/tokenizer.json") && is_regular(path + "/model.safetensors"));
+  CHECK(!is_regular(path + "/pytorch_model.bin") && !is_regular(path + "/README.md"));
+  CHECK(read(repo + "/refs/v1") == commit);
+
+  // From the cache afterwards, without the network: by revision, by commit, the newest.
+  env("HF_ENDPOINT", "http://127.0.0.1:9");  // nothing listens there
+  env("ESPETERO_HUB_DISK_FREE", "1");
+  e = error_of([&] { CHECK(hub::resolve_source({"acme/Bf16", "v1"}, true) == path); });
+  CHECK_MSG(e.empty(), e);
+  e = error_of([&] { CHECK(hub::resolve_source({"acme/Bf16", commit}, true) == path); });
+  CHECK_MSG(e.empty(), e);
+  e = error_of([&] { CHECK(hub::resolve_source({"acme/Bf16", ""}, false) == path); });
+  CHECK_MSG(e.empty(), e);
+  e = error_of([] { hub::resolve_source({"acme/Bf16", "v2"}, true); });  // another revision is not there
+  CHECK_MSG(contains(e, "not in the Hugging Face cache"), e);
+
+  // Every blob there and a link missing: nothing to fetch, so no disk check (1 byte free); the link again.
+  env("HF_ENDPOINT", hub.url());
+  ::unlink((path + "/model.safetensors").c_str());
+  e = error_of([&] { CHECK(hub::resolve_source({"acme/Bf16", "v1"}, false) == path); });
+  CHECK_MSG(e.empty(), e);
+  CHECK(is_regular(path + "/model.safetensors"));
+
+  // Not a checkpoint quantize reads: no safetensors.
+  env("HF_ENDPOINT", hub.url());
+  env("ESPETERO_HUB_DISK_FREE", "");
+  hub.repos["acme/BinOnly"] = small_repo(commit, {{"config.json", k4BConfig}, {"pytorch_model.bin", "x"}});
+  e = error_of([] { hub::resolve_source({"acme/BinOnly", ""}, false); });
+  CHECK_MSG(contains(e, "not a checkpoint quantize reads"), e);
+  hub.repos["acme/NoTok"] = small_repo(commit, {{"config.json", k4BConfig}, {"model.safetensors", safetensors({{"w", {"BF16", 64}}})}});
+  e = error_of([] { hub::resolve_source({"acme/NoTok", ""}, false); });
+  CHECK_MSG(contains(e, "not a checkpoint quantize reads"), e);
+  struct stat nst;
+  CHECK(::stat((cache + "/models--acme--NoTok").c_str(), &nst) != 0);  // nothing written
+  env("HF_ENDPOINT", "");
+  env("HF_HUB_CACHE", "");
+}
+
 // ---------------------------------------------------------------- live (network)
 // build/hub_test --live: downloads two tiny public repositories (~30 MB:
 // tiny-random/qwen3.5 as MLX files, a 0.3 MB qwen35 GGUF) from huggingface.co
@@ -1504,6 +1625,7 @@ int main(int argc, char** argv) {
     test_precheck(hub);
     test_native_download(hub);
     test_manage(hub);
+    test_quantize_source(hub);
   }
   const std::string rm = "rm -rf '" + g_root + "'";
   if (std::system(rm.c_str()) != 0) std::printf("(could not remove %s)\n", g_root.c_str());

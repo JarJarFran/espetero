@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <fts.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -682,6 +683,108 @@ Model pull(const Ref& ref, const ResolveOptions& opt) {
   download(cache, info, sel.files, id);
   if (find_cached(cache, ref, m)) return m;
   throw Error(id + " was downloaded into " + cache + ", but no complete model is there");
+}
+
+// ---------------------------------------------------------------- quantize sources
+bool parse_source(const std::string& model, SourceRef& out) {
+  struct stat st;
+  if (model.empty() || ::stat(model.c_str(), &st) == 0) return false;
+  const size_t at = model.find('@');
+  const std::string repo = model.substr(0, at);
+  std::string rev;
+  if (at != std::string::npos) {
+    rev = model.substr(at + 1);
+    if (rev.empty() || rev.front() == '/' || rev.back() == '/' || rev.find("..") != std::string::npos) return false;
+    for (const char ch : rev)
+      if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '.' && ch != '_' && ch != '-' && ch != '/') return false;
+  }
+  Ref r;
+  if (!parse_ref(repo, r) || !r.quant.empty()) return false;
+  out.repo = r.repo;
+  out.revision = rev;
+  return true;
+}
+
+std::vector<std::string> source_files(const std::vector<std::string>& files) {
+  std::vector<std::string> out;
+  for (const std::string& f : files) {
+    if (f.rfind("original/", 0) == 0) continue;
+    const std::string base = lower(basename_of(f));
+    if (base.empty() || base[0] == '.') continue;
+    if (ends_with(base, ".safetensors") || ends_with(base, ".json") || ends_with(base, ".jinja") ||
+        ends_with(base, ".txt") || ends_with(base, ".tiktoken") || base == "tokenizer.model")
+      out.push_back(f);
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+std::string resolve_source(const SourceRef& ref, bool offline) {
+  const std::string cache = cache_dir();
+  const std::string id = ref.repo + (ref.revision.empty() ? "" : "@" + ref.revision);
+  const std::string repo = repo_dir(cache, Ref{ref.repo, ""});
+  auto cached = [&](const std::string& snap) {  // which snapshot a repo id named
+    std::fprintf(stderr, "[espetero] %s: %s (in the cache)\n", id.c_str(), models::tilde(snap).c_str());
+    return snap;
+  };
+  // The cache first: the revision's snapshot, or the newest complete one.
+  if (ref.revision.empty()) {
+    for (const std::string& snap : snapshots(repo))
+      if (mlx_complete(snap)) return cached(snap);
+  } else {
+    std::string commit = read_text(repo + "/refs/" + ref.revision);
+    while (!commit.empty() && std::isspace(static_cast<unsigned char>(commit.back()))) commit.pop_back();
+    if (commit.empty()) commit = ref.revision;
+    const std::string snap = repo + "/snapshots/" + commit;
+    if (commit.find('/') == std::string::npos && mlx_complete(snap)) return cached(snap);
+  }
+  if (offline)
+    throw Error(id + " is not in the Hugging Face cache (" + cache + "), and downloads are off (HF_HUB_OFFLINE). "
+                "Run the command again with a network, or pass the checkpoint's directory");
+  const RepoInfo info = repo_info(ref.repo, ref.revision.empty() ? "main" : ref.revision);
+  std::vector<std::string> all;
+  for (const RepoFile& f : info.files) all.push_back(f.path);
+  const std::vector<std::string> files = source_files(all);
+  bool weights = false;
+  for (const std::string& f : files) weights = weights || ends_with(lower(f), ".safetensors");
+  if (!info.find("config.json") || !info.find("tokenizer.json") || !weights)
+    throw Error(id + " has no config.json, tokenizer.json and *.safetensors weights: not a checkpoint quantize reads");
+  // The disk, before anything is written: the bytes not in the cache's blobs (an interrupted
+  // download resumes from its blobs/<blob>.incomplete, so those bytes are there already, as
+  // download() counts them).
+  int64_t total = 0, need = 0;
+  for (const std::string& f : files) {
+    const RepoFile* rf = info.find(f);
+    total += rf->size;
+    const std::string blob = repo + "/blobs/" + rf->blob;
+    struct stat st;
+    if (::stat(blob.c_str(), &st) == 0 && int64_t(st.st_size) == rf->size) continue;
+    const int64_t have = ::stat((blob + ".incomplete").c_str(), &st) == 0 ? std::min<int64_t>(rf->size, int64_t(st.st_size)) : 0;
+    need += rf->size - have;
+  }
+  std::string probe = repo;  // the nearest directory that exists (the cache may not yet)
+  struct stat pst;
+  while (probe.size() > 1 && ::stat(probe.c_str(), &pst) != 0) probe = dirname_of(probe);
+  struct statvfs vs;
+  int64_t free_bytes = ::statvfs(probe.c_str(), &vs) == 0 ? int64_t(vs.f_bavail) * int64_t(vs.f_frsize) : INT64_MAX;
+  if (const char* t = std::getenv("ESPETERO_HUB_DISK_FREE"); t && *t) free_bytes = std::atoll(t);
+  if (need > 0 && need + (int64_t(256) << 20) > free_bytes)  // need 0: only links to make (download() skips its check too)
+    throw Error(id + " needs " + models::gb(need) + " (" + std::to_string(files.size()) + " files, " + models::gb(total) +
+                " in all) on the disk of " + models::tilde(cache) + ", which has " + models::gb(free_bytes) +
+                " free: nothing was downloaded. Free some space, put the cache on a larger disk with HF_HUB_CACHE, "
+                "or pass the checkpoint's directory");
+  std::fprintf(stderr, "[espetero] %s (revision %s): %zu files, %s, %s to download into %s\n", id.c_str(),
+               info.commit.substr(0, 12).c_str(), files.size(), models::size_text(total).c_str(),
+               models::size_text(need).c_str(), models::tilde(cache).c_str());
+  for (const std::string& f : files)
+    std::fprintf(stderr, "[espetero]   %s  %s\n", f.c_str(), models::size_text(info.find(f)->size).c_str());
+  download(cache, info, files, id);
+  const std::string snap = repo + "/snapshots/" + info.commit;
+  if (!mlx_complete(snap))
+    throw Error(id + " was downloaded into " + cache +
+                ", but the snapshot is not complete (config.json, tokenizer.json and every *.safetensors weight file)");
+  std::fprintf(stderr, "[espetero] %s: %s\n", id.c_str(), snap.c_str());
+  return snap;
 }
 
 namespace {
