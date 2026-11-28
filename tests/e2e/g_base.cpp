@@ -55,7 +55,7 @@ E2E_GROUP("compare", "two plain.json files, model by model: every reply identica
     }
     res.check(tag + ": replies identical", n > 0 && same == n, std::to_string(same) + "/" + std::to_string(n) + (differ.empty() ? "" : "; differ: " + differ));
   });
-  return res.finish(args.get("out", ""));
+  return res.finish(args.has("out") ? out_dir(args) : "");
 }
 
 // api --model M: the API agrees with itself (stream = non-stream, tokenize round trip, usage, refusals).
