@@ -42,7 +42,7 @@ echo "$OUT" | grep -Eq '^2 +\*mlp\* = eql:4:16 +4 +131072 ' || fail "rule 2 (gat
 echo "$OUT" | grep -Eq '^3 +\*self_attn\* = eql:6:16 +2 +32768 ' || fail "rule 3 (q_proj; o_proj's width 100 is kept)"
 echo "$OUT" | grep -Eq '^4 +\*embed_tokens = affine:8:64 +1 +8192 ' || fail "rule 4 (embedding)"
 echo "$OUT" | grep -q 'matrix kept: lm_head.weight (matches no rule)' || fail "lm_head matches no rule"
-echo "$OUT" | grep -q 'matrix kept: model.layers.0.self_attn.o_proj.weight (width 100' || fail "o_proj kept for its width"
+echo "$OUT" | grep -q 'matrix kept: model.layers.0.self_attn.o_proj.weight (width 100 not a multiple of 64, eql:6:16)' || fail "o_proj kept for its width (EQ's super-block of 64)"
 echo "$OUT" | grep -q '^matrices that match no rule: 1$' || fail "one matrix matches no rule"
 echo "$OUT" | grep -q '^rule 5 matches no matrix: \*unused\*$' || fail "rule 5 matches nothing"
 echo "$OUT" | grep -q '^total: ' || fail "total line"

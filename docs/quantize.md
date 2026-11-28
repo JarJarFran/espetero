@@ -215,7 +215,9 @@ the rules for every matrix of the source before any calibration or encoding,
 with the plan code a real run uses (the same rule order, the MoE router
 predicate, the width checks, `--only`, `--no-mtp`, `--keep-experts`,
 `--expert-split`, `--base`). It needs no `--out`, uses no GPU, writes nothing
-and exits 0. It prints, per rule, the matrices it takes, their parameters, the
+and exits 0; a source a real run refuses before encoding (an MLX source other
+than Qwen4-Exp, LingSante without `--base`, a tensor no rule takes with
+`--base`) it refuses the same way. It prints, per rule, the matrices it takes, their parameters, the
 bits per weight and the output size of its tensors; the MTP head and
 Qwen4-Exp's n-gram table, which have formats of their own; the tensors kept as
 in the source, each kept matrix with its reason (it matches no rule, a `bf16`

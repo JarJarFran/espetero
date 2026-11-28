@@ -964,7 +964,7 @@ void print_plan(const std::string& model, const std::string& pname, const std::v
     for (const std::string& n : v) b += size_of[n];
     return b;
   };
-  size_t mtp_bytes = 0;
+  size_t mtp_bytes = 0, mtp_mats = 0;  // (mtp_mats: the encoded matrices, not the norms and raw tensors)
   int64_t mtp_params = 0;
   for (const MtpPart& p : mtp) {
     if (p.kind == MtpPart::Norm || p.kind == MtpPart::Raw) {
@@ -973,6 +973,7 @@ void print_plan(const std::string& model, const std::string& pname, const std::v
     } else {
       for (const StTensor& t : outputs(p.item)) mtp_bytes += t.nbytes();
       mtp_params += numel(p.item.shape);
+      ++mtp_mats;
     }
   }
   const size_t kept_bytes = bytes_of(kept), base_bytes = bytes_of(base_kept);
@@ -990,7 +991,7 @@ void print_plan(const std::string& model, const std::string& pname, const std::v
                 (long long)s.params, bpw(s.bytes, s.params), double(s.bytes) / 1e9);
   }
   if (!mtp.empty())
-    std::printf("%-4s %-48s %9zu %14lld %8.3f %9.3f\n", "-", "MTP head (affine 8-bit, experts 4-bit)", mtp.size(), (long long)mtp_params,
+    std::printf("%-4s %-48s %9zu %14lld %8.3f %9.3f\n", "-", "MTP head (affine 8-bit, experts 4-bit)", mtp_mats, (long long)mtp_params,
                 bpw(mtp_bytes, mtp_params), double(mtp_bytes) / 1e9);
   if (other) std::printf("%-4s %-48s %9s %14s %8s %9.3f\n", "-", "n-gram table (MLX affine, --ple-bits)", "", "", "", double(other) / 1e9);
   std::printf("kept as in the source: %zu tensors, %.3f GB", kept.size(), double(kept_bytes) / 1e9);
@@ -1241,10 +1242,11 @@ int cmd_quantize(int argc, char** argv) {
       continue;
     }
     const Fmt* f = fmt_of(p);
-    if (!encodable(f)) {
+    if (!encodable(f)) {  // (the divisor as in encodable: EQ's super-block of 64, EQV's 8, else the group)
+      const int64_t g = !f ? 0 : f->kind == Fmt::EQ || f->kind == Fmt::EQC ? 64 : f->kind == Fmt::VQ ? 8 : int64_t(f->group);
       unplanned.push_back({name, !f                    ? std::string("matches no rule")
                                  : f->kind == Fmt::BF16 ? "rule " + f->spec
-                                                        : "width " + std::to_string(shape.back()) + " not a multiple of " + f->spec + "'s group"});
+                                                        : "width " + std::to_string(shape.back()) + " not a multiple of " + std::to_string(g) + ", " + f->spec});
       continue;
     }
     add(Item{p, *f, shape, "", 0, 0, rule_ix(f)});
