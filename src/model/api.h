@@ -133,6 +133,10 @@ struct TreeSpec {
   // (save == parent, whole root, no work slot); ModelInfo::commit says if the
   // model supports it.
   int commit_chain = 0;
+  // Looped models with a variable pass count (inkling2_loop): the loop passes of
+  // the tree's sequence, fixed when it starts from an empty context (0: the
+  // load default). A tree continuing a parent slot must ask for its count.
+  int loop_passes = 0;
   // Outputs (null: not wanted). Readout i of the tree: leaves first, then the root.
   float* out_cand_logits = nullptr;  // [cand_offsets[n_leaves]]
   float* out_lse = nullptr;          // [readouts]
@@ -264,6 +268,9 @@ class NativeModel {
   virtual void slot_reset(int slot) = 0;        // empty (keeps the slot allocated)
   virtual void slot_fork(int dst, int src) = 0; // dst := src (KV shared, state copied)
   virtual int slot_len(int slot) const = 0;
+  // Looped models with a variable pass count: the loop passes of a slot's sequence (slot -1: the load
+  // default); 0 for every other model.
+  virtual int loop_passes(int slot) const { return 0; }
   virtual int slot_next_pos(int slot) const = 0;
   virtual bool slot_mtp(int slot) const = 0;
   virtual int free_slots() const = 0;

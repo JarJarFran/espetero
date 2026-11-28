@@ -195,6 +195,7 @@ struct GenRequest {
   bool reply_checkpoint = true;         // false: the finished reply is not saved as a checkpoint (a continued, still open turn)
   SamplingParams sampling;
   int max_tokens = 512;
+  int loop_passes = 0;                  // looped models (inkling2_loop): the request's loop passes (0: the load default)
   std::vector<int32_t> stop_ids;        // besides the model's end tokens
   bool ignore_eos = false;
   uint64_t seed = 0;

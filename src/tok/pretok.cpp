@@ -29,6 +29,11 @@ constexpr std::string_view kLfm2Regex =
 constexpr std::string_view kLingRegex =
     R"re('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)re";
 
+// o200k (GPT-4o's; Inkling 2): letter runs split on case, contractions after them, digits in threes,
+// symbols then [\r\n/]*.
+constexpr std::string_view kO200kRegex =
+    R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+
 }  // namespace
 
 // DeepSeek-V3's third Split regex (the first two are fixed; see deepseek_split).
@@ -40,6 +45,7 @@ std::optional<SplitPattern> split_pattern_from_regex(std::string_view regex) {
   if (regex == kQwen35Regex) return SplitPattern::kQwen35;
   if (regex == kQwen2Regex || regex == kLingRegex) return SplitPattern::kQwen2;
   if (regex == kLlama3Regex) return SplitPattern::kLlama3;
+  if (regex == kO200kRegex) return SplitPattern::kO200k;
   if (regex == kDeepSeekV3Regex) return SplitPattern::kDeepSeekV3;
   if (regex == kLfm2Regex) return SplitPattern::kLfm2;
   return std::nullopt;
@@ -67,6 +73,7 @@ std::string_view split_pattern_name(SplitPattern p) {
     case SplitPattern::kDeepSeekV3: return "deepseek-v3";
     case SplitPattern::kLfm2: return "lfm2";
     case SplitPattern::kSpark: return "spark";
+    case SplitPattern::kO200k: return "o200k";
   }
   return "?";
 }

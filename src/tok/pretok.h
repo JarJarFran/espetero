@@ -32,6 +32,13 @@
 //   e  \s+(?!\S);  f  \s+
 // and characters no alternative matches (controls, format characters) are
 // pieces of their own runs (the gaps between matches).
+//
+// o200k (GPT-4o's, Inkling 2) splits letter runs on case, with U =
+// [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and W = [\p{Ll}\p{Lm}\p{Lo}\p{M}] (P = [^\r\n\p{L}\p{N}],
+// C = (?i:'s|'t|'re|'ve|'m|'ll|'d)):
+//   A  P? U* W+ C?    B  P? U+ W* C?    \p{N}{1,3}    " ?[^\s\p{L}\p{N}]+[\r\n/]*"   then 5-7
+// (marks are symbols in the fourth alternative). Every letter or mark is in U and W but
+// Lu / Lt (U only) and Ll (W only): unicode_case.h.
 #pragma once
 
 #include <cstddef>
@@ -41,11 +48,12 @@
 #include <vector>
 
 #include "unicode.h"
+#include "unicode_case.h"
 #include "unicode_ps.h"
 
 namespace espetero::tok {
 
-enum class SplitPattern : uint8_t { kQwen2, kQwen35, kLlama3, kDeepSeekV3, kLfm2, kSpark };  // kLfm2 splits as kLlama3
+enum class SplitPattern : uint8_t { kQwen2, kQwen35, kLlama3, kDeepSeekV3, kLfm2, kSpark, kO200k };  // kLfm2 splits as kLlama3
 
 // Exact pattern strings as they appear in tokenizer.json.
 std::optional<SplitPattern> split_pattern_from_regex(std::string_view regex);
@@ -61,7 +69,8 @@ class PieceSplitter {
         e_(p_ + s.size()),
         marks_are_letters_(pat == SplitPattern::kQwen35),
         spark_(pat == SplitPattern::kSpark),
-        max_digits_(pat == SplitPattern::kLlama3 || pat == SplitPattern::kLfm2 ? 3 : 1) {}
+        o200k_(pat == SplitPattern::kO200k),
+        max_digits_(pat == SplitPattern::kLlama3 || pat == SplitPattern::kLfm2 || pat == SplitPattern::kO200k ? 3 : 1) {}
 
   // Yields the next piece as byte offsets [begin, end) into s; false at the end.
   bool next(size_t& begin, size_t& end) {
@@ -193,8 +202,104 @@ class PieceSplitter {
     return q;
   }
 
+  // o200k: alternatives A / B at p (nullptr: neither matches).
+  const unsigned char* o200k_letters(const unsigned char* p) const {
+    auto lm = [](const Ch& c) { return c.cls == ucd::kLetter || c.cls == ucd::kMark; };
+    auto in_u = [&](const Ch& c) { return lm(c) && !(c.cls == ucd::kLetter && ucase::lower(c.cp)); };
+    auto in_w = [&](const Ch& c) { return lm(c) && !(c.cls == ucd::kLetter && ucase::upper(c.cp)); };
+    auto tail = [&](const unsigned char* q) {  // C?
+      if (q < e_ && *q == '\'') {
+        if (const int k = contraction(q)) return q + k;
+      }
+      return q;
+    };
+    const Ch c0 = at(p);
+    const bool can_prefix = c0.cls != ucd::kLetter && c0.cls != ucd::kNumber && !crlf(c0.cp);
+    // the code points of the letter / mark run at s (at most what A or B can use)
+    auto run_from = [&](const unsigned char* s, std::vector<std::pair<const unsigned char*, Ch>>& v) {
+      v.clear();
+      for (const unsigned char* q = s; q < e_;) {
+        const Ch d = at(q);
+        if (!lm(d)) break;
+        v.push_back({q, d});
+        q += d.len;
+      }
+    };
+    std::vector<std::pair<const unsigned char*, Ch>> v;
+    const unsigned char* starts[2] = {can_prefix ? p + c0.len : nullptr, p};
+    // A: P? U* W+ C?  (the prefix taken first; U* greedy, backtracking to the last position a W+ can start)
+    for (const unsigned char* s : starts) {
+      if (!s) continue;
+      run_from(s, v);
+      size_t ku = 0;
+      while (ku < v.size() && in_u(v[ku].second)) ++ku;
+      for (size_t k = ku + 1; k-- > 0;) {
+        if (k < v.size() && in_w(v[k].second)) {
+          size_t j = k;
+          while (j < v.size() && in_w(v[j].second)) ++j;
+          return tail(j < v.size() ? v[j].first : (v.empty() ? s : v.back().first + v.back().second.len));
+        }
+      }
+    }
+    // B: P? U+ W* C?
+    for (const unsigned char* s : starts) {
+      if (!s) continue;
+      run_from(s, v);
+      size_t ku = 0;
+      while (ku < v.size() && in_u(v[ku].second)) ++ku;
+      if (ku == 0) continue;
+      size_t j = ku;
+      while (j < v.size() && in_w(v[j].second)) ++j;
+      return tail(j < v.size() ? v[j].first : v.back().first + v.back().second.len);
+    }
+    return nullptr;
+  }
+
+  const unsigned char* o200k_match(const unsigned char* p) const {
+    const Ch c = at(p);
+    const unsigned char* after = p + c.len;
+    if (const unsigned char* q = o200k_letters(p)) return q;
+    if (c.cls == ucd::kNumber) {  // \p{N}{1,3}
+      const unsigned char* q = after;
+      for (int k = 1; k < 3 && q < e_; ++k) {
+        const Ch d = at(q);
+        if (d.cls != ucd::kNumber) break;
+        q += d.len;
+      }
+      return q;
+    }
+    auto sym = [](const Ch& d) { return d.cls == ucd::kOther || d.cls == ucd::kMark; };  // [^\s\p{L}\p{N}]
+    const unsigned char* q = nullptr;
+    if (sym(c)) q = after;
+    else if (c.cp == ' ' && after < e_ && sym(at(after))) q = after + at(after).len;
+    if (q) {
+      while (q < e_) {
+        const Ch d = at(q);
+        if (!sym(d)) break;
+        q += d.len;
+      }
+      while (q < e_ && (*q == '\r' || *q == '\n' || *q == '/')) ++q;
+      return q;
+    }
+    // whitespace: as below (c.cls == kSpace here, or a letter A / B could not take: impossible)
+    const unsigned char* last_nl_end = crlf(c.cp) ? after : nullptr;
+    const unsigned char* last_start = p;
+    q = after;
+    while (q < e_) {
+      const Ch d = at(q);
+      if (d.cls != ucd::kSpace) break;
+      last_start = q;
+      q += d.len;
+      if (crlf(d.cp)) last_nl_end = q;
+    }
+    if (last_nl_end) return last_nl_end;
+    if (q == e_ || last_start == p) return q;
+    return last_start;
+  }
+
   const unsigned char* match(const unsigned char* p) const {
     if (spark_) return spark_match(p);
+    if (o200k_) return o200k_match(p);
     const Ch c = at(p);
     const unsigned char* after = p + c.len;
     // 1. contractions
@@ -249,6 +354,7 @@ class PieceSplitter {
   const unsigned char* e_;
   bool marks_are_letters_;
   bool spark_;
+  bool o200k_;
   int max_digits_;
 };
 
