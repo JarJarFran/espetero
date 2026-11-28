@@ -255,9 +255,45 @@ void test_fetch() {
 
 }  // namespace
 
+void test_logit_bias() {
+  auto parse = [](const char* s) {
+    const json::Value v = J(s);
+    return parse_logit_bias(&v, 1000);
+  };
+  check(parse_logit_bias(nullptr, 1000).empty(), "logit_bias absent: none");
+  check(parse("null").empty() && parse("{}").empty(), "logit_bias null / {}: none");
+  const auto b = parse(R"({"5": -100, "17": 2.5, "999": 100})");
+  check(b.size() == 3 && b[0] == std::make_pair(int32_t(5), -100.0f) && b[1] == std::make_pair(int32_t(17), 2.5f) &&
+            b[2] == std::make_pair(int32_t(999), 100.0f),
+        "logit_bias pairs in order");
+  const auto dup = parse(R"({"5": 100, "17": 1, "05": -3})");
+  check(dup.size() == 2 && dup[0] == std::make_pair(int32_t(5), -3.0f) && dup[1] == std::make_pair(int32_t(17), 1.0f),
+        "logit_bias \"5\" and \"05\": one token, the last bias");
+  check(status_of([&] { parse(R"({"1000": 1})"); }) == 400, "logit_bias id == vocab: 400");
+  check(status_of([&] { parse(R"({"99999999999": 1})"); }) == 400 || status_of([&] { parse(R"({"99999999999": 1})"); }) == 422,
+        "logit_bias huge id refused");
+  check(status_of([&] { parse(R"({"-1": 1})"); }) == 422, "logit_bias negative id: 422");
+  check(status_of([&] { parse(R"({"a": 1})"); }) == 422, "logit_bias non-numeric key: 422");
+  check(status_of([&] { parse(R"({"": 1})"); }) == 422, "logit_bias empty key: 422");
+  check(status_of([&] { parse(R"({"3": 100.5})"); }) == 422, "logit_bias > 100: 422");
+  check(status_of([&] { parse(R"({"3": -101})"); }) == 422, "logit_bias < -100: 422");
+  check(status_of([&] { parse(R"({"3": "1"})"); }) == 422, "logit_bias string bias: 422");
+  check(status_of([&] { parse(R"([1, 2])"); }) == 422, "logit_bias array: 422");
+  std::string many = "{";
+  for (int i = 0; i < 301; ++i) many += (i ? ",\"" : "\"") + std::to_string(i) + "\": 1";
+  many += "}";
+  check(status_of([&] { parse(many.c_str()); }) == 422, "logit_bias 301 entries: 422");
+  many = "{";
+  for (int i = 0; i < 300; ++i) many += (i ? ",\"" : "\"") + std::to_string(i) + "\": 1";
+  many += "}";
+  check(parse(many.c_str()).size() == 300, "logit_bias 300 entries accepted");
+}
+
 int main() {
   std::printf("tool_choice\n");
   test_tool_choice();
+  std::printf("logit_bias\n");
+  test_logit_bias();
   std::printf("embedding requests\n");
   test_embedding_request();
   std::printf("image URL addresses\n");

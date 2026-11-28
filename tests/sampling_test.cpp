@@ -5,6 +5,7 @@
 // positions match the distribution (chi-square), draws are deterministic in
 // (seed, position), and the full-vocabulary path agrees with its inverse CDF.
 //   build/sampling_test
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -116,6 +117,42 @@ int main() {
       if (banned(sp) != std::vector<int>{1}) ++fails, std::printf("ngram: scope should ban {1}\n");
     }
     if (banned(sp) != std::vector<int>{3}) ++fails, std::printf("ngram: scope undo\n");
+  }
+  {  // logit_bias: added before the penalties; -100 bans; greedy argmax and the distribution follow it
+    SamplingParams sp;
+    sp.temperature = 0;
+    if (!sp.greedy() || sp.penalized()) ++fails, std::printf("bias: unbiased greedy\n");
+    sp.logit_bias = {{0, -100.0f}, {2, 1.5f}};
+    if (sp.greedy() || !sp.penalized()) ++fails, std::printf("bias: biased requests take the penalized path\n");
+    float lg[4] = {5.0f, 1.0f, 4.0f, 0.0f};
+    float a[4];
+    std::copy(lg, lg + 4, a);
+    apply_logit_bias(a, 4, sp);
+    if (a[0] != -95.0f || a[1] != 1.0f || a[2] != 5.5f || a[3] != 0.0f) ++fails, std::printf("bias: apply_logit_bias\n");
+    PenaltyState pen;
+    if (!pen.applies(sp)) ++fails, std::printf("bias: an empty state still applies the bias\n");
+    float b[4];
+    std::copy(lg, lg + 4, b);
+    pen.apply(b, sp);
+    if (argmax(b, 4) != 2) ++fails, std::printf("bias: argmax should move to 2\n");
+    if (distribution(b, 4, sp).ids != std::vector<int32_t>{2}) ++fails, std::printf("bias: greedy distribution\n");
+    sp.temperature = 1.0;
+    const Distribution d = distribution(b, 4, sp);
+    double p0 = 0;
+    for (size_t j = 0; j < d.p.size(); ++j)
+      if ((d.ids.empty() ? int32_t(j) : d.ids[j]) == 0) p0 = d.p[j];
+    if (!(p0 < 1e-30)) ++fails, std::printf("bias: -100 bans token 0 (p %g)\n", p0);
+    // With a repetition penalty the bias comes first: (5 + 2) / 2, not 5 / 2 + 2.
+    SamplingParams rp;
+    rp.repetition_penalty = 2.0;
+    rp.logit_bias = {{0, 2.0f}};
+    PenaltyState seen;
+    const int32_t prompt[1] = {0};
+    seen.add_prompt(prompt, 1);
+    float c[4];
+    std::copy(lg, lg + 4, c);
+    seen.apply(c, rp);
+    if (c[0] != 3.5f) ++fails, std::printf("bias: bias before penalties (%g)\n", double(c[0]));
   }
   std::printf("%s (%d failures)\n", fails ? "FAIL" : "OK", fails);
   return fails ? 1 : 0;

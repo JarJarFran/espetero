@@ -4,6 +4,7 @@
 #include "requests.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "engine.h"
 
@@ -128,6 +129,31 @@ EmbeddingRequest parse_embedding_request(const json::Value& body, int64_t vocab,
     }
   }
   return r;
+}
+
+std::vector<std::pair<int32_t, float>> parse_logit_bias(const json::Value* v, int64_t vocab) {
+  std::vector<std::pair<int32_t, float>> out;
+  if (!v || v->is_null()) return out;
+  if (!v->is_object()) throw RequestError(422, "logit_bias: an object of token ids to biases");
+  if (v->size() > 300) throw RequestError(422, "logit_bias: at most 300 entries");
+  const json::Object& o = v->as_object();
+  for (size_t i = 0; i < o.size(); ++i) {
+    const std::string& k = o.keys[i];
+    const json::Value& b = o.vals[i];
+    if (k.empty() || k.size() > 10 || !std::all_of(k.begin(), k.end(), [](char c) { return c >= '0' && c <= '9'; }))
+      throw RequestError(422, "logit_bias: keys are token ids (decimal strings)");
+    const int64_t id = std::stoll(k);
+    if (id >= vocab) throw RequestError(400, "logit_bias: token id " + k + " out of range (vocabulary " + std::to_string(vocab) + ")");
+    if (!b.is_number()) throw RequestError(422, "logit_bias: biases are numbers");
+    const double x = b.as_double();
+    if (!std::isfinite(x) || x < -100 || x > 100) throw RequestError(422, "logit_bias: biases go from -100 to 100");
+    // "5" and "05" name the same token: the last one wins, as for repeated
+    // keys (never the sum, which could leave [-100, 100]).
+    auto same = std::find_if(out.begin(), out.end(), [&](const auto& e) { return e.first == int32_t(id); });
+    if (same != out.end()) same->second = float(x);
+    else out.emplace_back(int32_t(id), float(x));
+  }
+  return out;
 }
 
 }  // namespace espetero

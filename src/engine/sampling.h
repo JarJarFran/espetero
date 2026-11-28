@@ -22,11 +22,20 @@ struct SamplingParams {
   double presence_penalty = 0.0;    // over output tokens
   double frequency_penalty = 0.0;
   int no_repeat_ngram_size = 0;     // > 0: no n-gram of the output twice (0: off)
+  // OpenAI logit_bias: (token id, bias) pairs added to the logits before
+  // the penalties, sampling and argmax. A biased request takes the
+  // penalized path (CPU readout of the full logits, drafts verified against
+  // the biased choice).
+  std::vector<std::pair<int32_t, float>> logit_bias;
   bool greedy() const { return temperature <= 0 && !penalized(); }
   bool penalized() const {
-    return repetition_penalty != 1.0 || presence_penalty != 0 || frequency_penalty != 0 || no_repeat_ngram_size > 0;
+    return repetition_penalty != 1.0 || presence_penalty != 0 || frequency_penalty != 0 || no_repeat_ngram_size > 0 ||
+           !logit_bias.empty();
   }
 };
+
+// Adds p.logit_bias to `logits` (ids at or past `vocab` are skipped).
+void apply_logit_bias(float* logits, int vocab, const SamplingParams& p);
 
 // Per-sequence penalty state: tokens seen (prompt + output), output counts
 // and the output in order (no_repeat_ngram_size).
@@ -58,8 +67,11 @@ class PenaltyState {
   // no_repeat_ngram_size n, every token that followed an earlier occurrence
   // of the output's last n - 1 tokens gets -inf (transformers'
   // NoRepeatNGramLogitsProcessor over the output tokens).
+  // The logit bias comes first, then the penalties.
   void apply(float* logits, const SamplingParams& p) const;
   bool empty() const { return seen_.empty() && out_.empty(); }
+  // Whether apply changes anything: tokens seen, or a logit bias.
+  bool applies(const SamplingParams& p) const { return !empty() || !p.logit_bias.empty(); }
 
  private:
   std::unordered_map<int32_t, int32_t> seen_;  // token -> output count (0: prompt only)

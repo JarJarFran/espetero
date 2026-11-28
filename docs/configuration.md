@@ -265,11 +265,26 @@ follows each API: Anthropic requests think only with `"thinking": {"type":
 "enabled"}`, Responses requests turn it off with `reasoning.effort` `none` or
 `minimal`, and their effort reaches templates that take one (Flash-Next:
 `low`, `medium`, `high` = `xhigh`). Not supported (an error, never
-ignored): a non-empty `logit_bias` (422), built-in or server tools, images
-inside tool results. `tool_choice` `none` renders the prompt without the
-tools, so no call is parsed. An Anthropic reply that one of its
-`stop_sequences` ended has `stop_reason` `stop_sequence` and that string in
-`stop_sequence`.
+ignored): built-in or server tools, images inside tool results.
+`tool_choice` `none` renders the prompt without the tools, so no call is
+parsed. An Anthropic reply that one of its `stop_sequences` ended has
+`stop_reason` `stop_sequence` and that string in `stop_sequence`.
+
+`logit_bias` (OpenAI's, on `/v1/chat/completions` and `/v1/completions`):
+an object of token ids, as decimal strings, to biases from -100 to 100, at
+most 300 entries (otherwise 422; an id at or past the model's vocabulary:
+400). Each bias is added to its token's logit before the penalties, the
+temperature, top-k, top-p and min-p, the draw and the greedy argmax,
+structured output's masked choice included; -100 in practice bans the
+token. A biased request takes the penalized path: its full logits are read
+out on the CPU at every step (no GPU top-k, GPU draw or decode chains), and
+MTP and prompt-lookup drafts are verified against the biased choice, so a
+drafted reply equals the undrafted biased one up to floating-point
+near-ties between a verify row and a single-row step (with
+`--legacy-sampling`, a sampled one only in distribution). Keys that name
+the same id (`"5"`, `"05"`) take the last one's bias. Returned `logprobs` are the
+model's raw distribution, before the bias as before the penalties (vLLM's
+default), not OpenAI's biased distribution.
 
 Embeddings: `/v1/embeddings` (OpenAI's format: `input` a string, a
 list of strings, a list of token ids or a list of such lists, at most 2,048

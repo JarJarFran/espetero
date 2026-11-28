@@ -262,8 +262,8 @@ What Studio relies on, and what Espetero does with it:
 Limits under Studio: Studio sends `continue_final_message` to resume a cut
 reply, and Espetero continues the final assistant message (the reply holds
 only the continuation; see "Continuing an assistant message" in
-configuration.md); `logit_bias` is
-refused (422) as elsewhere in Espetero; Studio's own memory estimate is
+configuration.md); `logit_bias` is applied as on `/v1/chat/completions`;
+Studio's own memory estimate is
 llama.cpp's, and Espetero checks the model against the Mac again at start
 (a model that cannot fit is refused there, with the numbers, in Studio's
 log). Studio runs safetensors models in its own MLX process, not through

@@ -135,16 +135,14 @@ double num(const json::Value& body, const char* key, double def, double lo, doub
 // Common sampling options of chat and completions requests. Omitted
 // temperature / top_p / top_k / min_p take the model's defaults (`d`, its
 // generation_config.json); greedy requests keep OpenAI's for the other three.
-void sampling_options(const json::Value& body, ChatJob& job, int default_max, const SamplingDefaults& d) {
+void sampling_options(const json::Value& body, ChatJob& job, int default_max, const SamplingDefaults& d, int64_t vocab) {
   GenRequest& g = job.gen;
   g.sampling.temperature = num(body, "temperature", d.temperature.value_or(1.0), 0, 2);
   const bool sampled = g.sampling.temperature > 0;
   g.sampling.top_p = num(body, "top_p", sampled ? d.top_p.value_or(1.0) : 1.0, 1e-9, 1);
   g.sampling.top_k = int(num(body, "top_k", sampled ? d.top_k.value_or(0) : 0, 0, 1e6));
   g.sampling.min_p = num(body, "min_p", sampled ? d.min_p.value_or(0) : 0, 0, 1);
-  // Not implemented yet: refused, never silently ignored.
-  if (const json::Value* lb = body.get("logit_bias"); lb && !lb->is_null() && !(lb->is_object() && lb->size() == 0))
-    invalid("logit_bias is not supported yet");
+  g.sampling.logit_bias = parse_logit_bias(body.get("logit_bias"), vocab);
   // repeat_penalty: llama.cpp's and Ollama's name for it
   g.sampling.repetition_penalty =
       num(body, body.get("repetition_penalty") || !body.get("repeat_penalty") ? "repetition_penalty" : "repeat_penalty", 1.0, 1e-3, 10);
@@ -361,7 +359,7 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   ChatJob job;
   job.id = random_id("chatcmpl-");
   job.created = now_s();
-  sampling_options(body, job, 1024, engine.sampling_defaults());
+  sampling_options(body, job, 1024, engine.sampling_defaults(), engine.info().vocab);
   score_options(engine, body, job);
   head_options(engine, body, job, run);
   parse_response_format(body.get("response_format"));  // its shape, before the prompt is rendered
@@ -828,7 +826,7 @@ ChatJob prepare_completion(Engine& engine, const json::Value& body) {
   job.split_reasoning = false;
   job.id = random_id("cmpl-");
   job.created = now_s();
-  sampling_options(body, job, 16, engine.sampling_defaults());
+  sampling_options(body, job, 16, engine.sampling_defaults(), engine.info().vocab);
   score_options(engine, body, job);
   head_options(engine, body, job, true);
   job.echo = parse_bool(body.get("echo"), false);

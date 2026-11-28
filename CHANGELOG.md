@@ -17,6 +17,14 @@
   message's text; a continued turn's reply is not saved as a reply
   checkpoint. Unsloth Studio's resume of a cut reply now continues it.
   Refusals (400) and details in docs/configuration.md.
+- `logit_bias` on `/v1/chat/completions` and `/v1/completions` (OpenAI's:
+  token ids to biases from -100 to 100, at most 300; an id outside the
+  vocabulary is a 400), refused with a 422 until now. The bias is added to
+  the logits before the penalties, sampling, the greedy argmax and
+  structured output's masked choice; drafts are verified against the biased
+  choice. Biased requests read their logits out on the CPU (the penalized
+  path), and returned logprobs stay those of the unbiased distribution
+  ([configuration](docs/configuration.md)).
 
 ## 0.3.0 (2026-11-28)
 
