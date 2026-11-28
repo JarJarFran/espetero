@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`espetero quantize --model ORG/NAME[@REVISION]`** (and `--calib-model`): a Hugging Face repo id of a BF16 checkpoint, resolved through the hub cache as `serve` and `pull` do (the revision's snapshot, else the newest complete one); when it is not there, its `*.safetensors`, JSON and tokenizer files are downloaded into the cache first, after a check that they fit on the cache's disk (refused with both numbers before anything is written) and a list of the files and sizes. A local path keeps its meaning. Details in [docs/quantize.md](docs/quantize.md#from-a-hugging-face-repo-id); tests in `tests/hub_test.cpp` against the fake Hub.
+- **`espetero quantize --model ORG/NAME[@REVISION]`** (and `--calib-model`): a Hugging Face repo id of a BF16 checkpoint, resolved through the hub cache that `serve` and `pull` use (the revision's snapshot; without a revision, the newest complete one); when it is not there, its `*.safetensors`, JSON and tokenizer files are downloaded into the cache first, after a check that they fit on the cache's disk (refused with both numbers before anything is written) and a list of the files and sizes. A local path keeps its meaning. Details in [docs/quantize.md](docs/quantize.md#from-a-hugging-face-repo-id); tests in `tests/hub_test.cpp` against the fake Hub.
 
 ## 0.3.0 (2026-11-28)
 
