@@ -70,13 +70,40 @@ static void case_template(const std::string& dir, const std::string& file, const
   check(!plain.empty() && plain.back().second == text.size() && text.substr(plain.back().first) == partial,
         label + ": the last plain range is the content, ending at the cut");
   for (const auto& [b, e] : plain) check(b < e && e <= text.size(), label + ": plain ranges inside the cut text");
-  // Trailing whitespace the template trims: the cut goes after the text without it.
+  // Trailing whitespace the template trims: the cut goes after the text without it
+  // (or after the whitespace, when the template keeps it).
   json::Value ws = one;
   ws.push_back(msg("assistant", partial + "\n\n"));
-  std::string t2 = tmpl::apply_chat_template(*t, ws, tools, false, kwargs, special);
-  check(tmpl::cut_after_final_content(t2, partial + "\n\n"), label + ": content with trailing whitespace");
-  check(t2.size() >= gen.size() + partial.size() && t2.compare(0, gen.size(), gen) == 0,
-        label + ": trailing whitespace case keeps the header");
+  std::vector<std::pair<size_t, size_t>> wsr;
+  std::string t2 = tmpl::apply_chat_template(*t, ws, tools, false, kwargs, special, tmpl::RenderOptions(), &wsr);
+  check(tmpl::cut_after_final_content(t2, partial + "\n\n", &wsr), label + ": content with trailing whitespace");
+  check(t2 == gen + partial || t2 == gen + partial + "\n\n", label + ": trailing whitespace: got " + show(t2));
+  // A short text the turn's closing also holds ("end" in "<|im_end|>", "turn" in "<turn|>"):
+  // the cut still goes right after the message's text.
+  for (const std::string s : {"end", "m", "turn", "|>"}) {
+    json::Value sc = one;
+    sc.push_back(msg("assistant", s));
+    std::vector<std::pair<size_t, size_t>> r;
+    std::string t3 = tmpl::apply_chat_template(*t, sc, tools, false, kwargs, special, tmpl::RenderOptions(), &r);
+    check(tmpl::cut_after_final_content(t3, s, &r) && t3 == gen + s, label + ": short text '" + s + "': got " + show(t3));
+  }
+  // Whitespace only: nothing to continue.
+  json::Value wo = one;
+  wo.push_back(msg("assistant", "  \n"));
+  std::vector<std::pair<size_t, size_t>> wor;
+  std::string t4 = tmpl::apply_chat_template(*t, wo, tools, false, kwargs, special, tmpl::RenderOptions(), &wor);
+  const std::string t4b = t4;
+  check(!tmpl::cut_after_final_content(t4, "  \n", &wor) && t4 == t4b, label + ": whitespace only is refused");
+  // The final text as sent ("OK\n") is not in the rendered final turn (the template trims it) but
+  // an earlier message holds it: the cut still goes after the final turn's "OK", not into that message.
+  json::Value rw = json::Value::array();
+  rw.push_back(msg("user", "OK\nfine?"));
+  rw.push_back(msg("assistant", "OK\n"));
+  std::vector<std::pair<size_t, size_t>> rwr;
+  std::string t5 = tmpl::apply_chat_template(*t, rw, tools, false, kwargs, special, tmpl::RenderOptions(), &rwr);
+  check(tmpl::cut_after_final_content(t5, "OK\n", &rwr) && t5.find("OK\nfine?") != std::string::npos &&
+            t5.size() > t5.find("OK\nfine?") + 8 && t5.compare(t5.size() - 2, 2, "OK") == 0,
+        label + ": an earlier message with the same text: got " + show(t5));
 }
 
 int main(int argc, char** argv) {
