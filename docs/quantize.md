@@ -29,6 +29,36 @@ quantization format Espetero's kernels are shaped for, without Python:
    source holds them; `config.json` with `quantization` and `eq_format`
    (version 2, preset, rules). `--tiles` also writes the tile image.
 
+## From a Hugging Face repo id
+
+`--model` (and `--calib-model`) also takes a Hugging Face repo id, `ORG/NAME`
+with an optional `@REVISION` (a branch, tag or commit; `main` by default):
+
+    espetero quantize --model Qwen/Qwen3.6-35B-A3B@main --preset eq4dhb --out ~/models/Qwen3.6-35B-A3B-EQ4DHB
+
+The checkpoint is looked up in the hub cache the way `serve` and `pull` look
+there (`HF_HUB_CACHE`, else `HUGGINGFACE_HUB_CACHE`, else `$HF_HOME/hub`, else
+`$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub`): the snapshot the revision names (`refs/REVISION`,
+or the commit itself), else, without a revision, the newest complete one
+(`config.json`, `tokenizer.json` and every weight file of
+`model.safetensors.index.json`). When none is complete, the repository's
+listing at the revision is fetched and the files quantize reads are chosen:
+`*.safetensors`, `*.json`, `*.jinja`, `*.txt`, `*.tiktoken` and
+`tokenizer.model`, nothing under `original/` and no other weight format
+(`.bin`, `.pt`, `.gguf`, ...). Before any file is written, the bytes not yet
+in the cache's blobs are checked against the free space of the cache's disk
+(with a 256 MB margin); when they do not fit, the command stops with both
+numbers and downloads nothing. Otherwise it prints each file with its size and
+downloads them into the cache's layout (resumed after an interruption,
+checksums verified, `refs/REVISION` written), then quantizes the snapshot
+directory as it would a local one. `HF_HUB_OFFLINE=1` uses the cache only.
+`HF_ENDPOINT` and `HF_TOKEN` (gated repositories) are read as for `pull`.
+
+A path that exists is always a path, so a local directory keeps its meaning.
+With a repo id, `--calib-only` needs `--calib-out FILE` (the default would be
+next to the snapshot, inside the hub cache). `--print-rules --model` still
+reads a local directory only, and `--base` takes a directory only.
+
 ## Presets
 
 | preset | experts | other matrices | embedding / LM head |

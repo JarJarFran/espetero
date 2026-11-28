@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`espetero quantize --model ORG/NAME[@REVISION]`** (and `--calib-model`): a Hugging Face repo id of a BF16 checkpoint, resolved through the hub cache as `serve` and `pull` do (the revision's snapshot, else the newest complete one); when it is not there, its `*.safetensors`, JSON and tokenizer files are downloaded into the cache first, after a check that they fit on the cache's disk (refused with both numbers before anything is written) and a list of the files and sizes. A local path keeps its meaning. Details in [docs/quantize.md](docs/quantize.md#from-a-hugging-face-repo-id); tests in `tests/hub_test.cpp` against the fake Hub.
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.

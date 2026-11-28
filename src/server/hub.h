@@ -94,6 +94,34 @@ Model resolve(const Ref& ref, bool offline);
 // downloaded again).
 Model pull(const Ref& ref, const ResolveOptions& opt);
 
+// `espetero quantize --model ORG/NAME[@REVISION]` (and --calib-model): the
+// checkpoint to quantize named by its repository and an optional revision (a
+// branch, tag or commit; "" = main).
+struct SourceRef {
+  std::string repo;      // ORG/NAME
+  std::string revision;  // "" = main
+};
+// Whether `model` is ORG/NAME[@REVISION]: not an existing path, a repo id
+// parse_ref accepts without a ":QUANT", and a revision of [A-Za-z0-9._/-].
+bool parse_source(const std::string& model, SourceRef& out);
+
+// The files of a repository (paths relative to its root) that quantize
+// reads: *.safetensors, *.json, *.jinja, *.txt, *.tiktoken and
+// tokenizer.model; nothing under original/ and no other weight formats
+// (.bin, .pt, .pth, .gguf, ...).
+std::vector<std::string> source_files(const std::vector<std::string>& files);
+
+// The local snapshot directory of `ref`. In the hub cache (cache_dir()) when
+// complete (config.json, tokenizer.json and every weight file): the snapshot
+// the revision names (refs/<revision>, or the commit itself), else the newest
+// one. Otherwise, unless `offline`, the repository's listing at the revision
+// (no file yet), the disk check (the bytes of source_files() not in the
+// cache's blobs against the free space of the cache's disk, refused with
+// both numbers before anything is written; ESPETERO_HUB_DISK_FREE, in
+// bytes, stands in for the free space in tests), the files and sizes
+// printed on stderr, then the download (download.h). Throws Error.
+std::string resolve_source(const SourceRef& ref, bool offline);
+
 // The supported models on this Mac, for `espetero list`: the newest
 // complete snapshot of each repository in the hub cache `cache` (MLX, or
 // each GGUF model in it, named ORG/NAME:QUANT) and the MLX directories and

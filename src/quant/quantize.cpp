@@ -32,6 +32,7 @@
 #include "encode.h"
 #include "vq.h"
 #include "st.h"
+#include "../server/hub.h"
 
 namespace espetero::quant {
 
@@ -842,15 +843,19 @@ void mkdirs(const std::string& d) {
 }
 
 const char* kUsage =
-    "usage: espetero quantize --model HF_DIR --out DIR [--preset NAME | --fmt RULES]\n"
+    "usage: espetero quantize --model HF_DIR|ORG/NAME[@REV] --out DIR [--preset NAME | --fmt RULES]\n"
     "         [--calib FILE | --calib none] [--calib-data file:PATH[+...]] [--calib-tokens N] [--ctx N]\n"
     "         [--calib-out FILE] [--calib-only] [--calib-experts f16|q8] [--calib-expert-weight count|router] [--calib-layers A:B]\n"
     "         [--hessian-max N] [--hessian-pack N] [--no-mtp] [--shard-gb G] [--tiles]\n"
-    "         [--calib-model DIR] [--keep-experts FILE] [--expert-split H|FILE] [--ple-bits 4|8] [--base DIR]\n"
+    "         [--calib-model DIR|ORG/NAME[@REV]] [--keep-experts FILE] [--expert-split H|FILE] [--ple-bits 4|8] [--base DIR]\n"
     "       espetero quantize --preset NAME --print-rules [--model HF_DIR | --layers N]\n"
     "\n"
     "A Hugging Face BF16 checkpoint (Qwen3.5 / Qwen3.6, dense Gemma 4, Qwen4-Exp) to an EQ checkpoint;\n"
     "Qwen4-Exp (Qwen3.8-Flash-Next) also from an MLX checkpoint (its affine matrices dequantized).\n"
+    "  --model    the checkpoint's directory, or its Hugging Face repo id ORG/NAME with an optional\n"
+    "             @REVISION (branch, tag or commit): the snapshot in the hub cache (HF_HUB_CACHE), else\n"
+    "             its *.safetensors, *.json and tokenizer files downloaded there first, after checking\n"
+    "             they fit on the cache's disk (HF_HUB_OFFLINE=1: the cache only); --calib-model the same\n"
     "  --preset   eq4 eq5 eq6 eq4x eq5x eq4d eq5d eq4f eq4s eq6h eq5dh eq4dh, a 4-bit one + c\n"
     "             (EQ4 experts with codebooks: eq4dhc ...), eq4dhb (default eq4);\n"
     "             EQ3 codebook experts (MoE only): eq3h eq3dh eq3dx eq3dhb;\n"
@@ -904,6 +909,20 @@ const char* kUsage =
     "             BF16 source gives its routed experts only (e.g. --fmt '*switch_mlp*=eql:4:16:cb+imat'\n"
     "             --base <the tools/lingsante_convert.py file> --calib-model <the same file>)\n";
 
+// --model / --calib-model: a local directory as given, or a Hugging Face repo
+// id ORG/NAME[@REVISION] resolved to its snapshot in the hub cache (downloaded
+// there after the disk check when it is not complete; hub::resolve_source).
+std::string source_dir(const std::string& m, const char* opt) {
+  hub::SourceRef ref;
+  if (!hub::parse_source(m, ref)) return m;
+  try {
+    return hub::resolve_source(ref, hub::offline_env());
+  } catch (const hub::Error& e) {
+    fail(std::string(opt) + " " + m + ": " + e.what());
+  }
+  return m;
+}
+
 struct Args {
   std::map<std::string, std::string> kv;
   std::set<std::string> flags;
@@ -951,6 +970,12 @@ int cmd_quantize(int argc, char** argv) {
   while (model.size() > 1 && model.back() == '/') model.pop_back();
   std::string out = a.get("out");
   while (out.size() > 1 && out.back() == '/') out.pop_back();
+  {
+    hub::SourceRef sr;
+    if (hub::parse_source(model, sr) && out.empty() && !a.has("calib-out") && !a.has("calib"))
+      fail("quantize: --calib-only with a repo id needs --calib-out FILE (the default is next to the model, in the hub cache)");
+  }
+  model = source_dir(model, "--model");
   const std::string pname = a.get("preset", "eq4");
   if (!a.has("fmt") && !known_preset(pname)) fail("unknown preset " + pname);
   const std::string rules_spec = a.has("fmt")              ? a.get("fmt")
@@ -970,6 +995,7 @@ int cmd_quantize(int argc, char** argv) {
     CaptureOptions co;
     co.model = a.get("calib-model", model);  // (another checkpoint of the model: its forward, its taps)
     while (co.model.size() > 1 && co.model.back() == '/') co.model.pop_back();
+    if (a.has("calib-model")) co.model = source_dir(co.model, "--calib-model");
     co.data = a.get("calib-data", "file:~/.cache/mlx-lm/calibration_v5.txt");
     co.out = calib;
     co.ctx = std::stoi(a.get("ctx", "2048"));
