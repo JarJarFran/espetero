@@ -320,3 +320,7 @@ $(BUILD)/logits_dump: tests/logits_dump.mm $(BUILD)/model.o $(BUILD)/json.o $(VI
 # DeepSeek-V4.1 development driver (tests/dsv4_run.mm).
 $(BUILD)/dsv4_run: tests/dsv4_run.mm $(BUILD)/model.o $(BUILD)/json.o $(VISION_OBJS)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
+# Benchmark B driver (Engram read-ahead, tests/dsv4_engram_bench.mm).
+$(BUILD)/dsv4_engram_bench: tests/dsv4_engram_bench.mm $(BUILD)/model.o $(BUILD)/json.o $(VISION_OBJS)
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@

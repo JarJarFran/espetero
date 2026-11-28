@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <thread>
+#include <unordered_set>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 
@@ -156,6 +157,7 @@ class Dsv4Model final : public NativeModel {
   }
 
   ~Dsv4Model() override {
+    if (eng_pf_th_.joinable()) eng_pf_th_.join();
     if (st_th_.joinable()) {
       {
         std::lock_guard<std::mutex> lk(st_mu_);
@@ -378,6 +380,11 @@ class Dsv4Model final : public NativeModel {
         std::vector<Seq*> ss;
         std::vector<int32_t> tk;
         for (size_t t : dr) ss.push_back(&seq(first[t].parent)), tk.push_back(cur[t]);
+        if (eng_prefetch_on()) {  // the verify pass's first rows (the sampled tokens) read ahead during the draft pass
+          std::vector<EngPf> pf;
+          for (size_t i = 0; i < dr.size(); ++i) pf.push_back(EngPf{ss[i]->hist, {tk[i]}, int64_t(ss[i]->len)});
+          engram_prefetch(pf);
+        }
         std::vector<std::array<float, 8>> cf;
         const auto td = Clock::now();
         const std::vector<std::array<int32_t, 8>> got = draft(ss, tk, &cf);
@@ -614,6 +621,23 @@ class Dsv4Model final : public NativeModel {
     o.set("expert_read_ms", xc_.read_ms);
     o.set("expert_read_gb", xc_.read_gb);
     o.set("engram_read_ms", eng_read_ms_);
+    // Engram by pass kind (prefill: > kDriveRows rows; decode: the rest): passes, unique rows read,
+    // the gather's read time and the host's wait for it (the part on the critical path)
+    o.set("engram_passes_prefill", int64_t(eng_cls_passes_[0]));
+    o.set("engram_passes_decode", int64_t(eng_cls_passes_[1]));
+    o.set("engram_rows_prefill", int64_t(eng_cls_rows_[0]));
+    o.set("engram_rows_decode", int64_t(eng_cls_rows_[1]));
+    o.set("engram_read_prefill_ms", eng_cls_read_ms_[0]);
+    o.set("engram_read_decode_ms", eng_cls_read_ms_[1]);
+    o.set("engram_wait_prefill_ms", eng_wait_ms_[0]);
+    o.set("engram_wait_decode_ms", eng_wait_ms_[1]);
+    // the read-ahead (ESPETERO_DS4_ENGRAM_PREFETCH=1): rows issued = used + wasted + pending
+    o.set("engram_pf_issued", int64_t(eng_pf_issued_));
+    o.set("engram_pf_used", int64_t(eng_pf_used_));
+    o.set("engram_pf_wasted", int64_t(eng_pf_wasted_));
+    o.set("engram_pf_pending", int64_t(eng_pf_set_.size()));
+    o.set("engram_pf_read_ms", double(eng_pf_read_us_.load()) / 1e3);
+    o.set("engram_pf_wait_ms", eng_pf_wait_ms_);
     o.set("gpu_ms", gpu_ms_);
     o.set("wait_ms", wait_ms_);    // host time waiting for command buffers (GPU time + launch + wake-up)
     o.set("wake_ms", wake_ms_);    // from each command buffer's end to the host noticing
@@ -646,6 +670,12 @@ class Dsv4Model final : public NativeModel {
       xc_.hits = xc_.misses = 0;
       xc_.read_ms = xc_.read_gb = eng_read_ms_ = gpu_ms_ = wait_ms_ = wake_ms_ = fwd_ms_ = pf_wait_ms_ = drive_gap_ms_ = 0;
       pf_issued_ = pf_used_ = pf_wasted_ = 0;
+      eng_pf_join();  // a read-ahead in flight: its rows dropped from the counts
+      eng_pf_set_.clear();
+      eng_pf_issued_ = eng_pf_used_ = eng_pf_wasted_ = 0;
+      eng_pf_read_us_ = 0;
+      eng_pf_wait_ms_ = 0;
+      for (int k = 0; k < 2; ++k) eng_wait_ms_[k] = eng_cls_read_ms_[k] = 0, eng_cls_rows_[k] = eng_cls_passes_[k] = 0;
       flushes_ = 0;
       spec_rounds_ = spec_drafts_ = spec_accepted_ = 0;
       prof_.clear();
@@ -1713,56 +1743,148 @@ class Dsv4Model final : public NativeModel {
   }
 
   // ---------------------------------------------------------------- engram (host)
-  // The pass's Engram rows as stored (fp8 codes, then e8m0 scales), read from
-  // the SSD into ERAW_[g] ([T][cols][hd + hd / 32] bytes); the GPU dequantizes them.
-  void engram_gather(const Seq& s, const int32_t* toks, int T, int row0, const uint8_t* dead) {
-    const auto t0 = Clock::now();
-    const int nb = eng_.max_n - 1;
-    const int ncol = nb * eng_.heads, hd = c_.eng_hd, rb = hd + hd / 32;
-    // compressed ids, -1 for tokens inside an image span (an n-gram never reaches across one)
-    std::vector<int64_t> cid;
-    for (int32_t t : s.hist) cid.push_back(t >= 0 && t < eng_.vocab ? int64_t(eng_.map[size_t(t)]) : -1);
+  // The table rows of Engram layer g for T tokens after `hist` (the last max_n - 1 ids before
+  // position len), [T][ncol]; dead[i] (optional): row i is inside an image span (no n-gram reaches across one).
+  void engram_ids(const std::vector<int32_t>& hist, int64_t len, const int32_t* toks, int T, const uint8_t* dead, int g,
+                  int64_t* rows) const {
+    const int ncol = (eng_.max_n - 1) * eng_.heads;
+    std::vector<int64_t> cid;  // compressed ids, -1 inside an image span
+    for (int32_t t : hist) cid.push_back(t >= 0 && t < eng_.vocab ? int64_t(eng_.map[size_t(t)]) : -1);
     const int h0 = int(cid.size());
     for (int i = 0; i < T; ++i)
-      cid.push_back(!dead[i] && toks[i] >= 0 && toks[i] < eng_.vocab ? int64_t(eng_.map[size_t(toks[i])]) : -1);
-    for (int g = 0; g < int(c_.engram_layers.size()); ++g) {
-      const LayerW* lw = nullptr;
-      for (const LayerW& w : L_)
-        if (w.eg == g) lw = &w;
-      if (!lw) continue;
-      std::vector<int64_t> rows(size_t(T) * size_t(ncol));
-      for (int i = 0; i < T; ++i) {
-        const int64_t p = int64_t(s.len) + i;
-        int64_t tk[8];
-        bool blocked = false;
-        for (int sh = 0; sh < eng_.max_n; ++sh) {
-          const int ci = h0 + i - sh;
-          blocked = blocked || p - sh < 0 || ci < 0 || cid[size_t(ci)] < 0;
-          tk[sh] = blocked ? int64_t(eng_.pad) : cid[size_t(ci)];
-        }
-        engram_rows(eng_, g, tk, rows.data() + size_t(i) * size_t(ncol));
+      cid.push_back(!(dead && dead[i]) && toks[i] >= 0 && toks[i] < eng_.vocab ? int64_t(eng_.map[size_t(toks[i])]) : -1);
+    for (int i = 0; i < T; ++i) {
+      const int64_t p = len + i;
+      int64_t tk[8];
+      bool blocked = false;
+      for (int sh = 0; sh < eng_.max_n; ++sh) {
+        const int ci = h0 + i - sh;
+        blocked = blocked || p - sh < 0 || ci < 0 || cid[size_t(ci)] < 0;
+        tk[sh] = blocked ? int64_t(eng_.pad) : cid[size_t(ci)];
       }
-      std::unordered_map<int64_t, int> uniq;
-      std::vector<int64_t> order;
-      for (int64_t r : rows)
-        if (uniq.try_emplace(r, int(order.size())).second) order.push_back(r);
-      std::vector<uint8_t> vals(order.size() * size_t(rb));
-      const ETable& Tb = lw->tab;
-      const int fd = ck_.fds[size_t(Tb.file)];
-      std::atomic<bool> ok{true};
-      parallel_for(order.size(), [&](size_t k) {
-        const int64_t r = order[k];
-        uint8_t* o = vals.data() + k * size_t(rb);
-        if (r < 0 || r >= Tb.rows || !pread_all(fd, o, size_t(hd), size_t(Tb.w + uint64_t(r) * uint64_t(hd))) ||
-            !pread_all(fd, o + hd, size_t(hd / 32), size_t(Tb.s + uint64_t(r) * uint64_t(hd / 32))))
-          ok = false;
-      });
-      if (!ok) fail("deepseek_v41: Engram table read failed (row out of range or I/O error)");
-      uint8_t* dst = static_cast<uint8_t*>([ERAW_[g] contents]) + size_t(row0) * size_t(ncol) * size_t(rb);
-      for (size_t i = 0; i < rows.size(); ++i)
-        std::memcpy(dst + i * size_t(rb), vals.data() + size_t(uniq[rows[i]]) * size_t(rb), size_t(rb));
+      engram_rows(eng_, g, tk, rows + size_t(i) * size_t(ncol));
     }
-    eng_read_ms_ += ms_since(t0);
+  }
+  const LayerW* engram_layer(int g) const {
+    for (const LayerW& w : L_)
+      if (w.eg == g) return &w;
+    return nullptr;
+  }
+  static uint64_t eng_key(int g, int64_t r) { return (uint64_t(g) << 48) ^ uint64_t(r); }
+
+  // The pass's Engram rows of layer g as stored (fp8 codes, then e8m0 scales), read from
+  // the SSD into ERAW_[g] ([T][cols][hd + hd / 32] bytes); the GPU dequantizes them.
+  void engram_gather(const Seq& s, const int32_t* toks, int T, int row0, const uint8_t* dead, int g) {
+    const auto t0 = Clock::now();
+    const int ncol = (eng_.max_n - 1) * eng_.heads, hd = c_.eng_hd, rb = hd + hd / 32;
+    const LayerW* lw = engram_layer(g);
+    if (!lw) return;
+    std::vector<int64_t> rows(size_t(T) * size_t(ncol));
+    engram_ids(s.hist, s.len, toks, T, dead, g, rows.data());
+    std::unordered_map<int64_t, int> uniq;
+    std::vector<int64_t> order;
+    for (int64_t r : rows)
+      if (uniq.try_emplace(r, int(order.size())).second) order.push_back(r);
+    if (!eng_pf_set_.empty())  // rows the prefetch read ahead (now in the page cache)
+      for (int64_t r : order) eng_pf_used_ += eng_pf_set_.erase(eng_key(g, r));
+    std::vector<uint8_t> vals(order.size() * size_t(rb));
+    const ETable& Tb = lw->tab;
+    const int fd = eng_fd(Tb.file);
+    std::atomic<bool> ok{true};
+    parallel_for(order.size(), [&](size_t k) {
+      const int64_t r = order[k];
+      uint8_t* o = vals.data() + k * size_t(rb);
+      if (r < 0 || r >= Tb.rows || !pread_all(fd, o, size_t(hd), size_t(Tb.w + uint64_t(r) * uint64_t(hd))) ||
+          !pread_all(fd, o + hd, size_t(hd / 32), size_t(Tb.s + uint64_t(r) * uint64_t(hd / 32))))
+        ok = false;
+    });
+    if (!ok) fail("deepseek_v41: Engram table read failed (row out of range or I/O error)");
+    uint8_t* dst = static_cast<uint8_t*>([ERAW_[g] contents]) + size_t(row0) * size_t(ncol) * size_t(rb);
+    for (size_t i = 0; i < rows.size(); ++i)
+      std::memcpy(dst + i * size_t(rb), vals.data() + size_t(uniq[rows[i]]) * size_t(rb), size_t(rb));
+    const double ms = ms_since(t0);
+    eng_read_ms_ += ms;
+    eng_cls_read_ms_[eng_cls_] += ms;
+    eng_cls_rows_[eng_cls_] += order.size();
+  }
+
+  // ---- Engram prefetch (ESPETERO_DS4_ENGRAM_PREFETCH=1, off by default). The rows depend only on the
+  // token ids, so (1) in a pass each Engram layer waits only for its own rows: layer 14's are read
+  // while the GPU runs layers 1-13 (off: both layers' rows before layer 1); (2) rows known before
+  // their pass are read ahead into the page cache by a thread (eng_pf_th_): the DSpark verify
+  // pass's first row (the sampled token) during the draft pass, a chunked prompt's next pass during
+  // the current one. The pass still reads every row itself (pread, now a page-cache hit), so its
+  // bytes are the synchronous path's.
+  // ESPETERO_DS4_ENGRAM_NC=1 (off by default; benchmarks): Engram rows read through the F_NOCACHE descriptors,
+  // the gather's and the read-ahead's, so they come from the SSD in every pass and every process.
+  int eng_fd(int file) const {
+    static const bool nc = std::getenv("ESPETERO_DS4_ENGRAM_NC") && std::atoi(std::getenv("ESPETERO_DS4_ENGRAM_NC")) != 0;
+    return nc && ck_.fds_nc[size_t(file)] >= 0 ? ck_.fds_nc[size_t(file)] : ck_.fds[size_t(file)];
+  }
+  static bool eng_prefetch_on() {
+    static const bool v = std::getenv("ESPETERO_DS4_ENGRAM_PREFETCH") && std::atoi(std::getenv("ESPETERO_DS4_ENGRAM_PREFETCH")) != 0;
+    return v;
+  }
+  struct EngPf {  // tokens whose rows to read ahead: they follow `hist` (the last max_n - 1 ids before position len)
+    std::vector<int32_t> hist, toks;
+    int64_t len = 0;
+  };
+  std::thread eng_pf_th_;
+  std::unordered_set<uint64_t> eng_pf_set_;  // keys read ahead, not yet used by a pass
+  uint64_t eng_pf_issued_ = 0, eng_pf_used_ = 0, eng_pf_wasted_ = 0;
+  std::atomic<uint64_t> eng_pf_read_us_{0};  // the read-ahead thread's time
+  double eng_pf_wait_ms_ = 0;
+  // the host blocked on Engram rows inside passes (the critical path), the gather's read time and
+  // unique rows read, the passes with Engram: [0] prefill (> kDriveRows rows), [1] decode
+  double eng_wait_ms_[2] = {0, 0}, eng_cls_read_ms_[2] = {0, 0};
+  uint64_t eng_cls_rows_[2] = {0, 0}, eng_cls_passes_[2] = {0, 0};
+  int eng_cls_ = 0;
+  EngPf eng_next_;  // run_segments: the next pass's first segment, read ahead during this one
+  void eng_pf_join() {  // the read-ahead thread done (its wait counted)
+    if (!eng_pf_th_.joinable()) return;
+    const auto t0 = Clock::now();
+    eng_pf_th_.join();
+    eng_pf_wait_ms_ += ms_since(t0);
+  }
+  // Read ahead the items' rows; the previous read-ahead's unused rows count as wasted.
+  void engram_prefetch(const std::vector<EngPf>& items) {
+    if (no_engram_ || items.empty()) return;
+    eng_pf_join();
+    eng_pf_wasted_ += eng_pf_set_.size();
+    eng_pf_set_.clear();
+    const int ncol = (eng_.max_n - 1) * eng_.heads;
+    struct Rd {
+      int fd;
+      uint64_t w, s;
+    };
+    std::vector<Rd> rd;
+    std::vector<int64_t> rows;
+    for (int g = 0; g < int(c_.engram_layers.size()); ++g) {
+      const LayerW* lw = engram_layer(g);
+      if (!lw) continue;
+      rows.clear();
+      for (const EngPf& it : items) {
+        const size_t o = rows.size();
+        rows.resize(o + it.toks.size() * size_t(ncol));
+        engram_ids(it.hist, it.len, it.toks.data(), int(it.toks.size()), nullptr, g, rows.data() + o);
+      }
+      const ETable& Tb = lw->tab;
+      const int fd = eng_fd(Tb.file), hd = c_.eng_hd;
+      for (int64_t r : rows)
+        if (r >= 0 && r < Tb.rows && eng_pf_set_.insert(eng_key(g, r)).second)
+          rd.push_back({fd, Tb.w + uint64_t(r) * uint64_t(hd), Tb.s + uint64_t(r) * uint64_t(hd / 32)});
+    }
+    eng_pf_issued_ += rd.size();
+    const int hd = c_.eng_hd;
+    eng_pf_th_ = std::thread([this, rd = std::move(rd), hd] {
+      const auto t0 = Clock::now();
+      parallel_for(rd.size(), [&](size_t k) {
+        uint8_t b[512];  // the bytes are dropped: the read only brings the pages in
+        (void)pread_all(rd[k].fd, b, std::min(size_t(hd), sizeof b), size_t(rd[k].w));
+        (void)pread_all(rd[k].fd, b, std::min(size_t(hd / 32), sizeof b), size_t(rd[k].s));
+      });
+      eng_pf_read_us_ += uint64_t(ms_since(t0) * 1e3);
+    });
   }
 
   // ---------------------------------------------------------------- experts (host)
@@ -2195,21 +2317,77 @@ class Dsv4Model final : public NativeModel {
     }
     // The Engram rows (SSD reads, ~1 ms per decoded token) are gathered while the GPU runs the layers before the
     // first Engram layer; the thread is joined before that layer is encoded (ESPETERO_DS4_ENGRAM_BG=0: inline).
+    // ESPETERO_DS4_ENGRAM_PREFETCH=1: each Engram layer waits only for its own rows (see engram_prefetch).
     static const bool eng_bg = !(std::getenv("ESPETERO_DS4_ENGRAM_BG") && std::atoi(std::getenv("ESPETERO_DS4_ENGRAM_BG")) == 0);
+    const bool eng_per_layer = eng_bg && eng_prefetch_on();
     struct Joiner {  // joined before the Engram layer is encoded, or on any exit from the pass
       std::thread t;
+      std::mutex m;
+      std::condition_variable cv;
+      uint64_t ready = 0;  // bit g: Engram layer g's rows are in ERAW_
+      std::exception_ptr err;
       ~Joiner() { join(); }
       void join() {
         if (t.joinable()) t.join();
       }
     } eng_th;
-    auto eng_join = [&] { eng_th.join(); };
+    const int eng_cls = T <= kDriveRows ? 1 : 0;
+    // wait for Engram layer g's rows (g < 0: all), the time on the critical path counted
+    auto eng_wait = [&](int g) {
+      if (!eng_th.t.joinable()) return;
+      const auto t0 = Clock::now();
+      if (eng_per_layer && g >= 0) {
+        std::unique_lock<std::mutex> lk(eng_th.m);
+        eng_th.cv.wait(lk, [&] { return ((eng_th.ready >> g) & 1) || eng_th.err; });
+      } else {
+        eng_th.join();
+      }
+      eng_wait_ms_[eng_cls] += ms_since(t0);
+      if (eng_th.err) {
+        eng_th.join();
+        std::rethrow_exception(eng_th.err);
+      }
+    };
+    auto eng_join = [&] { eng_wait(-1); };
+    // the chunked prompt's next pass (run_segments): its rows read ahead once this pass's are in
+    std::vector<EngPf> pf_next;
+    if (!draft) {
+      if (eng_prefetch_on() && !eng_next_.toks.empty()) pf_next.push_back(eng_next_);
+      eng_next_ = EngPf{};
+    }
     if (!no_engram_ && !draft) {
-      auto gather = [&, img] {
-        for (Seg& g : segs) engram_gather(*g.s, g.toks, g.n, g.r0, img + g.r0);
+      eng_cls_ = eng_cls;
+      ++eng_cls_passes_[eng_cls];
+      std::vector<int> order;  // the Engram layers in layer order
+      for (const LayerW& w : L_)
+        if (w.eg >= 0) order.push_back(w.eg);
+      auto gather = [&, img, order, pf_next] {
+        eng_pf_join();  // the read-ahead's rows in the page cache before the pass counts them used
+        for (size_t k = 0; k < order.size(); ++k) {
+          for (Seg& g : segs) engram_gather(*g.s, g.toks, g.n, g.r0, img + g.r0, order[k]);
+          if (eng_per_layer) {
+            {
+              std::lock_guard<std::mutex> lk(eng_th.m);
+              eng_th.ready |= uint64_t(1) << order[k];
+            }
+            eng_th.cv.notify_all();
+          }
+        }
+        engram_prefetch(pf_next);
       };
-      if (eng_bg) eng_th.t = std::thread(gather);
-      else gather();
+      if (eng_bg) {
+        eng_th.t = std::thread([&, gather] {
+          try {
+            gather();
+          } catch (...) {
+            std::lock_guard<std::mutex> lk(eng_th.m);
+            eng_th.err = std::current_exception();
+          }
+          eng_th.cv.notify_all();
+        });
+      } else {
+        gather();
+      }
     }
     std::vector<Blk> blks;
     for (int r0 = 0; r0 < T; r0 += P_) {
@@ -2355,7 +2533,7 @@ class Dsv4Model final : public NativeModel {
         Blk& bk = fb[ci];
         const int r0 = bk.r0, M = bk.M;
         if (w.eg >= 0) {
-          if (!drive) eng_join();  // its rows must be in ERAW_ before this command buffer is committed (drive: before its signal)
+          if (!drive) eng_wait(w.eg);  // its rows must be in ERAW_ before this command buffer is committed (drive: before its signal)
           const int ncol = (c.eng_max_n - 1) * c.eng_heads, Ke = w.e_wkv.K;
           struct {
             int rows, ncol, hd;
@@ -2562,7 +2740,7 @@ class Dsv4Model final : public NativeModel {
             int ng = 0;
             moe_experts_plan(w, int(ci), d.fb[ci].r0, d.fb[ci].M, slot_of, nullptr, 0, ng);
           }
-          if (d.l + 1 < int(LW.size()) && LW[size_t(d.l + 1)].eg >= 0) eng_join();  // its rows before that layer runs
+          if (d.l + 1 < int(LW.size()) && LW[size_t(d.l + 1)].eg >= 0) eng_wait(LW[size_t(d.l + 1)].eg);  // its rows before that layer runs
           exp_ev_.signaledValue = d.xsig;
           t_sig = Enc::host_seconds();
         }
@@ -3149,6 +3327,19 @@ class Dsv4Model final : public NativeModel {
         }
         pass.push_back(h);
         rows += m;
+      }
+      if (eng_prefetch_on() && !rest.empty() && rest[0].imgs.empty()) {  // the next pass's first segment, read ahead
+        const Seg& nx = rest[0];
+        EngPf& e = eng_next_;
+        e.hist = nx.s->hist, e.len = nx.s->len;
+        for (const Seg& h : pass)
+          if (h.s == nx.s) {  // its head is in this pass: the history and length after it
+            for (int i = 0; i < h.n; ++i) e.hist.push_back(h.toks[i]);
+            e.len += h.n;
+          }
+        const size_t keep = size_t(std::max(0, eng_.max_n - 1));
+        if (e.hist.size() > keep) e.hist.erase(e.hist.begin(), e.hist.end() - long(keep));
+        e.toks.assign(nx.toks, nx.toks + std::min(nx.n, T_));
       }
       forward(pass);
       todo = std::move(rest);
