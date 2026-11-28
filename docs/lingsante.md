@@ -1,7 +1,12 @@
 # LingSante-3.1-air-VL (`bailing_moe_v3_vl`) — port design
 
-Branch `arch/lingsante`. Status: spec closed, reference written (`tools/lingsante_ref.py`), engine work
-not started. Target v1: Mac Studio M4 Max, MLX affine 4-bit, all weights resident, text + images.
+Status (0.3.0): served by Espetero, text and images, from MLX affine checkpoints, all weights resident (the 6-bit
+file is 96 GB: a 128 GB Mac). Checked against `tools/lingsante_ref.py` (§4): the 6-bit file was accepted on 24 Nov
+2026; of the vision checks (24 Nov), the image prompt, the decode after it and the image task pass against the
+BF16 reference, and the tower misses its per-row limit on one massive-activation channel (514, from block 9).
+`espetero quantize` writes EQ files of it (EQ4cb, 26 Nov). Known limit: its
+`<role>` turn headers are not recognised for chat checkpoints yet, so every chat turn reads the whole prompt again.
+The sections below are the port's design, kept as written.
 
 ## 0. Sources and decisions
 The repository's `modeling_bailing_moe_v3_vl.py` (revision 1f398c93) is read as a specification and
