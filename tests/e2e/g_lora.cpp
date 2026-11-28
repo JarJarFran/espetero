@@ -38,7 +38,12 @@ Value lora_of(const std::string& dir) {
 E2E_GROUP("lora", "quantize --model BF16 --lora PEFT on a real adapter: eq_format.lora, captures, EQ vs 16-bit, the hash, refusals") {
   Results res;
   const std::string out = out_dir(args), T = tmp_dir(args), B = bin(args), m = args.need("model");
-  const std::string AD = args.get("adapter", hf_snapshot(hf_cache(), "stratosphere/qwen3.5-0.8b-slips-immune-summarization"));
+  // the real Unsloth adapter (r 64, rsLoRA): --adapter, else its Hugging Face snapshot's lora_adapter/
+  std::string AD = args.get("adapter", "");
+  if (AD.empty()) {
+    AD = hf_snapshot(hf_cache(), "stratosphere/qwen3.5-0.8b-slips-immune-summarization");
+    if (!AD.empty() && exists(AD + "/lora_adapter/adapter_model.safetensors")) AD += "/lora_adapter";
+  }
   const bool light = args.has("light");
   if (!res.check("the adapter is here (--adapter DIR)", !AD.empty() && exists(AD + "/adapter_model.safetensors"), AD)) return res.finish(out);
   const std::vector<std::string> P{"--preset", "eqd4m"};
