@@ -213,6 +213,9 @@ $(BUILD)/json_test: tests/json_test.cpp $(BUILD)/json.o
 $(BUILD)/tmpl_test: tests/tmpl_test.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+$(BUILD)/continue_test: tests/continue_test.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TMPL_SRC)) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 $(BUILD)/http_test: tests/http_test.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(HTTP_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
@@ -266,13 +269,14 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 .PHONY: test
-test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
+test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/continue_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
       $(BUILD)/llama_compat_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
+	$(BUILD)/continue_test tests/ref/tmpl_fixtures
 	$(BUILD)/http_test
 	$(BUILD)/vision_limits_test
 	$(BUILD)/hub_test

@@ -313,8 +313,18 @@ json::Value anthropic_to_chat(const json::Value& b, const FileReader& files) {
       msgs.push_back(std::move(o));
     }
   }
+  // A final assistant message is a prefill (Anthropic's API): the reply continues it.
+  // (Only text: a final turn with tool_use blocks or no text renders a new turn, as before.)
+  bool prefill = false;
+  if (msgs.size()) {
+    const json::Value& m = msgs[msgs.size() - 1];
+    const json::Value* c = m.get("content");
+    prefill = m.get_string("role", "") == "assistant" && !m.get("tool_calls") && c &&
+              ((c->is_string() && !c->as_string().empty()) || (c->is_array() && c->size()));
+  }
   json::Value out = obj();
   out.set("messages", std::move(msgs));
+  if (prefill) out.set("continue_final_message", true);
   copy_sampling(b, out);
   if (const json::Value* v = b.get("max_tokens")) out.set("max_tokens", *v);
   if (const json::Value* v = b.get("stop_sequences"); v && v->is_array()) out.set("stop", *v);

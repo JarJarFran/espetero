@@ -86,4 +86,25 @@ std::string apply_chat_template(const Template& tmpl, const json::Value& message
   return out;
 }
 
+bool cut_after_final_content(std::string& text, const std::string& content,
+                             std::vector<std::pair<size_t, size_t>>* data) {
+  std::string c = content;
+  size_t at = c.empty() ? std::string::npos : text.rfind(c);
+  if (at == std::string::npos) {  // a template that trims the content: its text without the trailing whitespace
+    while (!c.empty() && (c.back() == ' ' || c.back() == '\n' || c.back() == '\t' || c.back() == '\r')) c.pop_back();
+    if (c.empty()) return false;
+    at = text.rfind(c);
+    if (at == std::string::npos) return false;
+  }
+  const size_t cut = at + c.size();
+  text.resize(cut);
+  if (data) {
+    std::vector<std::pair<size_t, size_t>> kept;
+    for (const auto& [b, e] : *data)
+      if (b < cut) kept.emplace_back(b, std::min(e, cut));
+    *data = std::move(kept);
+  }
+  return true;
+}
+
 }  // namespace espetero::tmpl

@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Francisco José García Barbero
+
+// continue_final_message: tmpl::cut_after_final_content over the Qwen3.5 and
+// Gemma 4 chat templates (tests/ref/tmpl_fixtures). The cut prompt must be the
+// conversation up to the final assistant turn's header, as a generation
+// prompt renders it, followed by that turn's content; the turn's closing goes
+// and the plain (request text) ranges end at the cut.
+//   continue_test tests/ref/tmpl_fixtures
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "../src/tmpl/tmpl.h"
+
+using namespace espetero;
+
+static int fails = 0;
+static void check(bool ok, const std::string& what) {
+  if (!ok) {
+    ++fails;
+    std::fprintf(stderr, "FAIL %s\n", what.c_str());
+  }
+}
+
+static std::string read_file(const std::string& p) {
+  std::ifstream f(p, std::ios::binary);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+static json::Value msg(const std::string& role, const std::string& content) {
+  json::Value m = json::Value::object();
+  m.set("role", role);
+  m.set("content", content);
+  return m;
+}
+
+static std::string show(const std::string& s) {
+  std::string o;
+  for (char c : s) o += c == '\n' ? std::string("\\n") : std::string(1, c);
+  return o;
+}
+
+// The conversation [user, assistant `partial`] cut after `partial` equals the
+// generation prompt of [user] (whose header the template writes the same way)
+// followed by `partial`; `head` (when given) replaces that generation prompt:
+// Gemma 4 without thinking opens an empty thought channel in its generation
+// prompt that its rendered model turns leave out, and the cut keeps what the
+// template rendered.
+static void case_template(const std::string& dir, const std::string& file, const json::Value& kwargs,
+                          const json::Value& special, const std::string& label, const std::string& head = "") {
+  auto t = tmpl::Template::parse(read_file(dir + "/" + file));
+  const std::string partial = "The answer is";
+  json::Value one = json::Value::array();
+  one.push_back(msg("user", "What is 2+2?"));
+  json::Value two = one;
+  two.push_back(msg("assistant", partial));
+  const json::Value tools;
+  const std::string gen = head.empty() ? tmpl::apply_chat_template(*t, one, tools, true, kwargs, special) : head;
+  std::vector<std::pair<size_t, size_t>> plain;
+  std::string text = tmpl::apply_chat_template(*t, two, tools, false, kwargs, special, tmpl::RenderOptions(), &plain);
+  const std::string closed = text;
+  check(tmpl::cut_after_final_content(text, partial, &plain), label + ": content found");
+  check(text.size() < closed.size(), label + ": the turn's closing is cut");
+  check(text == gen + partial, label + ": cut == generation prompt + content\n  got  " + show(text) + "\n  want " +
+                                   show(gen + partial));
+  check(!plain.empty() && plain.back().second == text.size() && text.substr(plain.back().first) == partial,
+        label + ": the last plain range is the content, ending at the cut");
+  for (const auto& [b, e] : plain) check(b < e && e <= text.size(), label + ": plain ranges inside the cut text");
+  // Trailing whitespace the template trims: the cut goes after the text without it.
+  json::Value ws = one;
+  ws.push_back(msg("assistant", partial + "\n\n"));
+  std::string t2 = tmpl::apply_chat_template(*t, ws, tools, false, kwargs, special);
+  check(tmpl::cut_after_final_content(t2, partial + "\n\n"), label + ": content with trailing whitespace");
+  check(t2.size() >= gen.size() + partial.size() && t2.compare(0, gen.size(), gen) == 0,
+        label + ": trailing whitespace case keeps the header");
+}
+
+int main(int argc, char** argv) {
+  const std::string dir = argc > 1 ? argv[1] : "tests/ref/tmpl_fixtures";
+  json::Value none = json::Value::object();
+  json::Value nothink = json::Value::object();
+  nothink.set("enable_thinking", false);
+  json::Value think = json::Value::object();
+  think.set("enable_thinking", true);
+  json::Value gemma_special = json::Value::object();
+  gemma_special.set("bos_token", std::string("<bos>"));
+  gemma_special.set("eos_token", std::string("<eos>"));
+  case_template(dir, "mlx-community__Qwen3.5-2B-4bit.jinja", nothink, json::Value(), "qwen3.5 no thinking");
+  case_template(dir, "mlx-community__gemma-4-31b-it-4bit.jinja", none, gemma_special, "gemma4",
+                "<bos><|turn>user\nWhat is 2+2?<turn|>\n<|turn>model\n");
+  case_template(dir, "mlx-community__gemma-4-31b-it-4bit.jinja", think, gemma_special, "gemma4 thinking");
+  // Qwen3.5 with thinking: the final turn after the last query keeps the
+  // template's empty thinking block before the content; the generation
+  // prompt opens it instead, so the cut text is the prompt's header, the
+  // closed empty block and the content.
+  {
+    auto t = tmpl::Template::parse(read_file(dir + "/mlx-community__Qwen3.5-2B-4bit.jinja"));
+    json::Value two = json::Value::array();
+    two.push_back(msg("user", "What is 2+2?"));
+    two.push_back(msg("assistant", "The answer is"));
+    std::string text = tmpl::apply_chat_template(*t, two, json::Value(), false, think, json::Value());
+    check(tmpl::cut_after_final_content(text, "The answer is"), "qwen3.5 thinking: content found");
+    const std::string want = "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe answer is";
+    check(text == want, "qwen3.5 thinking: got " + show(text));
+  }
+  // Not found / empty: nothing changes.
+  {
+    std::string text = "<|im_start|>assistant\nHello<|im_end|>\n";
+    const std::string before = text;
+    std::vector<std::pair<size_t, size_t>> plain{{22, 27}};
+    check(!tmpl::cut_after_final_content(text, "Bye", &plain) && text == before && plain.size() == 1,
+          "missing content leaves the text");
+    check(!tmpl::cut_after_final_content(text, "", &plain) && text == before, "empty content leaves the text");
+    check(!tmpl::cut_after_final_content(text, "  \n", &plain) && text == before, "whitespace content leaves the text");
+    // The last occurrence: a content that also appears earlier.
+    std::string rep = "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\nHello<|im_end|>\n";
+    check(tmpl::cut_after_final_content(rep, "Hello") && rep == "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\nHello",
+          "the cut follows the last occurrence");
+  }
+  if (fails) {
+    std::fprintf(stderr, "continue_test: %d failures\n", fails);
+    return 1;
+  }
+  std::printf("continue_test: all passed\n");
+  return 0;
+}

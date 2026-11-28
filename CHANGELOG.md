@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- `/v1/chat/completions` takes `continue_final_message: true` (vLLM and
+  llama.cpp semantics; `add_generation_prompt: false` with a final assistant
+  message asks the same): the final assistant message is left open and the
+  reply continues it, holding only the continuation. `/v1/messages` treats a
+  final `assistant` message as a prefill and continues it (Anthropic
+  semantics). The prompt is the template's rendering cut right after that
+  message's text; a continued turn's reply is not saved as a reply
+  checkpoint. Unsloth Studio's resume of a cut reply now continues it.
+  Refusals (400) and details in docs/configuration.md.
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.
