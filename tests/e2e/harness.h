@@ -801,7 +801,11 @@ inline std::string out_dir(const Args& a) {
   return o;
 }
 
-inline std::string bin(const Args& a) { return a.get("bin", "build/espetero"); }
+inline std::string bin(const Args& a) {  // absolute: commands may run in another directory
+  const std::string b = a.get("bin", "build/espetero");
+  char rp[PATH_MAX];
+  return ::realpath(b.c_str(), rp) ? std::string(rp) : b;
+}
 
 // Where big files go (checkpoints, captures): --tmp, else $E2E_TMP/GROUP-PID, else $TMPDIR/espetero-e2e-GROUP-PID.
 inline std::string tmp_dir(const Args& a) {
