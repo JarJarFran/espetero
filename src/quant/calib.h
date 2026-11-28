@@ -65,6 +65,8 @@ struct CaptureOptions {
   // (the normalized top-k probability the combine applies; MoEQuant's gate-weighted Hessians) and
   // normalized by the weight sum, instead of every pair counting once (--calib-expert-weight router).
   bool expert_route_weight = false;
+  // A LoRA adapter directory merged into the forward's weights at load (LoadOptions::lora), "" = none.
+  std::string lora;
 };
 void capture(const CaptureOptions& o);
 

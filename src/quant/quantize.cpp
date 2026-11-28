@@ -484,7 +484,8 @@ void prefetch_sequential(const uint8_t* p, size_t n) {
 }
 
 struct HfSrc : QSource {
-  explicit HfSrc(const std::string& dir) : s(dir) {}
+  // `lora`: a PEFT LoRA adapter merged into the matrices it names (lora.h): f32() gives W + scale B A.
+  explicit HfSrc(const std::string& dir, const std::string& lora = "") : s(dir, lora) {}
   HFSource s;
   const json::Value& config() const override { return s.config(); }
   std::vector<std::string> names() const override { return s.names(); }
@@ -852,6 +853,7 @@ const char* kUsage =
     "         [--calib-out FILE] [--calib-only] [--calib-experts f16|q8] [--calib-expert-weight count|router] [--calib-layers A:B]\n"
     "         [--hessian-max N] [--hessian-pack N] [--no-mtp] [--shard-gb G] [--tiles]\n"
     "         [--calib-model DIR|ORG/NAME[@REV]] [--keep-experts FILE] [--expert-split H|FILE] [--ple-bits 4|8] [--base DIR]\n"
+    "         [--lora ADAPTER_DIR]\n"
     "       espetero quantize --preset NAME --print-rules [--model HF_DIR | --layers N]\n"
     "       espetero quantize --model HF_DIR [--preset NAME | --fmt RULES] --plan  (the plan only: per rule\n"
     "             matrices, parameters, bits per weight, GB; totals; no calibration, no GPU, no writes)\n"
@@ -916,7 +918,46 @@ const char* kUsage =
     "             from it as stored, with its quantization entries, config.json and small files (the\n"
     "             encoded modules replace its own); required for LingSante (bailing_moe_v3_vl), whose\n"
     "             BF16 source gives its routed experts only (e.g. --fmt '*switch_mlp*=eql:4:16:cb+imat'\n"
-    "             --base <the tools/lingsante_convert.py file> --calib-model <the same file>)\n";
+    "             --base <the tools/lingsante_convert.py file> --calib-model <the same file>)\n"
+    "  --lora DIR a PEFT / Unsloth LoRA adapter (adapter_config.json, adapter_model.safetensors) merged\n"
+    "             into the BF16 source before calibration and encoding (W + alpha / r B A; rsLoRA,\n"
+    "             rank_pattern, alpha_pattern): a fine-tune to an EQ checkpoint in one command\n";
+
+// The adapter's identity for config.json: FNV-1a 64 of adapter_config.json's bytes and of the
+// name, size and bytes of each regular file in the adapter directory (sorted by name), so two
+// checkpoints of one training (same config, same file sizes) get different hashes.
+std::string lora_hash(const std::string& dir) {
+  uint64_t h = 1469598103934665603ull;
+  auto mix = [&](const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  };
+  const std::string cfg = native::read_file(dir + "/adapter_config.json");
+  mix(cfg.data(), cfg.size());
+  std::vector<std::pair<std::string, uint64_t>> files;
+  if (DIR* d = ::opendir(dir.c_str())) {
+    while (dirent* e = ::readdir(d)) {
+      const std::string n = e->d_name;
+      struct stat st{};
+      if (n[0] == '.' || ::stat((dir + "/" + n).c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+      files.emplace_back(n, uint64_t(st.st_size));
+    }
+    ::closedir(d);
+  }
+  std::sort(files.begin(), files.end());
+  std::vector<char> buf(1 << 20);
+  for (const auto& [n, sz] : files) {
+    mix(n.data(), n.size() + 1);
+    mix(&sz, sizeof sz);
+    FILE* f = std::fopen((dir + "/" + n).c_str(), "rb");
+    if (!f) fail("--lora: cannot read " + dir + "/" + n);
+    for (size_t got; (got = std::fread(buf.data(), 1, buf.size(), f)) > 0;) mix(buf.data(), got);
+    std::fclose(f);
+  }
+  char hex[17];
+  std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+  return hex;
+}
 
 // --model / --calib-model: a local directory as given, or a Hugging Face repo
 // id ORG/NAME[@REVISION] resolved to its snapshot in the hub cache (downloaded
@@ -1108,6 +1149,22 @@ int cmd_quantize(int argc, char** argv) {
       std::fprintf(stderr, "[quantize] warning: %s: EQ%d codebooks are for emulation (the KLD harness); Espetero cannot run them\n",
                    r.f.spec.c_str(), r.f.bits);
 
+  // --lora DIR: a LoRA adapter merged into the BF16 source (HfSrc) and into the calibration forward
+  // (load_qwen35), so the statistics and the encoders both see W + scale B A. Refused early: an
+  // adapter lora.h refuses, and every source but a Hugging Face BF16 checkpoint.
+  std::string lora = a.get("lora", "");
+  while (lora.size() > 1 && lora.back() == '/') lora.pop_back();
+  if (a.has("lora")) {
+    if (lora.empty()) fail("--lora: an adapter directory");
+    native::LoraAdapter probe(lora);  // (fails on DoRA, modules_to_save, other peft types, no matrices)
+    if (a.has("base")) fail("--lora: not with --base (the adapter changes the BF16 source's matrices only)");
+    if (json::parse(native::read_file(model + "/config.json")).get_string("model_type", "") == "bailing_moe_v3_vl")
+      fail("--lora: LingSante sources are not supported");
+    native::SafetensorsSource sp(model);
+    if (!HFSource::is_hf_dir(sp)) fail("--lora: " + model + " is not a Hugging Face BF16 checkpoint (an adapter merges into one)");
+    std::fprintf(stderr, "[quantize] --lora %s: %zu adapter matrices merged into the source\n", lora.c_str(), probe.size());
+  }
+
   // Calibration statistics: given, a weighted mix of given ones, none, or captured now.
   // --plan: what the rules make of the source, before any calibration or encoding (no GPU, no writes)
   const bool plan_only = a.has("plan");
@@ -1151,6 +1208,7 @@ int cmd_quantize(int argc, char** argv) {
       co.expert_hessian_max = std::stoi(a.get("expert-hessian-max", fnx ? "0" : std::to_string(co.expert_hessian_max)));
     }
     co.hessian_pack = std::stoi(a.get("hessian-pack", std::to_string(co.hessian_pack)));
+    co.lora = lora;  // the forward of the fine-tune: its activations, its statistics
     capture(co);
   }
   if (a.has("calib-only")) return 0;
@@ -1174,7 +1232,7 @@ int cmd_quantize(int argc, char** argv) {
       native::SafetensorsSource probe(model);
       hf = HFSource::is_hf_dir(probe);
     }
-    if (hf) srcp = std::make_unique<HfSrc>(model);
+    if (hf) srcp = std::make_unique<HfSrc>(model, lora);
     else srcp = std::make_unique<MlxSrc>(model);
   }
   const QSource& src = *srcp;
@@ -1544,6 +1602,12 @@ int cmd_quantize(int argc, char** argv) {
   eqf.set("rules", json::Value(rules_spec));
   if (a.has("enc-opts")) eqf.set("encoder", json::Value(enc_opts_str(enc_opts())));
   if (base) eqf.set("base", json::Value(base_dir));  // the tensors no rule encodes, copied from this file
+  if (!lora.empty()) {  // the LoRA adapter merged into the source (--lora)
+    json::Value lo = json::Value::object();
+    lo.set("path", json::Value(lora));
+    lo.set("hash", json::Value(lora_hash(lora)));
+    eqf.set("lora", std::move(lo));
+  }
   config.set("eq_format", std::move(eqf));
   write_text(out + "/config.json", json::dump(config, pretty));
   const std::string small_from = base ? base_dir : model;

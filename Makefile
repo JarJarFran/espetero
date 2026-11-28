@@ -174,6 +174,10 @@ $(BUILD)/topk_test: tests/topk_test.mm $(BUILD)/model.o $(BUILD)/json.o $(BUILD)
 $(BUILD)/gguf_iq_test: tests/gguf_iq_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# espetero quantize --lora: the encoder's merged rows against W + s B A on a synthetic checkpoint (CPU only)
+$(BUILD)/quant_lora_test: tests/quant_lora_test.cpp $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 # bitsandbytes NF4 matrices against numpy (python3 tests/ref/bnb_nf4_ref.py DIR; CPU only)
 $(BUILD)/bnb_nf4_test: tests/bnb_nf4_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
@@ -289,7 +293,7 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
-      $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test
+      $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test $(BUILD)/quant_lora_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -314,7 +318,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http
 	sh tests/quantize_plan_test.sh $(BUILD)/espetero
 	rm -rf $(BUILD)/calib_mix && mkdir -p $(BUILD)/calib_mix && $(BUILD)/calib_mix_test $(BUILD)/calib_mix && \
 	  python3 tests/ref/calib_mix_check.py $(BUILD)/calib_mix
-
+	$(BUILD)/quant_lora_test
 
 # espetero quantize --plan on a tiny synthetic BF16 checkpoint in a temporary directory (CPU only).
 .PHONY: quantize-plan-test
