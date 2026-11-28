@@ -145,7 +145,9 @@ void sampling_options(const json::Value& body, ChatJob& job, int default_max, co
   // Not implemented yet: refused, never silently ignored.
   if (const json::Value* lb = body.get("logit_bias"); lb && !lb->is_null() && !(lb->is_object() && lb->size() == 0))
     invalid("logit_bias is not supported yet");
-  g.sampling.repetition_penalty = num(body, "repetition_penalty", 1.0, 1e-3, 10);
+  // repeat_penalty: llama.cpp's and Ollama's name for it
+  g.sampling.repetition_penalty =
+      num(body, body.get("repetition_penalty") || !body.get("repeat_penalty") ? "repetition_penalty" : "repeat_penalty", 1.0, 1e-3, 10);
   g.sampling.presence_penalty = num(body, "presence_penalty", 0, -2, 2);
   g.sampling.frequency_penalty = num(body, "frequency_penalty", 0, -2, 2);
   g.sampling.no_repeat_ngram_size = int(num(body, "no_repeat_ngram_size", 0, 0, 1 << 20));

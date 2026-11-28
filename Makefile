@@ -156,6 +156,10 @@ $(BUILD)/topk_test: tests/topk_test.mm $(BUILD)/model.o $(BUILD)/json.o $(BUILD)
 $(BUILD)/gguf_iq_test: tests/gguf_iq_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# bitsandbytes NF4 matrices against numpy (python3 tests/ref/bnb_nf4_ref.py DIR; CPU only)
+$(BUILD)/bnb_nf4_test: tests/bnb_nf4_test.mm $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 # Native GGUF-block GEMVs on the GPU against gguf-py (python3 tests/ref/gguf_iq_ref.py OUT --types ...; a GPU job)
 $(BUILD)/gguf_gemv_test: tests/gguf_gemv_test.mm $(BUILD)/kernels_src.h $(MODEL_HDRS)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/gguf_gemv_test.mm $(FRAMEWORKS) -o $@
@@ -225,6 +229,10 @@ $(BUILD)/api_test: tests/api_test.cpp $(BUILD)/obj/engine/requests.o $(BUILD)/ob
 $(BUILD)/ollama_test: tests/ollama_test.cpp $(BUILD)/obj/server/ollama.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+# llama-server's command line (Unsloth Studio's launches) as espetero serve options.
+$(BUILD)/llama_compat_test: tests/llama_compat_test.cpp $(BUILD)/obj/server/llama_compat_cli.o
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 # The web chat page: its policy, its content, the browser guard.
 $(BUILD)/webui_test: tests/webui_test.cpp $(BUILD)/obj/server/webui.o $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(HTTP_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
@@ -245,7 +253,8 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 .PHONY: test
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
-      $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test
+      $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
+      $(BUILD)/llama_compat_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -255,6 +264,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http
 	$(BUILD)/model_meta_test
 	$(BUILD)/api_test
 	$(BUILD)/ollama_test
+	$(BUILD)/llama_compat_test
 	$(BUILD)/webui_test
 	$(BUILD)/service_test
 	$(BUILD)/grammar_test "" $(BUILD)/grammar_samples.jsonl && python3 tests/ref/grammar_check.py $(BUILD)/grammar_samples.jsonl

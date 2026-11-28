@@ -58,8 +58,12 @@ writes: `$HF_TOKEN_PATH`, else `$HF_HOME/token`, else
 its downloads redirect to, and never printed. `HF_ENDPOINT` names another
 Hub (a mirror). `--offline` (or `HF_HUB_OFFLINE=1`) never downloads. The API
 reports the repo id as the model name (`--name` changes it). GGUF models split
-in parts (`-00001-of-00002.gguf`) are not read yet: merge them with
-llama.cpp's `llama-gguf-split --merge`.
+in parts by gguf-split (`-00001-of-00003.gguf`) are read as they are: a
+`REPO:QUANT` pick fetches every part, `--model` takes the path of any part,
+and `list`, `rm` and the memory check count them together. Unsloth's files
+(split GGUF, `UD-IQ1_S` / `UD-IQ1_M` / `UD-IQ2_XXS`, `*-bnb-4bit`
+checkpoints, LoRA adapters with `--lora DIR`) and Espetero as Unsloth
+Studio's engine: [unsloth.md](unsloth.md).
 
 Before a download and before loading, Espetero checks that the model fits
 this Mac. It adds up what the engine will hold in GPU memory: the

@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Francisco José García Barbero
+
+// llama-server's command line as Espetero takes it (make test): what each
+// option becomes on the espetero serve command line, speculative decoding as
+// llama-server and Unsloth Studio ask for it, the probes that print and exit.
+//
+//   build/llama_compat_test
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "../src/server/llama_compat.h"
+
+using namespace espetero;
+
+namespace {
+
+int checks = 0, failures = 0;
+
+void check(bool ok, const std::string& what) {
+  ++checks;
+  if (!ok) {
+    ++failures;
+    std::fprintf(stderr, "  FAIL: %s\n", what.c_str());
+  }
+}
+
+llama_compat::Translated run(std::vector<std::string> args) {
+  args.insert(args.begin(), "llama-server");
+  std::vector<char*> v;
+  for (std::string& a : args) v.push_back(a.data());
+  v.push_back(nullptr);
+  return llama_compat::translate(int(args.size()), v.data());
+}
+
+std::string joined(const llama_compat::Translated& t) {
+  std::string s;
+  for (const std::string& a : t.argv) s += (s.empty() ? "" : " ") + a;
+  return s;
+}
+
+bool has(const llama_compat::Translated& t, const std::string& what) {
+  return (" " + joined(t) + " ").find(" " + what + " ") != std::string::npos;
+}
+
+}  // namespace
+
+int main() {
+  ::unsetenv("LLAMA_ARG_SPEC_TYPE");
+  {
+    const auto t = run({"-m", "m.gguf", "--port", "8081", "-c", "8192", "--parallel", "1", "-ngl", "99", "--jinja"});
+    check(!t.exit_now, "a plain command line runs");
+    check(has(t, "--model m.gguf") && has(t, "--port 8081") && has(t, "--context 8192") && has(t, "--users 1"),
+          "mapped options: " + joined(t));
+    check(has(t, "--speculation off"), "no --spec-type: no speculative decoding, as llama-server: " + joined(t));
+  }
+  {
+    const auto t = run({"-m", "m.gguf", "-c", "0"});
+    check(!has(t, "--context"), "-c 0 leaves Espetero's default: " + joined(t));
+  }
+  {
+    // Unsloth Studio, MTP on (Qwen's head beside the file): --spec-type draft-mtp --spec-draft-n-max N
+    const auto t = run({"-m", "m.gguf", "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"});
+    check(!has(t, "--speculation"), "draft-mtp: Espetero's MTP drafts: " + joined(t));
+    check(has(t, "--draft 3"), "--spec-draft-n-max becomes --draft: " + joined(t));
+  }
+  {
+    const auto t = run({"-m", "m.gguf", "--spec-type=ngram-mod,draft-mtp"});
+    check(!has(t, "--speculation") && !has(t, "--draft 0"), "a type list with MTP: MTP drafts: " + joined(t));
+  }
+  {
+    const auto t = run({"-m", "m.gguf", "--spec-type", "ngram-simple"});
+    check(!has(t, "--speculation") && has(t, "--draft 0"), "ngram: prompt-lookup drafts only: " + joined(t));
+  }
+  {
+    // Studio under Auto when no MTP head is baked into the file (Unsloth's Qwen GGUFs keep it in MTP/):
+    // llama-server's default drafting, i.e. Espetero's (MTP with the head it finds, while drafts pay)
+    const auto t = run({"-m", "m.gguf", "--spec-default", "--jinja"});
+    check(!has(t, "--speculation") && !has(t, "--draft"), "--spec-default: Espetero's default drafting: " + joined(t));
+  }
+  {
+    const auto t = run({"-m", "m.gguf", "--spec-type", "none"});
+    check(has(t, "--speculation off"), "--spec-type none: off: " + joined(t));
+  }
+  {
+    const auto t = run({"-m", "m.gguf", "-md", "MTP/mtp-Q4_0.gguf"});
+    check(has(t, "--mtp MTP/mtp-Q4_0.gguf") && !has(t, "--speculation"), "-md with an MTP head drafts with it: " + joined(t));
+  }
+  {
+    const auto t = run({"-m", "m.gguf", "-md", "draft-0.5B.gguf"});
+    check(!has(t, "--mtp") && has(t, "--speculation off"), "-md with another draft model: ignored: " + joined(t));
+  }
+  {
+    ::setenv("LLAMA_ARG_SPEC_TYPE", "draft-mtp", 1);
+    const auto t = run({"-m", "m.gguf"});
+    check(!has(t, "--speculation"), "LLAMA_ARG_SPEC_TYPE=draft-mtp: MTP drafts: " + joined(t));
+    const auto u = run({"-m", "m.gguf", "--spec-type", "none"});
+    check(has(u, "--speculation off"), "the command line wins over LLAMA_ARG_SPEC_TYPE: " + joined(u));
+    ::unsetenv("LLAMA_ARG_SPEC_TYPE");
+  }
+  {
+    const auto t = run({"-m", "m.gguf", "--unknown-flag", "7", "--metrics"});
+    check(!t.exit_now && has(t, "--model m.gguf") && !has(t, "7"), "unknown options are ignored with their value: " + joined(t));
+  }
+  {
+    const auto t = run({"--list-devices"});
+    check(t.exit_now && t.code == 0, "--list-devices prints and exits 0");
+    const auto v = run({"--version"});
+    check(v.exit_now && v.code == 0, "--version prints and exits 0");
+    const auto h = run({"--reasoning-budget", "512", "--help"});
+    check(h.exit_now && h.code == 0, "--help after other options prints and exits 0");
+    const auto n = run({"--port", "1"});
+    check(n.exit_now && n.code == 1, "no model: exit 1");
+  }
+  std::printf("llama_compat_test: %d checks, %d failures\n", checks, failures);
+  return failures ? 1 : 0;
+}

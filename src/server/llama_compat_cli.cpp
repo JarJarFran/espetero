@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Francisco José García Barbero
+
+
+// llama-server's command line (llama_compat.h): the options it takes, --help, --version,
+// --list-devices, and translate() to an espetero serve command line. No engine here, so
+// tests/llama_compat_test.cpp links it alone.
+
+#include <sys/sysctl.h>
+
+#include <atomic>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "llama_compat.h"
+#include "version.h"
+
+namespace espetero::llama_compat {
+
+namespace {
+
+std::atomic<bool> g_enabled{false};
+
+// ---------------------------------------------------------------- command line
+// llama-server options and what Espetero does with them. A mapped option
+// becomes the espetero serve option `to` ("" with a value: handled in
+// translate()); the others are accepted and ignored (Espetero sizes
+// offload, batches, threads, the KV cache and flash attention itself).
+struct Opt {
+  std::vector<const char*> names;
+  bool value;      // takes a value
+  const char* to;  // espetero option, "" = special, nullptr = ignored
+};
+
+const std::vector<Opt>& options() {
+  static const std::vector<Opt> v = {
+      // mapped
+      {{"-m", "--model"}, true, "model"},
+      {{"--port"}, true, "port"},
+      {{"--host"}, true, "host"},
+      {{"-c", "--ctx-size"}, true, ""},
+      {{"-np", "--parallel"}, true, "users"},
+      {{"--mmproj"}, true, "mmproj"},
+      {{"--no-mmproj"}, false, ""},
+      {{"-a", "--alias"}, true, "name"},
+      {{"--api-key"}, true, ""},
+      {{"--api-key-file"}, true, ""},
+      {{"-md", "--model-draft"}, true, ""},
+      {{"--draft-max", "--draft", "--draft-n", "--spec-draft-n-max"}, true, "draft"},
+      {{"--spec-type"}, true, ""},
+      {{"--spec-default"}, false, ""},
+      {{"--offline"}, false, "offline"},
+      {{"-v", "--verbose"}, false, "verbose"},
+      {{"--no-webui"}, false, "no-webui"},
+      // accepted, nothing to do
+      {{"-ngl", "--gpu-layers", "--n-gpu-layers"}, true, nullptr},
+      {{"-fa", "--flash-attn"}, true, nullptr},
+      {{"-b", "--batch-size"}, true, nullptr},
+      {{"-ub", "--ubatch-size"}, true, nullptr},
+      {{"-t", "--threads"}, true, nullptr},
+      {{"-tb", "--threads-batch"}, true, nullptr},
+      {{"-ctk", "--cache-type-k"}, true, nullptr},
+      {{"-ctv", "--cache-type-v"}, true, nullptr},
+      {{"--fit"}, true, nullptr},
+      {{"--fit-ctx"}, true, nullptr},
+      {{"--fit-target"}, true, nullptr},
+      {{"--n-cpu-moe", "-ncmoe"}, true, nullptr},
+      {{"-sm", "--split-mode"}, true, nullptr},
+      {{"-ts", "--tensor-split"}, true, nullptr},
+      {{"-mg", "--main-gpu"}, true, nullptr},
+      {{"--ctx-checkpoints", "--swa-checkpoints"}, true, nullptr},
+      {{"--cache-ram", "-cram"}, true, nullptr},
+      {{"--slot-save-path"}, true, nullptr},
+      {{"--chat-template"}, true, nullptr},
+      {{"--chat-template-file"}, true, nullptr},
+      {{"--chat-template-kwargs"}, true, nullptr},
+      {{"--reasoning"}, true, nullptr},
+      {{"--reasoning-format"}, true, nullptr},
+      {{"--reasoning-budget"}, true, nullptr},
+      {{"--reasoning-budget-message"}, true, nullptr},
+      {{"--spec-draft-device", "-devd", "--device-draft"}, true, nullptr},
+      {{"-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl"}, true, nullptr},
+      {{"--draft-min", "--draft-p-min"}, true, nullptr},
+      {{"-to", "--timeout"}, true, nullptr},
+      {{"--threads-http"}, true, nullptr},
+      {{"-s", "--seed"}, true, nullptr},
+      {{"--temp"}, true, nullptr},
+      {{"--top-k"}, true, nullptr},
+      {{"--top-p"}, true, nullptr},
+      {{"--min-p"}, true, nullptr},
+      {{"--repeat-penalty"}, true, nullptr},
+      {{"-n", "--n-predict", "--predict"}, true, nullptr},
+      {{"--keep"}, true, nullptr},
+      {{"--load-mode"}, true, nullptr},
+      {{"--video-fps"}, true, nullptr},
+      {{"--video-ffmpeg-dir"}, true, nullptr},
+      {{"--log-file"}, true, nullptr},
+      {{"--log-verbosity", "-lv", "--verbosity"}, true, nullptr},
+      {{"--metrics"}, false, nullptr},
+      {{"--jinja"}, false, nullptr},
+      {{"--no-jinja"}, false, nullptr},
+      {{"--no-context-shift"}, false, nullptr},
+      {{"--context-shift"}, false, nullptr},
+      {{"--embedding", "--embeddings"}, false, nullptr},
+      {{"--rerank", "--reranking"}, false, nullptr},
+      {{"--kv-unified", "-kvu"}, false, nullptr},
+      {{"--no-kv-unified"}, false, nullptr},
+      {{"-cb", "--cont-batching"}, false, nullptr},
+      {{"--mlock"}, false, nullptr},
+      {{"--no-mmap"}, false, nullptr},
+      {{"--no-mmproj-offload"}, false, nullptr},
+      {{"--no-mmproj-auto"}, false, nullptr},
+      {{"--no-warmup"}, false, nullptr},
+      {{"--no-cache-prompt"}, false, nullptr},
+      {{"--log-disable"}, false, nullptr},
+      {{"--log-colors"}, true, nullptr},
+      {{"--log-prefix", "--log-timestamps"}, false, nullptr},
+  };
+  return v;
+}
+
+const Opt* find(const std::string& name) {
+  for (const Opt& o : options())
+    for (const char* n : o.names)
+      if (name == n) return &o;
+  return nullptr;
+}
+
+bool numeric(const char* s) {
+  if (!s || !*s) return false;
+  char* end = nullptr;
+  std::strtod(s, &end);
+  return end && *end == '\0';
+}
+
+std::string first_line(const std::string& path) {
+  std::ifstream f(path);
+  std::string s;
+  std::getline(f, s);
+  while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+  return s;
+}
+
+bool contains_ci(std::string s, const std::string& what) {
+  for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return s.find(what) != std::string::npos;
+}
+
+void print_help() {
+  // llama-server's --help layout (a flag line starts in column 0, its value
+  // after one space): front ends read which options this server takes from it.
+  std::printf(
+      "espetero %s as llama-server: llama.cpp's server options and endpoints over Espetero's Metal engine\n"
+      "(MLX directories and GGUF files, split ones included). Options not listed here are accepted and ignored\n"
+      "where llama-server would tune what Espetero sizes itself (offload, batches, threads, KV types).\n\n"
+      "----- common params -----\n\n"
+      "-h,    --help, --usage                     print usage and exit\n"
+      "--version                                  show version and build info\n"
+      "-m,    --model FNAME                       model path: a .gguf file (any part of a split one) or an MLX\n"
+      "                                           directory; a Hugging Face repo id is downloaded first\n"
+      "-c,    --ctx-size N                        size of the prompt context (default: 0, 0 = Espetero's default)\n"
+      "-np,   --parallel N                        number of server slots (default: Espetero's preset)\n"
+      "-fa,   --flash-attn [on|off|auto]          accepted; Espetero's attention is always fused\n"
+      "-ngl,  --gpu-layers, --n-gpu-layers N      accepted; every layer runs on the GPU\n"
+      "-b,    --batch-size N                      accepted; Espetero sizes its prefill chunks\n"
+      "-ub,   --ubatch-size N                     accepted; Espetero sizes its prefill chunks\n"
+      "-t,    --threads N                         accepted\n"
+      "--mmproj FILE                              path to a multimodal projector file\n"
+      "--no-mmproj                                explicitly disable the multimodal projector\n"
+      "-md,   --model-draft FNAME                 an MTP head (GGUF) for speculative decoding\n"
+      "--spec-type [none,draft-mtp]               speculative decoding: draft-mtp drafts with the model's MTP head\n"
+      "                                           (its own, one beside the file, or -md), while drafts pay (default: none)\n"
+      "--spec-draft-n-max, --draft-max N          MTP drafts per decode pass (default: 5)\n"
+      "--list-devices                             print the GPU and exit\n\n"
+      "----- server params -----\n\n"
+      "--host HOST                                ip address to listen (default: 127.0.0.1)\n"
+      "--port PORT                                port to listen (default: 8080)\n"
+      "-a,    --alias STRING                      model name reported by the API\n"
+      "--api-key KEY                              API key to use for authentication\n"
+      "--api-key-file FNAME                       path to file containing the API key\n"
+      "--jinja                                    use the model's jinja chat template (always on)\n"
+      "--no-context-shift                         accepted; context shift is never done\n"
+      "--embedding, --embeddings                  accepted; /v1/embeddings is always served\n"
+      "--no-webui                                 no chat page at /\n",
+      kVersion);
+}
+
+// llama-server's --list-devices: the header, then one indented "ID: description" line per
+// device. Espetero runs on the Mac's one GPU; the size is the unified memory.
+void print_devices() {
+  char chip[256] = "Apple GPU";
+  size_t n = sizeof chip;
+  if (::sysctlbyname("machdep.cpu.brand_string", chip, &n, nullptr, 0) != 0) std::snprintf(chip, sizeof chip, "Apple GPU");
+  uint64_t mem = 0;
+  n = sizeof mem;
+  ::sysctlbyname("hw.memsize", &mem, &n, nullptr, 0);
+  std::printf("Available devices:\n  MTL0: %s (%llu MiB unified memory)\n", chip, (unsigned long long)(mem >> 20));
+}
+
+}  // namespace
+
+bool wanted(int argc, char** argv) {
+  if (argc > 0 && argv[0]) {
+    const char* base = std::strrchr(argv[0], '/');
+    base = base ? base + 1 : argv[0];
+    if (std::strcmp(base, "llama-server") == 0) return true;
+  }
+  return argc > 1 && std::strcmp(argv[1], "llama-server") == 0;
+}
+
+bool enabled() { return g_enabled.load(); }
+
+Translated translate(int argc, char** argv) {
+  Translated t;
+  int i = 1;
+  if (argc > 1 && std::strcmp(argv[1], "llama-server") == 0) i = 2;
+  t.argv = {"espetero", "serve"};
+  std::set<std::string> given;
+  auto add = [&](const std::string& k, const std::string& v) {
+    t.argv.push_back("--" + k);
+    if (!v.empty()) t.argv.push_back(v);
+    given.insert(k);
+  };
+  std::string api_key;
+  // Speculative decoding as llama-server takes it: none unless asked. --spec-type with an MTP
+  // type (draft-mtp, mtp), an MTP head given with -md, or --spec-default (llama-server's
+  // default drafting; what Unsloth Studio sends under Auto when it sees no MTP head baked into
+  // the file): Espetero's MTP drafts while they pay, with the head it finds; other types
+  // (ngram-*): prompt-lookup drafts only; no option or --spec-type none (Studio's Off): off.
+  enum class Spec { Off, Mtp, Lookup } spec = Spec::Off;
+  for (; i < argc; ++i) {
+    std::string a = argv[i], val;
+    bool has_eq = false;
+    if (a.rfind("--", 0) == 0) {
+      const size_t eq = a.find('=');
+      if (eq != std::string::npos) {
+        val = a.substr(eq + 1);
+        a = a.substr(0, eq);
+        has_eq = true;
+      }
+    }
+    if (a == "-h" || a == "--help" || a == "--usage") {
+      print_help();
+      t.exit_now = true;
+      return t;
+    }
+    if (a == "--version") {
+      // A build number of 1 reads as "unknown" (current) to front ends that gate on llama.cpp builds.
+      std::printf("version: 1 (espetero-%s)\nbuilt with Espetero %s for arm64-apple-darwin (Metal)\n", kVersion, kVersion);
+      t.exit_now = true;
+      return t;
+    }
+    if (a == "--list-devices") {
+      print_devices();
+      t.exit_now = true;
+      return t;
+    }
+    const Opt* o = find(a);
+    if (!o) {
+      // Unknown: accepted with a warning, as is its value when one follows.
+      const bool takes = !has_eq && i + 1 < argc && (argv[i + 1][0] != '-' || numeric(argv[i + 1]));
+      std::fprintf(stderr, "[espetero] llama-server option %s%s%s: not used by Espetero, ignored\n", a.c_str(),
+                   takes || has_eq ? " " : "", takes ? argv[i + 1] : val.c_str());
+      if (takes) ++i;
+      continue;
+    }
+    if (o->value && !has_eq) {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "error: %s needs a value\n", a.c_str());
+        t.exit_now = true;
+        t.code = 1;
+        return t;
+      }
+      val = argv[++i];
+    }
+    if (!o->to) continue;
+    const std::string to = o->to;
+    if (!to.empty()) {
+      add(to, o->value ? val : "");
+      continue;
+    }
+    const std::string n = o->names.back();
+    if (n == "--ctx-size") {
+      if (std::atoll(val.c_str()) > 0) add("context", val);
+    } else if (n == "--no-mmproj") {
+      add("mmproj", "none");
+    } else if (n == "--api-key") {
+      api_key = val;
+    } else if (n == "--api-key-file") {
+      api_key = first_line(val);
+      if (api_key.empty()) {
+        std::fprintf(stderr, "error: --api-key-file %s: no key in the file\n", val.c_str());
+        t.exit_now = true;
+        t.code = 1;
+        return t;
+      }
+    } else if (n == "--model-draft") {
+      // Espetero drafts with MTP heads: a GGUF MTP head is one; other draft models are not used.
+      if (contains_ci(val, "mtp")) add("mtp", val), spec = Spec::Mtp;
+      else std::fprintf(stderr, "[espetero] --model-draft %s: Espetero drafts with MTP heads only, ignored\n", val.c_str());
+    } else if (n == "--spec-type") {
+      given.insert("spec-type");
+      if (contains_ci(val, "mtp")) spec = Spec::Mtp;
+      else if (contains_ci(val, "ngram") && spec == Spec::Off) spec = Spec::Lookup;
+      else if (!contains_ci(val, "ngram") && !contains_ci(val, "none"))
+        std::fprintf(stderr, "[espetero] --spec-type %s: Espetero drafts with MTP heads (draft-mtp) or prompt lookup (ngram), ignored\n",
+                     val.c_str());
+    }
+    else if (n == "--spec-default" && spec == Spec::Off) spec = Spec::Mtp;
+  }
+  // llama-server's environment variables, where the command line gave nothing.
+  auto env = [](const char* k) -> std::string {
+    const char* v = std::getenv(k);
+    return v ? v : "";
+  };
+  if (!given.count("model") && !env("LLAMA_ARG_MODEL").empty()) add("model", env("LLAMA_ARG_MODEL"));
+  if (!given.count("port") && !env("LLAMA_ARG_PORT").empty()) add("port", env("LLAMA_ARG_PORT"));
+  if (!given.count("host") && !env("LLAMA_ARG_HOST").empty()) add("host", env("LLAMA_ARG_HOST"));
+  if (!given.count("context") && std::atoll(env("LLAMA_ARG_CTX_SIZE").c_str()) > 0) add("context", env("LLAMA_ARG_CTX_SIZE"));
+  if (!given.count("users") && !env("LLAMA_ARG_N_PARALLEL").empty()) add("users", env("LLAMA_ARG_N_PARALLEL"));
+  if (!given.count("mmproj") && !env("LLAMA_ARG_MMPROJ").empty()) add("mmproj", env("LLAMA_ARG_MMPROJ"));
+  if (!given.count("spec-type") && spec == Spec::Off) {
+    const std::string st = env("LLAMA_ARG_SPEC_TYPE");
+    if (contains_ci(st, "mtp")) spec = Spec::Mtp;
+    else if (contains_ci(st, "ngram")) spec = Spec::Lookup;
+  }
+  if (spec == Spec::Off) add("speculation", "off");
+  else if (spec == Spec::Lookup && !given.count("draft")) add("draft", "0");
+  if (api_key.empty()) api_key = env("LLAMA_API_KEY");
+  // The key reaches serve through the environment, out of the process list.
+  if (!api_key.empty()) ::setenv("ESPETERO_API_KEY", api_key.c_str(), 1);
+  if (!given.count("model")) {
+    std::fprintf(stderr, "error: llama-server needs a model: -m FNAME\n");
+    t.exit_now = true;
+    t.code = 1;
+    return t;
+  }
+  g_enabled = true;
+  return t;
+}
+
+}  // namespace espetero::llama_compat

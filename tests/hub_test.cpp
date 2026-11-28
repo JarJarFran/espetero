@@ -193,15 +193,22 @@ static void test_pick() {
   CHECK(!hub::pick_gguf(kUnsloth, ref("unsloth/Qwen3.8-27B-GGUF", "Q7_K"), p));
   CHECK(!hub::pick_gguf(kUnsloth, ref("unsloth/Qwen3.8-27B-GGUF", "6_K"), p));  // not after a separator
   CHECK(!hub::pick_gguf(kUnsloth, ref("unsloth/Qwen3.8-27B-GGUF", "imatrix_unsloth"), p));
-  // Split models are refused with the parts and how to merge them.
-  std::string e = error_of([&] { hub::pick_gguf(kUnsloth, ref("unsloth/Qwen3.8-27B-GGUF", "BF16"), p); });
-  CHECK(contains(e, "is split in 2 files") && contains(e, "BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf") &&
-        contains(e, "llama-gguf-split --merge"));
+  // Split models (gguf-split): the first part is the model, the others its parts.
+  CHECK(hub::pick_gguf(kUnsloth, ref("unsloth/Qwen3.8-27B-GGUF", "BF16"), p));
+  CHECK(p.model == "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf" && p.parts.size() == 1 &&
+        p.parts[0] == "BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf" && p.missing.empty());
+  CHECK(p.mmproj == "mmproj-F16.gguf");
+  // A part missing from the files (a partial download) is listed.
+  CHECK(hub::pick_gguf({"M-Q8_0-00001-of-00003.gguf", "M-Q8_0-00003-of-00003.gguf"}, ref("o/x", "Q8_0"), p) &&
+        p.model == "M-Q8_0-00001-of-00003.gguf" && p.parts.size() == 2 && p.missing.size() == 1 &&
+        p.missing[0] == "M-Q8_0-00002-of-00003.gguf");
+  CHECK(hub::pick_gguf({"M-Q8_0-00002-of-00002.gguf"}, ref("o/x"), p) && p.model == "M-Q8_0-00001-of-00002.gguf" &&
+        p.missing.size() == 1 && p.missing[0] == "M-Q8_0-00001-of-00002.gguf");
   // No selector and several models: the choices, without the imatrix file.
-  e = error_of([&] { hub::pick_gguf(kUnsloth, ref("unsloth/Qwen3.8-27B-GGUF"), p); });
+  std::string e = error_of([&] { hub::pick_gguf(kUnsloth, ref("unsloth/Qwen3.8-27B-GGUF"), p); });
   CHECK(contains(e, "holds 11 GGUF models; name one after a colon:"));
   CHECK(contains(e, "\n  --model unsloth/Qwen3.8-27B-GGUF:UD-Q6_K\n") && contains(e, "\n  --model unsloth/Qwen3.8-27B-GGUF:Q4_0\n"));
-  CHECK(contains(e, "--model unsloth/Qwen3.8-27B-GGUF:BF16   (split in 2 files, not supported)"));
+  CHECK(contains(e, "--model unsloth/Qwen3.8-27B-GGUF:BF16   (split in 2 files)"));
   CHECK(!contains(e, "imatrix") && !contains(e, "mmproj"));
   // One model: no selector needed; projector next to the model, F16 before BF16 and F32.
   const std::vector<std::string> one = {"Model-Q6_K.gguf", "mmproj-model-f16.gguf", "MTP/mtp-x.gguf", "README.md"};
@@ -1014,15 +1021,23 @@ static void test_precheck(FakeHub& hub) {
   CHECK_MSG(contains(e, "acme/Big-GGUF:Q8_0 needs about") && contains(e, "Big-Q8_0.gguf, projector mmproj-F16.gguf"), e);
   CHECK_MSG(contains(e, "--model acme/Big-GGUF:Q4_K_M") && !contains(e, "IQ2_XXS"), e);
   env("ESPETERO_MAC_RAM_GB", "64");
-  // Weights in the transformers layout (model.language_model.*): the loader reads MLX conversions only.
+  // Weights in the transformers layout (model.language_model.*: a fine-tune merged to 16 bits, a
+  // bitsandbytes checkpoint): the loader reads them (hf_source.h), so they download.
   FakeRepoDef raw = hub.repos["acme/Big-4bit"];
   raw.files["model.safetensors.index.json"] = {"{\"weight_map\": {\"model.language_model.embed_tokens.weight\": \"model-00001-of-00002.safetensors\"}}"};
   raw.files["model-00001-of-00002.safetensors"].content = safetensors_padded({{"model.language_model.embed_tokens.weight", {"BF16", 1000}}}, 4096);
-  raw.files["model-00001-of-00002.safetensors"].size = 5096;
+  raw.files["model-00001-of-00002.safetensors"].size = -1;
   raw.files.erase("model-00002-of-00002.safetensors");
+  raw.files["tokenizer.json"] = {"{}"};
   hub.repos["acme/Raw-BF16"] = raw;
   e = error_of([&] { hub::resolve(ref("acme/Raw-BF16"), opt); });
-  CHECK_MSG(contains(e, "acme/Raw-BF16 is not an MLX conversion") && contains(e, "its weights were not downloaded"), e);
+  CHECK_MSG(e.empty(), e);
+  // Other layouts are still refused before their weights.
+  raw.files["model.safetensors.index.json"] = {"{\"weight_map\": {\"transformer.wte.weight\": \"model-00001-of-00002.safetensors\"}}"};
+  raw.files["model-00001-of-00002.safetensors"].content = safetensors_padded({{"transformer.wte.weight", {"BF16", 1000}}}, 4096);
+  hub.repos["acme/Raw-Other"] = raw;
+  e = error_of([&] { hub::resolve(ref("acme/Raw-Other"), opt); });
+  CHECK_MSG(contains(e, "acme/Raw-Other is not an MLX conversion") && contains(e, "its weights were not downloaded"), e);
   e = error_of([&] { hub::resolve(ref("acme/Wide-GGUF", "Q8_0"), opt); });
   CHECK_MSG(contains(e, "acme/Wide-GGUF:Q8_0: unsupported GQA group 16") && contains(e, "its weights were not downloaded"), e);
   env("ESPETERO_MAC_RAM_GB", "");

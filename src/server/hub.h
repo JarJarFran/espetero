@@ -52,11 +52,15 @@ struct Model {
 // X-UD-Q6_K.gguf, not X-UD-Q6_K_XL.gguf; the shortest name wins a tie), or
 // the only model file when there is no selector; one projector (mmproj*, F16
 // first) and one MTP head (MTP/mtp-*.gguf). imatrix files are not models.
+// A model split by gguf-split (X-00001-of-00003.gguf ...) is its first part
+// (`model`, the metadata) and the others (`parts`); `missing` lists the parts
+// that are not among `files` (a partial download).
 struct GgufPick {
   std::string model, mmproj, mtp;
+  std::vector<std::string> parts, missing;
 };
 // false: no model file matches. Throws Error when the choice is not unique
-// (no selector and several models, a tie) or the model is split in parts.
+// (no selector and several models, a tie).
 bool pick_gguf(const std::vector<std::string>& files, const Ref& ref, GgufPick& out);
 
 // The newest complete snapshot of `ref` in `cache` (the revision refs/main

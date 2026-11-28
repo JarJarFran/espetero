@@ -735,9 +735,9 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
   S.file = 0;
   S.w = t->offset;
   T.shards.push_back(S);
-  T.files.push_back(f.path());
-  const int fd = ::open(f.path().c_str(), O_RDONLY);
-  if (fd < 0) fail("cannot open " + f.path());
+  T.files.push_back(f.path_of(*t));
+  const int fd = ::open(f.path_of(*t).c_str(), O_RDONLY);
+  if (fd < 0) fail("cannot open " + f.path_of(*t));
   T.fds.push_back(fd);
   struct stat st{};
   void* mp = MAP_FAILED;
@@ -757,7 +757,7 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
     T.gpu_rows_per = int64_t(max_len / rb);
     const int64_t nbuf = (T.rows + T.gpu_rows_per - 1) / T.gpu_rows_per;
     if (nbuf > 8) fail("n-gram table: more than 8 GPU buffers needed");
-    const int rfd = ::open(f.path().c_str(), O_RDONLY);
+    const int rfd = ::open(f.path_of(*t).c_str(), O_RDONLY);
     ::fcntl(rfd, F_NOCACHE, 1);
     for (int64_t b = 0; b < nbuf; ++b) {
       const int64_t r0 = b * T.gpu_rows_per, nr = std::min(T.gpu_rows_per, T.rows - r0);
@@ -767,7 +767,7 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
       Residency::get().add(buf);
       uint8_t* dst = static_cast<uint8_t*>([buf contents]);
       if (!read_pieces(rfd, dst, len, size_t(S.w + uint64_t(r0) * rb), size_t(64) << 20))
-        fail("n-gram table: read failed (" + f.path() + ")");
+        fail("n-gram table: read failed (" + f.path_of(*t) + ")");
       T.gpu.push_back(buf);
     }
     ::close(rfd);

@@ -20,6 +20,8 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "../util/gguf_split.h"
+
 namespace espetero::models {
 
 namespace {
@@ -205,8 +207,10 @@ void gguf_skip_array(Cursor& c) {
 // A GGUF file's header, read in growing pieces (the tokenizer's arrays put
 // the tensor table ~11 MB in for the Qwen3.5 vocabulary).
 GgufHeader read_gguf(const FileRef& file, const ReadFn& read) {
-  // A projector has no tokenizer: its header is small.
-  const int64_t first = lower(file.path).find("mmproj") != std::string::npos ? (1 << 20) : (16 << 20);
+  // A projector has no tokenizer: its header is small; so is a split model's after its first part.
+  gguf_split::Name part;
+  const bool small = lower(file.path).find("mmproj") != std::string::npos || (gguf_split::parse(file.path, part) && part.no > 1);
+  const int64_t first = small ? (1 << 20) : (16 << 20);
   int64_t want = std::min<int64_t>(file.size > 0 ? file.size : first, first);
   std::string buf = read(file.path, 0, want);
   GgufHeader h;
@@ -258,6 +262,7 @@ MlxQuant mlx_quant(const json::Value& config) {
   const json::Value* qz = config.get("quantization");
   if (!qz || !qz->is_object()) qz = config.get("quantization_config");
   if (!qz || !qz->is_object()) return q;
+  if (qz->get_string("quant_method", "") == "bitsandbytes") return q;  // hf_source.h reads its NF4 matrices
   const std::string mode = qz->get_string("mode", "affine");
   q.bits = int(qz->get_int("bits", 4));
   q.group = int(qz->get_int("group_size", 64));
@@ -278,6 +283,9 @@ MlxQuant mlx_quant(const json::Value& config) {
 std::string mlx_quant_label(const json::Value& config, const MlxQuant& q) {
   const json::Value* qz = config.get("quantization");
   if (!qz || !qz->is_object()) qz = config.get("quantization_config");
+  if (qz && qz->is_object() && qz->get_string("quant_method", "") == "bitsandbytes")
+    return qz->get_string("bnb_4bit_quant_type", "") == "nf4" || qz->get_bool("load_in_4bit", false) ? "NF4 (bitsandbytes)"
+                                                                                                     : "bitsandbytes 8-bit";
   if (!q.bits) {
     const json::Value* bcp = config.get("backbone_config");
     const json::Value& bc = bcp && bcp->is_object() ? *bcp : config;
@@ -655,6 +663,10 @@ int64_t gguf_engine_bytes(int type, int64_t elements) {
     case 13: bits = 5 + 1; break;            // Q5_K
     case 14: bits = 6 + 0.5 + 0.0625; break; // Q6_K, native
     case 20: case 23: bits = 8 + 1; break;   // IQ4_NL, IQ4_XS: 8-bit codes
+    case 16: case 18: bits = 8 + 1; break;   // IQ2_XXS, IQ3_XXS: 8-bit codes, group 32
+    case 17: case 22: bits = 8 + 2; break;   // IQ2_XS, IQ2_S: 8-bit codes, group 16
+    case 19: case 21: bits = 4 + 1; break;   // IQ1_S, IQ3_S: 4-bit codes, group 32
+    case 29: bits = 4 + 2; break;            // IQ1_M: 4-bit codes, group 16
     default: bits = 8; break;                // not read by the engine (the loader refuses it)
   }
   return int64_t(std::ceil(double(elements) * bits / 8));
@@ -800,15 +812,21 @@ std::string dominant(const std::map<std::string, int64_t>& by_type) {
 
 }  // namespace
 
-Footprint footprint_gguf(const FileRef& model, const FileRef* mmproj, const FileRef* mtp, const ReadFn& read) {
+Footprint footprint_gguf(const FileRef& model, const FileRef* mmproj, const FileRef* mtp, const ReadFn& read,
+                         const std::vector<FileRef>& rest) {
   Footprint f;
   f.format = "GGUF";
-  const GgufHeader h = read_gguf(model, read);
+  GgufHeader h = read_gguf(model, read);
+  for (const FileRef& r : rest) {  // a split model's other parts: their tensors
+    GgufHeader p = read_gguf(r, read);
+    for (Tensor& t : p.tensors) h.tensors.push_back(std::move(t));
+  }
   f.geo = geometry_from_gguf(h);
   const std::string arch = h.get_string("general.architecture", "");
   const int nextn = int(h.get_int(arch + ".nextn_predict_layers", 0));
   const GgufBytes b = gguf_bytes(h, f.geo.L, false);
   f.disk = model.size;
+  for (const FileRef& r : rest) f.disk += r.size;
   f.weights = b.all;
   if (b.tied && b.embed_type >= 0)  // a tied LM head is a second, GEMM-layout copy of the embedding
     f.weights += b.embed_type == 0 ? b.embed_elements * 2 : gguf_engine_bytes(b.embed_type, b.embed_elements);
@@ -817,6 +835,7 @@ Footprint footprint_gguf(const FileRef& model, const FileRef* mmproj, const File
   f.quant = file_type_name(h.get_int("general.file_type", -1));
   if (f.quant.empty() || b.dense_elements > b.quant_elements) f.quant = b.dense_elements > b.quant_elements ? b.dense_type : dominant(b.by_type);
   f.what = model.path.substr(model.path.find_last_of('/') + 1);
+  if (!rest.empty()) f.what += " (" + std::to_string(rest.size() + 1) + " parts)";
   f.mtp = b.mtp;
   f.has_mtp = nextn > 0;
   if (f.has_mtp) f.what += " with its MTP head";
@@ -894,18 +913,37 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
   // Spark: Hugging Face, MLX and EQ checkpoints all use the model.* names (gemma_load.h).
   const bool spark = f.geo.spark;
   bool embed_quantized = false;
+  // A Hugging Face checkpoint as transformers writes it (BF16 / FP16, or bitsandbytes NF4):
+  // hf_source.h serves its text model (no vision tower, no MTP head); dense matrices as fp16,
+  // NF4 matrices as 8-bit codes with a half scale and bias per 32, fused experts as 8-bit copies.
+  bool hf_layout = false;
+  std::vector<std::vector<Tensor>> heads(shards.size());  // each shard's header, read once
+  for (size_t i = 0; i < shards.size(); ++i) {
+    const FileRef* r = size_of(shards[i]);
+    if (!r) throw std::runtime_error(shards[i] + ": listed in model.safetensors.index.json but missing");
+    heads[i] = read_safetensors(*r, read);
+    if (!hf_names && !spark && !f.geo.q4)
+      for (const Tensor& t : heads[i])
+        if (t.name == "model.language_model.embed_tokens.weight") hf_layout = true;
+  }
   // Flash-Next: a layer's routed experts stay on the SSD, unless they are EQ
   // (espetero quantize: .super / .vq_lo stacks, or a second EQV stack
   // switch_mlp_b), which load resident (qwen4_load.h). Counted per layer
   // once every tensor is read.
   std::map<std::string, std::pair<int64_t, int64_t>> q4_experts;  // layer prefix -> its experts' GPU, file bytes
   std::set<std::string> q4_eq;                // layer prefixes whose experts are EQ
-  for (const std::string& s : shards) {
-    const FileRef* r = size_of(s);
-    if (!r) throw std::runtime_error(s + ": listed in model.safetensors.index.json but missing");
-    f.disk += r->size;
-    for (const Tensor& t : read_safetensors(*r, read)) {
+  for (size_t si = 0; si < shards.size(); ++si) {
+    f.disk += size_of(shards[si])->size;
+    for (const Tensor& t : heads[si]) {
       int64_t bytes = t.bytes;
+      if (hf_layout) {
+        if (starts_with(t.name, "model.visual.") || starts_with(t.name, "mtp.") || contains(t.name, ".quant_state.") ||
+            ends_with(t.name, ".absmax") || ends_with(t.name, ".quant_map"))
+          continue;  // not loaded (vision, MTP head), or folded into the NF4 matrices
+        if (t.dtype == "U8" && ends_with(t.name, ".weight")) bytes = t.bytes * 2 + t.bytes / 4;  // NF4: 2 weights a byte
+        else if (contains(t.name, ".experts.")) bytes = t.bytes / 2 + t.bytes / 32;            // 8-bit copies of bf16 experts
+        if (t.name == "lm_head.weight") lm_head = true;
+      }
       const std::string mod = module_of(t.name);
       const Quant mq = q.bits ? q.of(mod) : Quant{};
       const bool code = mq.bits && t.dtype == "U32" && ends_with(t.name, ".weight");
@@ -914,7 +952,7 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
         bytes *= 2;  // group 128 is split in two groups of 64 (exact)
       if (starts_with(t.name, "language_model.model.embed_tokens.") ||
           starts_with(t.name, "backbone.language_model.embed_tokens.") ||
-          (hf_names && starts_with(t.name, "model.language_model.embed_tokens.")) ||
+          ((hf_names || hf_layout) && starts_with(t.name, "model.language_model.embed_tokens.")) ||
           (spark && starts_with(t.name, "model.embedding."))) {
         // Rows are gathered from nibbles or bytes (load_embedding: 5- and 6-bit codes widen).
         if (code && mq.bits != 4 && mq.bits != 8) bytes = t.bytes * 8 / mq.bits;
@@ -924,9 +962,9 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
       if (starts_with(t.name, "language_model.lm_head.") || (spark && starts_with(t.name, "lm_head."))) lm_head = true;
       if (t.name == "language_model.model.embed_tokens.weight" ||
           t.name == "backbone.language_model.embed_tokens.weight" ||
-          (hf_names && t.name == "model.language_model.embed_tokens.weight") ||
+          ((hf_names || hf_layout) && t.name == "model.language_model.embed_tokens.weight") ||
           (spark && t.name == "model.embedding.weight"))
-        f.mlx_layout = true;
+        f.mlx_layout = true;  // a layout the loader reads (MLX, or Hugging Face's through hf_source.h)
       if (t.name == "language_model.mtp.fc.weight") own_mtp = true;
       if (t.name == "vision_tower.patch_embed.proj.weight" || t.name == "backbone.visual.patch_embed.proj.weight" ||
           t.name == "vision_tower.patch_embedder.input_proj.weight" || t.name == "vision_embedder.patch_dense.weight" ||
@@ -1067,12 +1105,22 @@ Footprint footprint_local(const std::string& path0, const std::string& mmproj, c
     return "";
   };
   const ReadFn rd = [](const std::string& p, int64_t off, int64_t len) { return pread_file(p, off, len); };
-  const FileRef model{path, int64_t(st.st_size)};
+  // A split model (X-00001-of-00003.gguf): any part names it; the first holds the metadata.
+  const std::vector<std::string> parts = gguf_split::parts(path);
+  std::vector<FileRef> rest;
+  for (size_t i = 1; i < parts.size(); ++i) {
+    const int64_t s = file_size(parts[i]);
+    if (s < 0) throw std::runtime_error(parts[i] + ": missing (" + path + " is split in " + std::to_string(parts.size()) + " parts)");
+    rest.push_back({parts[i], s});
+  }
+  const int64_t s0 = parts[0] == path ? int64_t(st.st_size) : file_size(parts[0]);
+  if (s0 < 0) throw std::runtime_error(parts[0] + ": missing (" + path + " is split in " + std::to_string(parts.size()) + " parts)");
+  const FileRef model{parts[0], s0};
   std::string pj = mmproj == "none" ? "" : (mmproj.empty() ? first(dir, "mmproj") : mmproj);
   std::string mt = mtp == "none" ? "" : (mtp.empty() ? first(dir, "mtp") : mtp);
   if (mt.empty() && mtp.empty()) mt = first(dir + "/MTP", "mtp");
   FileRef pr{pj, pj.empty() ? 0 : file_size(pj)}, mr{mt, mt.empty() ? 0 : file_size(mt)};
-  return footprint_gguf(model, pj.empty() || pr.size < 0 ? nullptr : &pr, mt.empty() || mr.size < 0 ? nullptr : &mr, rd);
+  return footprint_gguf(model, pj.empty() || pr.size < 0 ? nullptr : &pr, mt.empty() || mr.size < 0 ? nullptr : &mr, rd, rest);
 }
 
 // ---------------------------------------------------------------- need

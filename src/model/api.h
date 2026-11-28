@@ -43,6 +43,7 @@ struct LoadOptions {
   bool vision = true;
   std::string mmproj;       // GGUF: "" = look next to the model, "none" = text only
   std::string mtp;          // "" = the model's own head, a path, or "none"
+  std::string lora;         // a LoRA adapter directory (PEFT / Unsloth) merged at load into a Hugging Face checkpoint, "" = none
   int mtp_head4 = -1;       // 4-bit copy of the LM head for drafts: 1 on, 0 off, -1 on only when mtp_coarse is 0
   bool mtp_q8 = true;       // dense (bf16) MTP-layer matrices as 8-bit affine copies (on by default; drafts are verified, output unchanged)
   std::string dense;        // decoder matrices served as fp16: gate_up,down,in_proj,out|all

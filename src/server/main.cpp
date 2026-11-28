@@ -46,9 +46,11 @@
 #include "../vision/vision.h"
 #include "api.h"
 #include "hub.h"
+#include "llama_compat.h"
 #include "models.h"
 #include "service.h"
 #include "version.h"
+#include "../util/gguf_split.h"
 #include "../util/paths.h"
 
 extern char** environ;
@@ -207,6 +209,9 @@ void usage_all() {
                "  --expert-store-build  write the records once where they are missing (~68 GB for Flash-Next)\n"
                "  --mtp PATH|own|none   MTP draft head (default: the model's own, or a drafter directory beside a Flash-Next file)\n"
                "  --mmproj PATH|none    GGUF vision projector\n"
+               "  --lora DIR            a LoRA adapter (PEFT / Unsloth: adapter_config.json, adapter_model.safetensors)\n"
+               "                        merged at load into the Hugging Face checkpoint it was trained on (BF16 / FP16,\n"
+               "                        or bitsandbytes NF4: the adapted matrices are then served as fp16)\n"
                "  --dense LIST          decoder matrices served as fp16 (gate_up,down,in_proj,out|all)\n\n"
                "scheduling:\n"
                "  --max-seqs N          concurrent generations (default 64)\n"
@@ -538,7 +543,7 @@ std::string recommendations(const Args& a, bool all);
 
 EngineOptions engine_options(const Args& a) {
   EngineOptions o;
-  o.model_path = a.get("model");
+  o.model_path = gguf_split::first(a.get("model"));  // a split GGUF: its first part (the metadata) names it
   if (o.model_path.empty()) {  // what to pass
     std::fprintf(stderr, "espetero %s needs a model: --model PATH (an MLX directory or a .gguf file) or --model ORG/NAME "
                          "from Hugging Face.\n%s\nRun one: espetero %s --model ID. espetero --help lists the options.\n",
@@ -556,6 +561,7 @@ EngineOptions engine_options(const Args& a) {
   o.load.expert_store = a.get("expert-store");
   o.load.expert_store_build = a.has("expert-store-build");
   o.load.mtp = a.get("mtp");
+  o.load.lora = a.get("lora");
   o.load.mmproj = a.get("mmproj");
   o.load.dense = a.get("dense");
   o.load.max_rows = a.i("max-rows", 4096);
@@ -675,6 +681,13 @@ void check_memory(const Args& a, const std::string& repo) {
     return;
   }
   if (!f.geo.known || !f.geo.unsupported.empty()) return;
+  if (!a.get("lora").empty() && f.quant == "NF4 (bitsandbytes)") {
+    // --lora on a bitsandbytes checkpoint: the adapted matrices load as fp16 (2 bytes a weight, NF4's 8-bit
+    // codes take 1.125); counted as if every quantized matrix were adapted, as Unsloth's adapters usually are.
+    const int64_t grow = (f.base - f.vision) * 7 / 9;
+    f.base += grow;
+    f.weights += grow;
+  }
   const models::Plan plan = plan_of(a);
   const models::Mac mac = models::this_mac();
   const models::Verdict v = models::judge(f, plan, mac);
@@ -1074,6 +1087,7 @@ int cmd_serve(const Args& a, Listener& L, const HarnessRun* h = nullptr) {
   } stop_first{L};
   http::Server& server = *L.server;
   install_routes(server, engine, &batches, &g_config);
+  if (llama_compat::enabled()) llama_compat::install_routes(server, engine);  // started as llama-server
   if (::pipe(g_stop_pipe) != 0) throw std::runtime_error("cannot create the shutdown pipe");
   ::fcntl(g_stop_pipe[1], F_SETFL, O_NONBLOCK);
   std::mutex child_mu;  // the harness's pid until it is reaped (no signal to a reused pid)
@@ -1105,6 +1119,7 @@ int cmd_serve(const Args& a, Listener& L, const HarnessRun* h = nullptr) {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
   server.open();
+  llama_compat::set_ready(true);
   std::fprintf(stderr, "[espetero] ready: http://%s:%d\n",
                L.opts.host.find(':') != std::string::npos ? ("[" + L.opts.host + "]").c_str() : L.opts.host.c_str(),
                server.port());
@@ -1316,7 +1331,7 @@ int cmd_service(const Args& a) {
     std::vector<std::pair<std::string, std::string>> settings;
     for (auto [k, v] : a.kv) {
       if (k == "config" || k == "dry-run") continue;
-      const bool path_option = k == "model" || k == "mmproj" || k == "mtp" || k == "data-dir" || k == "prefix-dir" ||
+      const bool path_option = k == "model" || k == "mmproj" || k == "mtp" || k == "lora" || k == "data-dir" || k == "prefix-dir" ||
                                k == "expert-store";
       if (path_option && have_cwd && !v.empty() && v[0] != '/' && ::access(v.c_str(), F_OK) == 0)
         v = std::string(cwd) + "/" + v;
@@ -1335,6 +1350,22 @@ int cmd_service(const Args& a) {
 
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
+  // Started as llama-server (a link of that name, or `espetero llama-server`):
+  // its command line becomes `espetero serve ...` (llama_compat.h).
+  std::vector<std::string> llama_args;
+  std::vector<char*> llama_argv;
+  if (llama_compat::wanted(argc, argv)) {
+    llama_compat::Translated t = llama_compat::translate(argc, argv);
+    if (t.exit_now) return t.code;
+    llama_args = std::move(t.argv);
+    std::string line;  // the API key, if any, went to the environment: none on this line
+    for (const std::string& s : llama_args) line += (line.empty() ? "" : " ") + s;
+    std::fprintf(stderr, "[espetero] as llama-server: %s\n", line.c_str());
+    for (std::string& s : llama_args) llama_argv.push_back(s.data());
+    llama_argv.push_back(nullptr);
+    argc = int(llama_args.size());
+    argv = llama_argv.data();
+  }
   if (argc > 1 && std::strcmp(argv[1], "quantize") == 0) {  // its own options (src/quant/quantize.cpp)
     try {
       return quant::cmd_quantize(argc - 2, argv + 2);

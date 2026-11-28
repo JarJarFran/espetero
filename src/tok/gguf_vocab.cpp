@@ -12,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "../util/gguf_split.h"
 #include "tok_internal.h"
 #include "tokenizer.h"
 
@@ -213,7 +214,8 @@ std::unique_ptr<Tokenizer> Tokenizer::from_spm_vocab(std::vector<std::string> to
   return std::unique_ptr<Tokenizer>(new Tokenizer(tok::build(std::move(in))));
 }
 
-std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& path) {
+std::unique_ptr<Tokenizer> Tokenizer::from_gguf(const std::string& named) {
+  const std::string path = gguf_split::first(named);  // a split model: the vocabulary is in its first part
   const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) fail("cannot open " + path);
   struct stat st {};
