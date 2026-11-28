@@ -172,8 +172,11 @@ class LoraAdapter {
       fail("--lora " + dir + ": fine_tune_type " + ft + " is not a LoRA adapter (a full fine-tune is a checkpoint: pass it as --model)");
     const json::Value* lp = cfg.get("lora_parameters");
     if (!lp || !lp->is_object()) fail("--lora " + dir + ": adapter_config.json has no lora_parameters (an mlx_lm adapter)");
-    if (!lp->get("scale")) fail("--lora " + dir + ": lora_parameters has no scale");
-    const float scale = float(lp->get_double("scale", 0));
+    const json::Value* sv = lp->get("scale");
+    if (!sv || !sv->is_number()) fail("--lora " + dir + ": lora_parameters has no numeric scale");
+    // older mlx_lm configs carried an alpha beside scale, with another effective scale: refused rather than guessed
+    if (lp->get("alpha")) fail("--lora " + dir + ": lora_parameters has an alpha (an older mlx_lm format) that is not supported");
+    const float scale = float(sv->as_double());
     const std::string file = dir + "/adapters.safetensors";
     if (!file_exists(file)) fail("--lora " + dir + ": no adapters.safetensors (mlx_lm.lora's weights)");
     st_ = std::make_unique<SafetensorsTensors>(file);
@@ -197,7 +200,9 @@ class LoraAdapter {
         if (mod.rfind("language_model.model.layers.", 0) == 0) mod = "model.language_model.layers." + mod.substr(28);
         else if (mod.rfind("model.layers.", 0) == 0) mod = "model.language_model.layers." + mod.substr(13);
         pairs_[mod + ".weight"] = pr;
-      } else if (ends_with(n, ".m") || n.find(".lora_b") == std::string::npos) {
+      } else if (ends_with(n, ".lora_b")) {
+        if (!st_->has(n.substr(0, n.size() - 7) + ".lora_a")) fail("--lora " + dir + ": " + n + " has no lora_a");
+      } else {
         fail("--lora " + dir + ": " + n + ": not a lora_a / lora_b matrix (DoRA magnitudes and other weights are not supported)");
       }
     }

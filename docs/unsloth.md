@@ -192,7 +192,7 @@ counts them so.
 **Not read.** bitsandbytes FP4 and 8-bit, bitsandbytes experts, DoRA
 (PEFT's `use_dora`, mlx_lm's `"fine_tune_type": "dora"`), mlx_lm full
 fine-tunes (`"fine_tune_type": "full"`: the result is a checkpoint, pass it
-as `--model`), adapters with `modules_to_save` (embedding or LM-head copies),
+as `--model`), older mlx_lm configs with an `alpha` beside `scale`, adapters with `modules_to_save` (embedding or LM-head copies),
 adapters for GGUF or MLX files (merge them into the 16-bit checkpoint first,
 or pass that checkpoint with `--lora`; `lora.h` has the MLX affine
 dequantize such a merge needs, the loader does not use it yet), LoRA on

@@ -229,6 +229,20 @@ int main() {
                        {"model.layers.0.self_attn.q_proj.m", "F32", {8}, f32_bytes(m)}});
     write_text(d1 + "/adapter_config.json", "{\"fine_tune_type\": \"lora\", \"lora_parameters\": {\"rank\": 4, \"scale\": 1.0}}");
     check(throws([&] { LoraAdapter x(d1); }), "a DoRA magnitude (.m) in a lora adapter refused");
+    const std::string d2 = base + "/odd";
+    mlx_adapter(d2, "model.layers.0.self_attn.q_proj", 8, 8, 2, 1.0, g, a, b);
+    write_text(d2 + "/adapter_config.json", "{\"fine_tune_type\": \"lora\", \"lora_parameters\": {\"rank\": 2, \"scale\": \"20\"}}");
+    check(throws([&] { LoraAdapter x(d2); }), "a scale that is not a number refused");
+    write_text(d2 + "/adapter_config.json",
+               "{\"fine_tune_type\": \"lora\", \"lora_parameters\": {\"rank\": 2, \"alpha\": 16, \"scale\": 10.0}}");
+    check(throws([&] { LoraAdapter x(d2); }), "an older lora_parameters with alpha refused");
+    write_text(d2 + "/adapter_config.json", "{\"fine_tune_type\": \"lora\", \"lora_parameters\": {\"rank\": 2, \"scale\": 1.0}}");
+    check(!throws([&] { LoraAdapter x(d2); }), "the same adapter with a plain scale is read");
+    write_safetensors(d2 + "/adapters.safetensors",
+                      {{"model.layers.0.self_attn.q_proj.lora_a", "F32", {8, 2}, f32_bytes(std::vector<float>(16, 0.f))},
+                       {"model.layers.0.self_attn.q_proj.lora_b", "F32", {2, 8}, f32_bytes(std::vector<float>(16, 0.f))},
+                       {"model.layers.0.self_attn.k_proj.lora_b", "F32", {2, 8}, f32_bytes(std::vector<float>(16, 0.f))}});
+    check(throws([&] { LoraAdapter x(d2); }), "a lora_b without its lora_a refused");
     std::vector<uint32_t> q(4, 0);
     std::vector<float> s1(2, 1.f);
     const std::vector<uint8_t> sb = f16_bytes(s1);
