@@ -34,6 +34,7 @@ struct Mix {
   std::map<std::string, NewTensor> ts;
   std::string error;
   int64_t tokens = 0;
+  std::map<std::string, std::string> meta;  // ALIAS (shared inputs) from the first file, tokens
 };
 
 Mix mix_two(const std::string& a, double wa, const std::string& b, double wb) {
@@ -68,6 +69,8 @@ Mix mix_two(const std::string& a, double wa, const std::string& b, double wb) {
   const double t1 = w1 * double(mb.count("tokens") ? std::stoll(mb["tokens"]) : 0);
   tok += t1;
   m.tokens = int64_t(tok);
+  if (ma.count("ALIAS")) m.meta["ALIAS"] = ma["ALIAS"];  // which matrices read another's statistics: without it they get none
+  m.meta["tokens"] = std::to_string(m.tokens);
   return m;
 }
 #pragma clang fp contract(on)
@@ -109,7 +112,7 @@ E2E_GROUP("calib", "quantize --calib A:0.6,B:0.4 on --model: the native mix = an
   const Mix ref = mix_two(A, 0.6, Bc, 0.4);
   const std::string R = T + "/mix_ref.calib.safetensors";
   res.check("C3 the independent mix (float64 sums of the normalized weights' products, rounded to float32): every tensor",
-            ref.error.empty() && !ref.ts.empty() && st_write(R, ref.ts), std::to_string(ref.ts.size()) + " tensors; " + short_text(ref.error, 300));
+            ref.error.empty() && !ref.ts.empty() && st_write(R, ref.ts, ref.meta), std::to_string(ref.ts.size()) + " tensors; " + short_text(ref.error, 300));
   if (rn == 0 && exists(R)) {
     const StDiff d = st_compare(N, R);
     res.check("C4 the native mix = the independent mix, every statistic bit for bit", d.same(), d.text());
