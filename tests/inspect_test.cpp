@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Francisco José García Barbero
 
 // espetero inspect on a tiny synthetic MLX directory (affine 4- and 8-bit,
-// EQ 4-bit, bf16, an MTP tensor) and a tiny GGUF file (Q4_K, F16), metadata only.
+// EQ 4-bit with and without a codebook, bf16, an MTP tensor) and a tiny GGUF file (Q4_K, F16), metadata only.
 #include <unistd.h>
 
 #include <cstdint>
@@ -85,6 +85,10 @@ int main() {
                      {"model.layers.0.self_attn.o_proj.weight", "U32", {8, 8}, 256},
                      {"model.layers.0.self_attn.o_proj.scales", "I8", {8, 4}, 32},
                      {"model.layers.0.self_attn.o_proj.super", "F16", {8, 1}, 16},
+                     {"model.layers.0.self_attn.q_proj.weight", "U32", {8, 8}, 256},
+                     {"model.layers.0.self_attn.q_proj.scales", "I8", {8, 4}, 32},
+                     {"model.layers.0.self_attn.q_proj.super", "F16", {8, 1}, 16},
+                     {"model.layers.0.self_attn.q_proj.codebook", "F16", {1, 16}, 32},
                      {"mtp.fc.weight", "BF16", {4, 4}, 32}});
   {
     inspect::Report r = inspect::inspect_path(dir);
@@ -95,20 +99,22 @@ int main() {
     CHECK(!r.vision);
     CHECK(r.eq_version == 2 && r.eq_preset == "eq4" && r.eq_rules == "attn=4");
     CHECK(r.files == 1);
-    CHECK(r.params == 1024 + 512 + 512 + 512 + 16);
-    CHECK(r.bytes == 2048 + 288 + 544 + 304 + 32);
-    bool a4 = false, a8 = false, eq = false, bf = false;
+    CHECK(r.params == 1024 + 512 + 512 + 512 + 512 + 16);
+    CHECK(r.bytes == 2048 + 288 + 544 + 304 + 336 + 32);
+    bool a4 = false, a8 = false, eq = false, eqc = false, bf = false;
     for (const inspect::Row& w : r.rows) {
       if (w.format == "MLX affine 4-bit, group 64") a4 = w.tensors == 1 && w.params == 512 && w.bytes == 288 && w.bpw() == 4.5;
       if (w.format == "MLX affine 8-bit, group 64") a8 = w.tensors == 1 && w.params == 512 && w.bytes == 544 && w.bpw() == 8.5;
       if (w.format == "EQ 4-bit") eq = w.tensors == 1 && w.params == 512 && w.bytes == 304 && w.bpw() == 4.75;
+      if (w.format == "EQ 4-bit, codebook") eqc = w.tensors == 1 && w.params == 512 && w.bytes == 336 && w.bpw() == 5.25;
       if (w.format == "bf16") bf = w.tensors == 2 && w.params == 1040 && w.bytes == 2080;
     }
     CHECK(a4);
     CHECK(a8);
     CHECK(eq);
+    CHECK(eqc);
     CHECK(bf);
-    CHECK(r.rows.size() == 4);
+    CHECK(r.rows.size() == 5);
     const std::string j = json::dump(inspect::to_json(r));
     CHECK(j.find("\"architecture\":\"qwen3_5\"") != std::string::npos);
     CHECK(j.find("\"supported\":true") != std::string::npos);

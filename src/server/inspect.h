@@ -33,7 +33,7 @@ struct Report {
   std::string why;    // the loader's message when it is not supported
   std::vector<Row> rows;  // by format, largest first
   int64_t params = 0, bytes = 0;
-  bool mtp = false, vision = false;
+  bool mtp = false, vision = false;  // GGUF: in the file, or a projector / MTP head the engine finds next to it
   int eq_version = 0;     // config.json eq_format (0: not an EQ checkpoint)
   std::string eq_preset, eq_rules;
   int files = 0;          // weight files (*.safetensors, the GGUF parts)

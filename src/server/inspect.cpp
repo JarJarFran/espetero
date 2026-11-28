@@ -172,6 +172,11 @@ Report inspect_mlx(const std::string& dir) {
       bytes += sup->second.bytes;
       consumed.insert(sup->first);
       format = "EQ " + std::to_string(bits) + "-bit";
+      if (auto cb = all.find(base + ".codebook"); cb != all.end()) {  // codebook rules (cb): fp16 levels per row group
+        bytes += cb->second.bytes;
+        consumed.insert(cb->first);
+        format += ", codebook";
+      }
     } else {
       if (bi != all.end()) {
         bytes += bi->second.bytes;
@@ -220,6 +225,13 @@ Report inspect_gguf(const std::string& path) {
     }
   }
   if (r.arch == "clip") r.vision = true;
+  // The projector and MTP head the engine finds next to the model file.
+  try {
+    const models::Footprint fp = models::footprint_local(path);
+    r.vision = r.vision || fp.has_vision;
+    r.mtp = r.mtp || fp.has_mtp;
+  } catch (const std::exception&) {
+  }
   r.supported = family::gguf_arch_supported(r.arch);
   if (!r.supported) r.why = family::unsupported_gguf(path, r.arch);
   finish(r, rows);
