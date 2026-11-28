@@ -188,7 +188,6 @@ Report inspect_mlx(const std::string& dir) {
   }
   for (const auto& [name, t] : all)
     if (!consumed.count(name)) add(rows, float_name(t.dtype), t.elements(), t.bytes);
-  if (config.get("vision_config")) r.vision = true;
   finish(r, rows);
   return r;
 }

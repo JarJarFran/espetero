@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Francisco José García Barbero
 
 // espetero inspect on a tiny synthetic MLX directory (affine 4- and 8-bit,
-// EQ 4-bit with and without a codebook, bf16, an MTP tensor) and a tiny GGUF file (Q4_K, F16), metadata only.
+// EQ 4-bit with and without a codebook, bf16, an MTP tensor), a tiny GGUF file
+// (Q4_K, F16) and a two-part split GGUF, metadata only.
 #include <unistd.h>
 
 #include <cstdint>
@@ -59,6 +60,38 @@ static void put32(std::string& s, uint32_t v) {
 static void putstr(std::string& s, const std::string& v) {
   put64(s, v.size());
   s += v;
+}
+
+struct G {
+  std::string name;
+  std::vector<uint64_t> dims;
+  uint32_t type;
+  uint64_t bytes;
+};
+
+// A v3 GGUF file: general.architecture (when `arch` is not empty), the tensor table, zero data.
+static std::string gguf(const std::string& arch, const std::vector<G>& ts) {
+  std::string g = "GGUF";
+  put32(g, 3);
+  put64(g, ts.size());
+  put64(g, arch.empty() ? 0 : 1);
+  if (!arch.empty()) {
+    putstr(g, "general.architecture");
+    put32(g, 8);  // string
+    putstr(g, arch);
+  }
+  uint64_t off = 0;
+  for (const G& t : ts) {
+    putstr(g, t.name);
+    put32(g, uint32_t(t.dims.size()));
+    for (uint64_t d : t.dims) put64(g, d);
+    put32(g, t.type);
+    put64(g, off);
+    off += (t.bytes + 31) / 32 * 32;
+  }
+  while (g.size() % 32) g += '\0';
+  g += std::string(size_t(off), '\0');
+  return g;
 }
 
 int main() {
@@ -167,6 +200,21 @@ int main() {
     CHECK(r.rows.size() == 2 && r.rows[0].format == "GGUF Q4_K" && r.rows[0].bpw() == 4.5);
     CHECK(r.rows.size() == 2 && r.rows[1].format == "fp16" && r.rows[1].bpw() == 16.0);
     CHECK(r.files == 1 && r.file_bytes == int64_t(g.size()));
+  }
+
+  // ---- split GGUF: any part names every part; the architecture is the first part's
+  {
+    const std::string p1 = gguf("qwen35", {{"blk.0.ffn_down.weight", {256, 2}, 12, 288}});
+    const std::string p2 = gguf("", {{"token_embd.weight", {8, 4}, 1, 64}, {"blk.0.nextn.eh_proj.weight", {32}, 0, 128}});
+    std::ofstream(dir + "/s-00001-of-00002.gguf", std::ios::binary) << p1;
+    std::ofstream(dir + "/s-00002-of-00002.gguf", std::ios::binary) << p2;
+    inspect::Report r = inspect::inspect_path(dir + "/s-00002-of-00002.gguf");
+    CHECK(r.arch == "qwen35");
+    CHECK(r.files == 2 && r.file_bytes == int64_t(p1.size() + p2.size()));
+    CHECK(r.params == 512 + 32 + 32);
+    CHECK(r.bytes == 288 + 64 + 128);
+    CHECK(r.rows.size() == 3);
+    CHECK(r.mtp);
   }
 
   std::filesystem::remove_all(dir);
