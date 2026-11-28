@@ -535,6 +535,8 @@ json::Value Engine::d1_systemone(const json::Value& body) {
 json::Value Engine::d1_decide(const json::Value& body) {
   const auto started = Clock::now();
   const DecisionRequest r = parse_decision_request(body);
+  if (r.layout != DecisionLayout::kDefault)
+    throw RequestError(422, "layout: this model answers from its decision head; only the default layout applies");
   json::Value sb = json::Value::object(), qs = json::Value::object();
   sb.set("model", name_);
   sb.set("state", r.context);

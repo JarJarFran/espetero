@@ -115,6 +115,16 @@ LIB_OBJS := $(filter-out $(BUILD)/obj/server/%,$(OBJS))
 $(BUILD)/decisions_test: tests/decisions_test.cpp $(LIB_OBJS) $(BUILD)/model.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ $(FRAMEWORKS) -framework Accelerate -o $@
 
+# The "shared_options" decision layout on a block-choice request (tokenizer only):
+#   build/decisions_layout_test <model dir>
+$(BUILD)/decisions_layout_test: tests/decisions_layout_test.cpp $(LIB_OBJS) $(BUILD)/model.o $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ $(FRAMEWORKS) -framework Accelerate -o $@
+
+# Token counts of recorded /v1/decisions bodies in both layouts (tokenizer only):
+#   build/decision_tokens <model dir> <bodies.jsonl> [pairs]
+$(BUILD)/decision_tokens: tests/decision_tokens.cpp $(LIB_OBJS) $(BUILD)/model.o $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ $(FRAMEWORKS) -framework Accelerate -o $@
+
 # Engine-level refusals and the d1 image-run guard on real checkpoints (GPU):
 #   build/engine_test --chat <Qwen3.5 dir> --d1 <d1 dir> --clef <Clef dir>
 $(BUILD)/engine_test: tests/engine_test.cpp $(LIB_OBJS) $(BUILD)/model.o $(BUILD)/json.o
