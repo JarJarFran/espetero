@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`espetero inspect PATH|ORG/NAME[:QUANT] [--json]`**: what an MLX directory or a GGUF file (every part of a split one) holds, read from config.json, the safetensors headers and the GGUF header and tensor table only, with no weights read and no GPU: architecture, whether this Espetero serves it (the loader's family checks), parameter count, a table per storage format (MLX affine bits and group, EQ bits, GGUF block type, fp16 / bf16 / fp32) with tensors, parameters, bits per weight and GB, the overall bits per weight, the EQ version, preset and rules from `eq_format`, MTP head and vision tower presence, weight files and their size. A repo id is looked up in the Hugging Face cache only, never downloaded. `tests/inspect_test.cpp` (in `make test`).
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.

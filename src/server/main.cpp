@@ -46,6 +46,7 @@
 #include "../vision/vision.h"
 #include "api.h"
 #include "hub.h"
+#include "inspect.h"
 #include "llama_compat.h"
 #include "models.h"
 #include "service.h"
@@ -1365,6 +1366,14 @@ int main(int argc, char** argv) {
     llama_argv.push_back(nullptr);
     argc = int(llama_args.size());
     argv = llama_argv.data();
+  }
+  if (argc > 1 && std::strcmp(argv[1], "inspect") == 0) {  // metadata only (src/server/inspect.cpp)
+    try {
+      return inspect::cmd_inspect(argc - 2, argv + 2);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
   }
   if (argc > 1 && std::strcmp(argv[1], "quantize") == 0) {  // its own options (src/quant/quantize.cpp)
     try {

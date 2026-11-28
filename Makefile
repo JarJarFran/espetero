@@ -231,6 +231,10 @@ HUB_OBJS := $(BUILD)/obj/server/hub.o $(BUILD)/obj/server/download.o $(BUILD)/ob
 $(BUILD)/hub_test: tests/hub_test.cpp $(HUB_OBJS) $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(HTTP_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework Metal -o $@
 
+# espetero inspect on a synthetic MLX directory and GGUF file (metadata only, no GPU).
+$(BUILD)/inspect_test: tests/inspect_test.cpp $(BUILD)/obj/server/inspect.o $(HUB_OBJS) $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(HTTP_SRC)) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework Metal -o $@
+
 $(BUILD)/model_meta_test: tests/model_meta_test.cpp $(BUILD)/obj/engine/model_meta.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
@@ -269,7 +273,7 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
-      $(BUILD)/llama_compat_test
+      $(BUILD)/llama_compat_test $(BUILD)/inspect_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -290,6 +294,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http
 	$(BUILD)/reply_test
 	$(BUILD)/finite_check_test
 	$(BUILD)/weights_check_test
+	$(BUILD)/inspect_test
 
 # ---- install / package
 # make install [PREFIX=/usr/local] [DESTDIR=staging]: the espetero binary in
