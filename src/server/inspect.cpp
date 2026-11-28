@@ -75,6 +75,14 @@ bool vision_name(const std::string& n) {
          n.find(".visual.") != std::string::npos || n.find("vision_model") != std::string::npos || n.rfind("v.blk.", 0) == 0;
 }
 
+// A text model's token embedding (embed_tokens, word_embeddings, embedding, embed: every family's loader
+// reads one). A directory without one is a part of a checkpoint or an incomplete one.
+bool text_embedding_name(const std::string& n) {
+  if (vision_name(n) || mtp_name(n)) return false;
+  return n.find("embed_tokens.") != std::string::npos || n.find("word_embeddings.") != std::string::npos || n == "embed.weight" ||
+         ends_with(n, ".embed.weight") || n == "embedding.weight" || ends_with(n, ".embedding.weight");
+}
+
 void add(std::map<std::string, Row>& rows, const std::string& format, int64_t params, int64_t bytes) {
   Row& r = rows[format];
   r.format = format;
@@ -195,6 +203,35 @@ Report inspect_mlx(const std::string& dir) {
     r.supported = false;
     r.why = dir + ": EQ format version " + std::to_string(r.eq_version) +
             " (this build reads version 2, lane sub-blocks): convert the checkpoint again with espetero quantize";
+  }
+  // Incomplete: a shard model.safetensors.index.json lists but the directory lacks, or no token embedding at all
+  // (one layer or part of a checkpoint, or an MTP head published on its own).
+  std::string missing;
+  int nmissing = 0;
+  if (r.supported && fs::exists(dir + "/model.safetensors.index.json")) {
+    std::set<std::string> want;
+    const json::Value index = json::parse(read_text(dir + "/model.safetensors.index.json"));
+    if (const json::Value* wm = index.get("weight_map"))
+      if (wm->is_object())
+        for (const json::Value& f : wm->as_object().vals)
+          if (f.is_string()) want.insert(f.as_string());
+    for (const std::string& f : want)
+      if (!fs::exists(dir + "/" + f)) {
+        if (missing.empty()) missing = f;
+        ++nmissing;
+      }
+  }
+  bool embedding = false;
+  for (const auto& [name, t] : all) embedding = embedding || text_embedding_name(name);
+  if (r.supported && !missing.empty()) {
+    r.supported = false;
+    r.why = dir + ": " + missing + (nmissing > 1 ? " and " + std::to_string(nmissing - 1) + " more" : std::string()) +
+            ", listed in model.safetensors.index.json, not in the directory (an incomplete download or copy)";
+  } else if (r.supported && !embedding) {
+    r.supported = false;
+    r.why = r.mtp ? dir + ": an MTP head only (no token embedding): a drafter for its model, not a model of its own"
+                  : dir + ": no token embedding among its " + std::to_string(all.size()) +
+                        " tensors (a part of a checkpoint, an MTP head published on its own, or an incomplete one): the loader cannot read it";
   }
   finish(r, rows);
   return r;
