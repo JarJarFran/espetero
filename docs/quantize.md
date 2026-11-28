@@ -16,6 +16,8 @@ quantization format Espetero's kernels are shaped for, without Python:
    up to 1024 wide. Matrices that read the same input share one statistic.
    The statistics are saved (`--calib-out`, default `OUT.calib.safetensors`)
    and can be reused with `--calib FILE`; `--calib-only` stops there.
+   `--calib A.calib.safetensors:0.6,B.calib.safetensors:0.4` encodes with a
+   weighted mix of earlier captures instead (below).
 2. **Encoding** (CPU: Accelerate BLAS/LAPACK, all cores). Each matrix gets the
    format of the first matching rule of the preset (or `--fmt`). EQ matrices
    are encoded in the column order that makes EQ's lane sub-blocks
@@ -239,8 +241,29 @@ per-expert down Hessians 50 GB): save them once with `--calib-out` and reuse
 them. A model whose BF16 weights do not fit in memory is captured in layer
 ranges (`--calib-layers A:B`, merged with `tools/calib_merge.py`) or, for
 Flash-Next, with the forward of a smaller checkpoint (`--calib-model`).
-Captures of different texts mix with `tools/calib_mix.py OUTDIR W:FILES ...`
-(a weighted sum of their E[x x^T], with no new forward).
+Captures of different texts mix with no new forward:
+`--calib A.calib.safetensors:0.6,B.calib.safetensors:0.4` gives every source
+a weight (normalized to sum 1 by Python's `sum()`, as the tool does: compensated
+since Python 3.12; the parts of a `--calib-layers` capture are
+joined with `+`, as in `a-0-32.safetensors+a-32-64.safetensors:0.5`). The mix
+is the math of `tools/calib_mix.py OUTDIR W:FILES ...`, which still works:
+per matrix the weighted sum of the full E[x x^T] when every source has one
+(in the first source's form, whole or packed), else of the diagonals; the
+per-expert diagonals, per-expert E[x x^T] and routing counts with the same
+weights; every element summed in float64 in source order, then rounded to
+float32 (`tests/calib_mix_test.cpp` and `tests/ref/calib_mix_check.py` check
+it bit for bit against the tool). Its metadata: the first source's `ALIAS`,
+`tokens` the weighted sum of the sources' counts, `source` naming the weights
+and files, and the expert weighting. The mix is written to one file,
+`--calib-out` (default `OUT.calib.safetensors`), and the encoders read it
+from there; it is built in memory, about the size of one source. Sources
+that are not statistics of the same model are refused, naming the file and
+tensor: another set of matrices, another input width or expert shape, a
+per-expert E[x x^T] or routing counts in some sources only, another
+`--calib-expert-weight` or another `model` in the metadata. Unlike the tool,
+which skips a matrix missing in a source and writes expert statistics under
+`D:`, the native mix refuses the first and keeps each expert statistic's own
+kind. A `--calib` value with no `:W` is read as before.
 
 ### Planning a conversion: `--plan`
 

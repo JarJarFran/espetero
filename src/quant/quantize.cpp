@@ -31,6 +31,7 @@
 #include "../model/api.h"
 #include "../model/impl/hf_source.h"
 #include "calib.h"
+#include "calib_mix.h"
 #include "encode.h"
 #include "vq.h"
 #include "st.h"
@@ -881,6 +882,9 @@ const char* kUsage =
     "             --calib-expert-weight router weights each routed pair of an expert's statistics by\n"
     "             its routing weight (default count: every pair once)\n"
     "             several comma-separated files read as one (the parts of --calib-layers captures);\n"
+    "             --calib A:0.6,B:0.4 mixes captures of the model (weights normalized to sum 1; the parts\n"
+    "             of one capture joined with '+'), the math of tools/calib_mix.py, saved to --calib-out\n"
+    "             (default OUT.calib.safetensors);\n"
     "             a --calib-data source written SRC@N gives at most N whole windows of its own (then every\n"
     "             source is windowed alone, from its start)\n"
     "  --hessian-max   capture the full E[x x^T] of inputs up to N wide (16384), else only its\n"
@@ -1104,11 +1108,17 @@ int cmd_quantize(int argc, char** argv) {
       std::fprintf(stderr, "[quantize] warning: %s: EQ%d codebooks are for emulation (the KLD harness); Espetero cannot run them\n",
                    r.f.spec.c_str(), r.f.bits);
 
-  // Calibration statistics: given, none, or captured now.
+  // Calibration statistics: given, a weighted mix of given ones, none, or captured now.
   // --plan: what the rules make of the source, before any calibration or encoding (no GPU, no writes)
   const bool plan_only = a.has("plan");
   if (plan_only && a.has("calib-only")) fail("--plan: not with --calib-only");
   std::string calib = a.get("calib");
+  if (const std::vector<CalibSource> mix = parse_calib_mix(calib); !mix.empty() && !plan_only) {
+    // --calib A:0.6,B:0.4: their weighted sum (tools/calib_mix.py's), saved to --calib-out and read from there
+    const std::string mo = a.get("calib-out", (out.empty() ? model : out) + ".calib.safetensors");
+    calib_mix(mix, mo);
+    calib = mo;
+  }
   if (calib.empty() && !plan_only) {
     calib = a.get("calib-out", (out.empty() ? model : out) + ".calib.safetensors");
     CaptureOptions co;
