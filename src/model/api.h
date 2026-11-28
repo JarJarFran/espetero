@@ -55,6 +55,10 @@ struct LoadOptions {
   int mtp_coarse = 256;     // MTP drafts from a 2-bit copy of the LM head: this many 32-id column blocks per draft rescored
                             // with the LM head (0: off; drafts are verified, output unchanged). These two defaults
                             // are the server's, so bench_native, parity_test and calibration measure the served drafts.
+  // Layer repetition (docs/loops.md): "" off, "block:A-B:a[:n]" runs layers
+  // A..B n times (default 2), h = x_{n-1} + a (x_n - x_{n-1}); each visit has
+  // its own K/V and DeltaNet state. Qwen3.5-family text path only; implies mtp "none".
+  std::string loop;
   bool verbose = false;
 };
 
@@ -72,6 +76,7 @@ struct ModelInfo {
   bool hidden_rows = true;     // TreeSpec::out_hidden of every row (Qwen4-Exp too: the final mixer's output)
   bool chunk_prefill = true;  // prompts may go in chunks while others decode (false: a pass reads its experts once)
   int draft_default = 0;  // MTP drafts per pass when --draft is not given (0: the engine's default, 5)
+  std::string loop;  // LoadOptions::loop when on (layers then counts every visit)
   std::string family = "qwen3_5";  // "qwen3_5" (also qwen3_5_moe, qwen4_exp), "gemma4" or "lfm2" (also lfm2_vl)
   std::vector<int> end_ids;        // end-of-turn ids the checkpoint's config names beside the tokenizer's (Gemma 4)
   int vision_patch = 0, vision_merge = 0, vision_patch_dim = 0, vision_temporal = 0;

@@ -7,6 +7,10 @@
 //
 //   build/bench_native <model> [--quick] [--load-only] [--profile] [--gap] [--encoders] [--sustain] [--batch 1,4,16,64] [--ctx 128]
 //   build/bench_native <model> --long 1024,8192,32768 [--long-ab OPTION V1,V2,...] [--long-seqs N] [--profile]
+//   build/bench_native <model> --loop SPEC ...: LoadOptions::loop (docs/loops.md), with any mode below
+//   build/bench_native <model> --tree-hash WIN.npy [--windows N]: tests/loop_nll.mm's tree passes (T = 128), its FNV-1a logit hash
+//   build/bench_native <model> --gen P --gen-ids IDS.json [--gen-steps 128]: one warm-up generation, then one timed:
+//                      prefill of the first P ids, then greedy decode steps; one JSON line
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -65,8 +69,19 @@ int main(int argc, char** argv) {
   const char* mtp_path = nullptr;  // --mtp PATH|none: the MTP head (LoadOptions::mtp)
   const char* vrc = nullptr;       // --vr-check OPTION A B: --verify-rows passes under set_option A / B compared bit for bit
   int vrc_a = 0, vrc_b = 1;
+  const char* loop_spec = "";      // --loop SPEC: layer repetition (LoadOptions::loop)
+  const char* tree_hash = nullptr; // --tree-hash WIN.npy: loop_nll's tree passes and logit hash
+  int th_windows = 16;
+  int gen_p = 0, gen_steps = 128;  // --gen P [--gen-steps S]: warm-up + timed generation from --gen-ids
+  const char* gen_ids = nullptr;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--quick")) quick = true;
+    else if (!std::strcmp(argv[i], "--loop") && i + 1 < argc) loop_spec = argv[++i];
+    else if (!std::strcmp(argv[i], "--tree-hash") && i + 1 < argc) tree_hash = argv[++i];
+    else if (!std::strcmp(argv[i], "--windows") && i + 1 < argc) th_windows = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--gen") && i + 1 < argc) gen_p = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--gen-steps") && i + 1 < argc) gen_steps = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--gen-ids") && i + 1 < argc) gen_ids = argv[++i];
     else if (!std::strcmp(argv[i], "--load-only")) load_only = true;
     else if (!std::strcmp(argv[i], "--profile")) profile = true;
     else if (!std::strcmp(argv[i], "--gap")) gap = true;
@@ -101,6 +116,7 @@ int main(int argc, char** argv) {
   if (xcache_gb != -1) o.expert_cache_gb = xcache_gb;  // --xcache: the expert cache is sized at load
   o.max_ctx = max_ctx;
   if (mtp_path) o.mtp = mtp_path;
+  o.loop = loop_spec;
   o.kv_gb = kv_gb > 0 ? kv_gb : std::max(4.0, (long_seqs + 1.0) * max_ctx * 72e3 / 1e9);
   auto m = NativeModel::load(argv[1], o);
   const ModelInfo& I = m->info();
@@ -108,6 +124,108 @@ int main(int argc, char** argv) {
               I.device.c_str(), I.layers, I.vocab, int(I.mtp), I.load_ms, I.tune_ms, I.boundary_us, I.gpu_family,
               I.devprof_measured ? ", measured" : ", cached");
   if (load_only) return 0;
+  if (tree_hash) {
+    // Same passes and hash as tests/loop_nll.mm (tree mode, T = 128): window w's
+    // root ids[:1] and nested leaves ids[1:1+j], every readout's fp32 logits hashed.
+    std::FILE* f = std::fopen(tree_hash, "rb");
+    if (!f) { std::fprintf(stderr, "cannot open %s\n", tree_hash); return 2; }
+    std::vector<char> raw;
+    char buf[65536];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) raw.insert(raw.end(), buf, buf + n);
+    std::fclose(f);
+    if (raw.size() < 10 || std::memcmp(raw.data(), "\x93NUMPY\x01", 7)) { std::fprintf(stderr, "need a v1 .npy\n"); return 2; }
+    const size_t hl = size_t(uint8_t(raw[8])) | size_t(uint8_t(raw[9])) << 8;
+    const std::string h(raw.data() + 10, hl);
+    int nw = 0, cols = 0;
+    const size_t sp = h.find("'shape': (");
+    if (h.find("'<i4'") == std::string::npos || h.find("'fortran_order': False") == std::string::npos ||
+        sp == std::string::npos || std::sscanf(h.c_str() + sp + 10, "%d, %d", &nw, &cols) != 2 || cols < 129 ||
+        raw.size() < 10 + hl + size_t(nw) * size_t(cols) * 4) { std::fprintf(stderr, "need C-order int32 [n][>=129]\n"); return 2; }
+    const int32_t* win = reinterpret_cast<const int32_t*>(raw.data() + 10 + hl);
+    const int T = 128, V = I.vocab, nwin = std::min(th_windows, nw);
+    uint64_t hash = 1469598103934665603ull;
+    auto mix = [&](const float* x) {
+      const unsigned char* b = reinterpret_cast<const unsigned char*>(x);
+      for (size_t i = 0; i < size_t(V) * 4; ++i) hash = (hash ^ b[i]) * 1099511628211ull;
+    };
+    for (int w = 0; w < nwin; ++w) {
+      const int32_t* ids = win + size_t(w) * size_t(cols);
+      std::vector<int32_t> offs{0}, ltok;
+      for (int j = 1; j < T; ++j) {
+        for (int q = 0; q < j; ++q) ltok.push_back(ids[1 + q]);
+        offs.push_back(int32_t(ltok.size()));
+      }
+      TreeSpec t;
+      t.root = ids;
+      t.root_len = 1;
+      t.n_leaves = T - 1;
+      t.leaf_offsets = offs.data();
+      t.leaf_tokens = ltok.data();
+      t.score_root = true;
+      t.want_logits = true;
+      m->run({t});
+      mix(m->logits(0, T - 1));
+      for (int j = 1; j < T; ++j) mix(m->logits(0, j - 1));
+    }
+    std::printf("tree_hash loop '%s' layers %d windows %d: %016llx\n", I.loop.c_str(), I.layers, nwin, (unsigned long long)hash);
+    return 0;
+  }
+  if (gen_p > 0) {
+    // Benchmark A (loops): prefill of the first P ids of --gen-ids, then gen_steps
+    // greedy decode steps in place; the first generation is a discarded warm-up.
+    if (!gen_ids) { std::fprintf(stderr, "--gen needs --gen-ids\n"); return 2; }
+    std::FILE* f = std::fopen(gen_ids, "rb");
+    if (!f) { std::fprintf(stderr, "cannot open %s\n", gen_ids); return 2; }
+    std::string txt;
+    char buf[65536];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) txt.append(buf, n);
+    std::fclose(f);
+    std::vector<int32_t> ids;
+    const size_t a = txt.find('['), b = txt.find(']');
+    for (size_t i = a + 1; a != std::string::npos && i < b;) {
+      while (i < b && (txt[i] == ' ' || txt[i] == ',' || txt[i] == '\n')) ++i;
+      if (i >= b) break;
+      ids.push_back(int32_t(std::strtol(txt.c_str() + i, nullptr, 10)));
+      while (i < b && txt[i] != ',') ++i;
+    }
+    if (int(ids.size()) < gen_p) { std::fprintf(stderr, "%s has %zu ids, need %d\n", gen_ids, ids.size(), gen_p); return 2; }
+    double pre_ms = 0, dec_ms = 0;
+    uint64_t th = 1469598103934665603ull;  // FNV-1a of the generated tokens (same across arms only if greedy agrees)
+    for (int rep = 0; rep < 2; ++rep) {
+      const int slot = m->slot_alloc();
+      TreeSpec t;
+      t.save = slot;
+      t.root = ids.data();
+      t.root_len = gen_p;
+      t.score_root = true;
+      int32_t next = 0;
+      t.out_argmax = &next;
+      auto t0 = Clock::now();
+      m->run({t});
+      pre_ms = ms_since(t0);
+      th = 1469598103934665603ull;
+      t0 = Clock::now();
+      for (int j = 0; j < gen_steps; ++j) {
+        th = (th ^ uint64_t(uint32_t(next))) * 1099511628211ull;
+        TreeSpec d;
+        d.parent = slot;
+        d.save = slot;
+        d.root = &next;
+        d.root_len = 1;
+        d.score_root = true;
+        int32_t out = 0;
+        d.out_argmax = &out;
+        m->run({d});
+        next = out;
+      }
+      dec_ms = ms_since(t0);
+      m->slot_free(slot);
+    }
+    std::printf("{\"gen\": %d, \"steps\": %d, \"loop\": \"%s\", \"layers\": %d, \"prefill_ms\": %.3f, \"prefill_tok_s\": %.3f, "
+                "\"decode_ms\": %.3f, \"decode_tok_s\": %.4f, \"tok_hash\": \"%016llx\"}\n", gen_p, gen_steps, I.loop.c_str(),
+                I.layers, pre_ms, 1000.0 * gen_p / pre_ms, dec_ms, 1000.0 * gen_steps / dec_ms, (unsigned long long)th);
+    return 0;
+  }
   if (q4_steps > 0) {
     // Qwen4-Exp decode with streamed experts: random tokens, so routing
     // locality is lower than on real text (served benchmarks measure that).
