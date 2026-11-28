@@ -207,6 +207,14 @@ $(BUILD)/grammar_test: tests/grammar_test.cpp $(BUILD)/obj/engine/grammar.o $(BU
 	$(CXX) $(CXXFLAGS) $^ -framework Accelerate -framework CoreFoundation -o $@
 
 # ---- make test: the tests that need no model and no GPU
+# End-to-end checks of a built espetero against real models (tests/e2e/; build/e2e list).
+# Black-box: the command line and the HTTP API, nothing of the engine linked in.
+E2E_SRC := $(sort $(wildcard tests/e2e/*.cpp))
+.PHONY: e2e
+e2e: $(BUILD)/e2e
+$(BUILD)/e2e: $(E2E_SRC) tests/e2e/harness.h $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(E2E_SRC) $(BUILD)/json.o -o $@
+
 $(BUILD)/json_test: tests/json_test.cpp $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
