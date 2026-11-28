@@ -976,7 +976,8 @@ void print_plan(const std::string& model, const std::string& pname, const std::v
     }
   }
   const size_t kept_bytes = bytes_of(kept), base_bytes = bytes_of(base_kept);
-  const size_t other = total - encoded - kept_bytes - base_bytes - mtp_bytes;  // Qwen4-Exp's n-gram table
+  const size_t known = encoded + kept_bytes + base_bytes + mtp_bytes;
+  const size_t other = total > known ? total - known : 0;  // Qwen4-Exp's n-gram table
   auto bpw = [](size_t b, int64_t n) { return n > 0 ? 8.0 * double(b) / double(n) : 0.0; };
   std::printf("plan: %s, %s, %zu rules (no calibration, no encoding, nothing written)\n", model.c_str(),
               pname.empty() ? "--fmt" : ("preset " + pname).c_str(), rules.size());
