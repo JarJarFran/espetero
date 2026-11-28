@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`--lora` takes mlx_lm adapters** (the output directory of `mlx_lm.lora`: `adapter_config.json` with `"lora_parameters"` {`rank`, `scale`}, `adapters.safetensors` with `NAME.lora_a` [in, r] and `NAME.lora_b` [r, out]): merged at load as W + scale (a b)^T into the Hugging Face 16-bit or bitsandbytes 4-bit checkpoint, names under `model.layers.*` or `language_model.model.layers.*`. DoRA (`"fine_tune_type": "dora"`, `.m` magnitudes), full fine-tunes and adapters on stacked experts are refused with a message. `lora.h` also gains the MLX affine dequantize (w = scale q + bias per group, 2, 4 and 8 bits) a merge into an MLX checkpoint needs; the loader still refuses `--lora` on MLX conversions (not wired yet). Checked on tiny tensors against an fp64 reference (`tests/lora_mlx_test.mm`, in `make test`): merge within 1e-7, dequantize exact, dequantize + merge within 2e-6.
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.

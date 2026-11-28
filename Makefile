@@ -197,6 +197,11 @@ $(BUILD)/glm5_load_test: tests/glm5_load_test.mm $(BUILD)/json.o
 $(BUILD)/weights_check_test: tests/weights_check_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# LoRA merges on tiny tensors against an fp64 reference (lora.h): mlx_lm adapters
+# (lora_a [in, r], lora_b [r, out]) and MLX affine dequantize + merge; no model, no GPU.
+$(BUILD)/lora_mlx_test: tests/lora_mlx_test.mm $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 $(BUILD)/sampling_test: tests/sampling_test.cpp $(BUILD)/obj/engine/sampling.o
 	$(CXX) $(CXXFLAGS) $^ -framework Accelerate -o $@
 
@@ -269,7 +274,7 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
-      $(BUILD)/llama_compat_test
+      $(BUILD)/llama_compat_test $(BUILD)/lora_mlx_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -290,6 +295,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http
 	$(BUILD)/reply_test
 	$(BUILD)/finite_check_test
 	$(BUILD)/weights_check_test
+	$(BUILD)/lora_mlx_test
 
 # ---- install / package
 # make install [PREFIX=/usr/local] [DESTDIR=staging]: the espetero binary in

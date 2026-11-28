@@ -151,6 +151,7 @@ Unsloth's merged export ([details](#files)).
 | Hugging Face 16-bit checkpoint (`unsloth/Qwen3.5-9B`, a fine-tune's `save_pretrained_merged(..., "merged_16bit")`) | the repo id or the directory | text model (no vision tower, no MTP head); dense matrices as fp16, fused experts as 8-bit copies |
 | bitsandbytes 4-bit (`unsloth/X-unsloth-bnb-4bit`, `-bnb-4bit`) | the repo id or the directory | NF4 matrices as 8-bit codes, one half scale and bias per 32 weights; the matrices bitsandbytes left in 16 bits (Unsloth's dynamic 4-bit keeps some) as fp16 |
 | LoRA adapter (`model.save_pretrained("lora_model")`: `adapter_config.json`, `adapter_model.safetensors`) | `--lora DIR` beside `--model` of the checkpoint it was trained on | merged at load: W + (lora_alpha / r) B A (`use_rslora`: / sqrt(r); `rank_pattern`, `alpha_pattern` per module) |
+| mlx_lm LoRA adapter (`mlx_lm.lora`'s output: `adapter_config.json` with `lora_parameters`, `adapters.safetensors`) | `--lora DIR` beside `--model` of the Hugging Face 16-bit or bnb 4-bit checkpoint | merged at load: W + scale (a b)^T, `lora_a` [in, r], `lora_b` [r, out], `scale` from `lora_parameters`; names under `model.layers.*` or `language_model.model.layers.*` |
 
 The families are Espetero's own (Qwen3.5 / 3.6 / 3.8 and their fine-tunes,
 Qwen3.8-Flash-Next, Gemma 4, GLM-5.3-Flash GGUF); a file of another
@@ -188,11 +189,19 @@ loading or downloading, as for every file. With `--lora` on a bitsandbytes
 checkpoint the adapted matrices are fp16 (16 bits a weight), and the check
 counts them so.
 
-**Not read.** bitsandbytes FP4 and 8-bit, bitsandbytes experts, DoRA,
-adapters with `modules_to_save` (embedding or LM-head copies), adapters for
-GGUF or MLX files (merge them into the 16-bit checkpoint first, or pass
-that checkpoint with `--lora`), LoRA on fused experts. Adapters of a vision
+**Not read.** bitsandbytes FP4 and 8-bit, bitsandbytes experts, DoRA
+(PEFT's `use_dora`, mlx_lm's `"fine_tune_type": "dora"`), mlx_lm full
+fine-tunes (`"fine_tune_type": "full"`: the result is a checkpoint, pass it
+as `--model`), adapters with `modules_to_save` (embedding or LM-head copies),
+adapters for GGUF or MLX files (merge them into the 16-bit checkpoint first,
+or pass that checkpoint with `--lora`; `lora.h` has the MLX affine
+dequantize such a merge needs, the loader does not use it yet), LoRA on
+fused or stacked experts (mlx_lm's `LoRASwitchLinear`). Adapters of a vision
 tower are left out with a note: a 16-bit or bnb checkpoint is served as text.
+An mlx_lm adapter trained on a quantized MLX base learned its correction
+against that base, as a QLoRA adapter did against NF4: merged into the 16-bit
+checkpoint it gives the 16-bit base plus the adapter, close to but not the
+replies of the trained model.
 
 ## Espetero as Unsloth Studio's engine
 
