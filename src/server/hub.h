@@ -117,11 +117,12 @@ std::vector<std::string> source_files(const std::vector<std::string>& files);
 // the revision names (refs/<revision>, or the commit itself), else the newest
 // one. Otherwise, unless `offline`, the repository's listing at the revision
 // (no file yet; config.json, tokenizer.json and *.safetensors required), the
-// disk check (the bytes of source_files() not in the
-// cache's blobs against the free space of the cache's disk, refused with
-// both numbers before anything is written; ESPETERO_HUB_DISK_FREE, in
-// bytes, stands in for the free space in tests), the files and sizes
-// printed on stderr, then the download (download.h). Throws Error.
+// disk check (the bytes of source_files() not in the cache's blobs, less
+// what a partial blobs/<blob>.incomplete holds, against the free space of
+// the cache's disk, refused with both numbers before anything is written;
+// none when nothing is to be fetched; ESPETERO_HUB_DISK_FREE, in bytes,
+// stands in for the free space in tests), the files and sizes printed on
+// stderr, then the download (download.h). Throws Error.
 std::string resolve_source(const SourceRef& ref, bool offline);
 
 // The supported models on this Mac, for `espetero list`: the newest
