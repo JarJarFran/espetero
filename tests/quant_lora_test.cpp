@@ -185,21 +185,25 @@ int main(int argc, char** argv) {
     check(encoder_rows(plain, mlx + "q_proj.weight", shape) == wq, "no --lora: q_proj unchanged");
   }
 
-  // Refusals: DoRA, and an adapter naming a matrix the checkpoint does not have.
-  write_st(dora + "/adapter_model.safetensors",
-           {f32_tensor(apre + "o_proj.lora_A.weight", {rk, H}, ak), f32_tensor(apre + "o_proj.lora_B.weight", {H, rk}, std::vector<float>(size_t(H * rk), 0.f))});
-  write_text(dora + "/adapter_config.json", "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4,\"use_dora\":true}");
-  auto refused = [&](const std::string& dir) {
+  // Refusals: DoRA (on a matrix the checkpoint has, so only the DoRA flag can refuse it; the same
+  // files without the flag are accepted), and an adapter naming a matrix the checkpoint does not have.
+  auto refused = [&](const std::string& dir, const std::string& why) {
     try {
       HFSource s(model, dir);
-    } catch (const std::exception&) {
-      return true;
+    } catch (const std::exception& e) {
+      return why.empty() || std::string(e.what()).find(why) != std::string::npos;
     }
     return false;
   };
-  check(refused(dora), "a DoRA adapter is refused");
+  write_st(dora + "/adapter_model.safetensors",
+           {f32_tensor(apre + "q_proj.lora_A.weight", {rk, H}, ak), f32_tensor(apre + "q_proj.lora_B.weight", {Q, rk}, std::vector<float>(size_t(Q * rk), 0.f))});
+  write_text(dora + "/adapter_config.json", "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4,\"use_dora\":true}");
+  check(refused(dora, "DoRA"), "a DoRA adapter is refused (as DoRA)");
   write_text(dora + "/adapter_config.json", "{\"peft_type\":\"LORA\",\"r\":2,\"lora_alpha\":4}");
-  check(refused(dora), "an adapter on a matrix the checkpoint lacks (o_proj) is refused");
+  check(!refused(dora, ""), "the same adapter without use_dora is accepted");
+  write_st(dora + "/adapter_model.safetensors",
+           {f32_tensor(apre + "o_proj.lora_A.weight", {rk, H}, ak), f32_tensor(apre + "o_proj.lora_B.weight", {H, rk}, std::vector<float>(size_t(H * rk), 0.f))});
+  check(refused(dora, "o_proj"), "an adapter on a matrix the checkpoint lacks (o_proj) is refused");
 
   std::printf("%s\n", failures ? "quant_lora_test: FAILED" : "quant_lora_test: all passed");
   return failures ? 1 : 0;
