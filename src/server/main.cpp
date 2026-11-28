@@ -46,6 +46,7 @@
 #include "../vision/vision.h"
 #include "api.h"
 #include "hub.h"
+#include "inspect.h"
 #include "llama_compat.h"
 #include "models.h"
 #include "service.h"
@@ -128,7 +129,9 @@ void usage() {
                "  espetero recommend                        the models that fit this Mac, best first, and the --model to pass\n"
                "  espetero pull ORG/NAME[:QUANT]            download one into the Hugging Face cache\n"
                "  espetero list                             the models on this Mac, what they need, whether they fit\n"
-               "  espetero rm ORG/NAME[:QUANT]              remove one from the Hugging Face cache\n\n"
+               "  espetero rm ORG/NAME[:QUANT]              remove one from the Hugging Face cache\n"
+               "  espetero inspect PATH|ORG/NAME[:QUANT]    its architecture, storage formats, bits per weight, EQ rules,\n"
+               "                                            MTP and vision, from its metadata only (--json)\n\n"
                "presets (same API; pick the workload):\n"
                "  --preset general      chat and completions with images (default)\n"
                "  --preset vision       photo-first: ~1 MP images, several questions per photo share its checkpoint\n"
@@ -1365,6 +1368,14 @@ int main(int argc, char** argv) {
     llama_argv.push_back(nullptr);
     argc = int(llama_args.size());
     argv = llama_argv.data();
+  }
+  if (argc > 1 && std::strcmp(argv[1], "inspect") == 0) {  // metadata only (src/server/inspect.cpp)
+    try {
+      return inspect::cmd_inspect(argc - 2, argv + 2);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
   }
   if (argc > 1 && std::strcmp(argv[1], "quantize") == 0) {  // its own options (src/quant/quantize.cpp)
     try {

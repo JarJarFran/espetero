@@ -174,6 +174,10 @@ route, direct single-row grids, shared-expert tiles or fused down + combine).
 `tools/vq_check.mm` checks the EQV kernels and the split sort against CPU
 references.
 
+## Inspecting a checkpoint
+
+`espetero inspect DIR` reads config.json and the safetensors headers of an MLX or EQ directory (no weights, no GPU) and prints its storage by format: EQ tensors (U32 codes with int8 `.scales` and fp16 `.super`) as `EQ N-bit` (`EQ N-bit, codebook` with the fp16 `.codebook` of a `cb` rule), MLX affine tensors (U32 codes with `.scales` and `.biases`) as `MLX affine N-bit, group G`, the rest by dtype, each with tensors, parameters, bits per weight (scales, sub-scales and biases included) and GB, then the overall bits per weight and the `eq_format` version, preset and rules. The bit width of a tensor is its entry in config.json `quantization`, else the default `bits`, as the loader reads it. EQ tensors with an `eq_format` version other than 2 are reported as not served, with the loader's message. `--json` prints the same as one JSON object; a GGUF file gets the same table by ggml block type.
+
 ## Further reading
 
 * [quantize.md](quantize.md): the converter, presets, calibration, time and

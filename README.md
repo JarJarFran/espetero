@@ -147,6 +147,7 @@ Before downloading or loading a model, Espetero checks that it fits this Mac: on
 espetero pull unsloth/Qwen3.8-27B-GGUF:UD-Q6_K   # download only (the newest revision); warns when it cannot fit this Mac
 espetero list                                    # supported models in the Hugging Face cache and in ~/models/<family>/<name>
 espetero rm unsloth/Qwen3.8-27B-GGUF:UD-Q6_K     # remove it from the Hugging Face cache (asks first; --yes does not)
+espetero inspect unsloth/Qwen3.8-27B-GGUF:UD-Q6_K  # its architecture, storage formats, bits per weight, EQ rules, MTP and vision (metadata only; --json)
 ```
 
 They work on the shared Hugging Face cache: `list` shows what `hf download` fetched too, with each model's format, quantization, size, the memory it needs and whether it fits; `rm` deletes as `hf cache delete` does (the repository's files, or one GGUF quantization's, and the blobs nothing else links to) and never touches anything outside that cache.

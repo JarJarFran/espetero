@@ -563,7 +563,7 @@ Geometry geometry_from_config(const json::Value& root0) {
 int64_t Tensor::elements() const {
   int64_t n = 1;
   for (int64_t d : shape) n *= d;
-  return shape.empty() ? 0 : n;
+  return n;  // a 0-d tensor (a scalar) holds one element
 }
 
 // ---------------------------------------------------------------- safetensors
