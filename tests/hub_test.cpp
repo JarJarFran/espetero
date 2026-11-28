@@ -1491,6 +1491,13 @@ static void test_quantize_source(FakeHub& hub) {
   e = error_of([] { hub::resolve_source({"acme/Bf16", "v2"}, true); });  // another revision is not there
   CHECK_MSG(contains(e, "not in the Hugging Face cache"), e);
 
+  // Every blob there and a link missing: nothing to fetch, so no disk check (1 byte free); the link again.
+  env("HF_ENDPOINT", hub.url());
+  ::unlink((path + "/model.safetensors").c_str());
+  e = error_of([&] { CHECK(hub::resolve_source({"acme/Bf16", "v1"}, false) == path); });
+  CHECK_MSG(e.empty(), e);
+  CHECK(is_regular(path + "/model.safetensors"));
+
   // Not a checkpoint quantize reads: no safetensors.
   env("HF_ENDPOINT", hub.url());
   env("ESPETERO_HUB_DISK_FREE", "");

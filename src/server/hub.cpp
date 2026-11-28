@@ -764,7 +764,7 @@ std::string resolve_source(const SourceRef& ref, bool offline) {
   struct statvfs vs;
   int64_t free_bytes = ::statvfs(probe.c_str(), &vs) == 0 ? int64_t(vs.f_bavail) * int64_t(vs.f_frsize) : INT64_MAX;
   if (const char* t = std::getenv("ESPETERO_HUB_DISK_FREE"); t && *t) free_bytes = std::atoll(t);
-  if (need + (int64_t(256) << 20) > free_bytes)
+  if (need > 0 && need + (int64_t(256) << 20) > free_bytes)  // need 0: only links to make (download() skips its check too)
     throw Error(id + " needs " + models::gb(need) + " (" + std::to_string(files.size()) + " files, " + models::gb(total) +
                 " in all) on the disk of " + models::tilde(cache) + ", which has " + models::gb(free_bytes) +
                 " free: nothing was downloaded. Free some space, put the cache on a larger disk with HF_HUB_CACHE, "
