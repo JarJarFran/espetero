@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`espetero quantize --plan`**: with `--model` and `--preset` or `--fmt`, the rules resolved for every matrix of the source by the plan code a real run uses, before any calibration or encoding: per rule the matrices, parameters, bits per weight and output size; the totals; the matrices kept as in the source and those that match no rule; the rules that match nothing; and the measured time and peak memory when the model and preset have a row in [docs/quantize.md](docs/quantize.md). No GPU, no writes, exit 0 (`tests/quantize_plan_test.sh`, in `make test`).
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.
