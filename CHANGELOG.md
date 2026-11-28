@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`espetero quantize --lora DIR`**: a PEFT / Unsloth LoRA adapter merged into the BF16 source before calibration and encoding (W + s B A in fp32, rsLoRA, `rank_pattern` / `alpha_pattern`, as `serve --lora`), so a fine-tune becomes an EQ checkpoint in one command. The calibration forward and the encoders both see the merged weights; `config.json` records the adapter's path and hash under `eq_format.lora`; adapters `serve --lora` refuses, MLX and LingSante sources and `--base` are refused. Without `--lora` nothing changes. Checked by `tests/quant_lora_test.cpp` (in `make test`). See [docs/quantize.md](docs/quantize.md#fine-tunes).
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.

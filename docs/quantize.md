@@ -162,6 +162,35 @@ default stays `count`.
   layers converted to EQ over the oQ4e-mtp file, or a pruned conversion that reuses the file's
   n-gram table.
 
+## Fine-tunes
+
+`--lora DIR` merges a LoRA adapter, as PEFT or Unsloth save it
+(`adapter_config.json`, `adapter_model.safetensors`), into the BF16 source
+before calibration and encoding, so a fine-tune becomes an EQ checkpoint in
+one command:
+
+    espetero quantize --model Qwen3.5-9B --lora my-finetune-adapter --preset eq4dh --out Qwen3.5-9B-ft-eq4dh
+
+Each matrix the adapter names is merged in fp32 as W + s B A, with
+s = `lora_alpha` / r, or `lora_alpha` / sqrt(r) with `use_rslora`, and the
+module's own `rank_pattern` and `alpha_pattern` entries where it has them (the
+same merge `espetero serve --lora` does at load, `src/model/impl/lora.h`).
+Both consumers see the merged weights: the calibration forward loads the model
+with the adapter, so the statistics are the fine-tune's activations, and the
+encoders receive the merged fp32 rows. A matrix the adapter names that no rule
+encodes is written as the merged fp32 values.
+
+`config.json` records the adapter under `eq_format.lora`: its `path` and a
+`hash` (FNV-1a 64 of `adapter_config.json` and of the name and size of each
+file in the adapter directory). The adapter is refused, before anything is
+captured or written, when `lora.h` refuses it (DoRA, `modules_to_save`, a
+`peft_type` other than LORA, embedding adapters, no lora_A / lora_B pairs), when
+it names a matrix the checkpoint does not serve as itself, and with an MLX or
+LingSante source or `--base`. With `--calib-model DIR` the adapter is merged
+into that checkpoint's forward as well, so it must be a Hugging Face
+checkpoint of the same model. Statistics given with `--calib FILE` are used as
+they are: capture them with the adapter to match.
+
 ## Encoder options
 
 `--enc-opts LIST` changes how the encoder picks codes and scales; the file

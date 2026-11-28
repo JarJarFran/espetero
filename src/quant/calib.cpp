@@ -506,6 +506,7 @@ void capture(const CaptureOptions& o) {
   lo.vision = false;
   lo.mtp = "none";
   lo.tune_max_m = 0;
+  lo.lora = o.lora;
   // Experts exact (fp16 copies of the bf16 weights, as the reference's fp32
   // forward reads them) unless --calib-experts q8 asks for the 8-bit copies
   // (half the memory: a 35B needs ~90 GB exact, ~60 GB with q8).
