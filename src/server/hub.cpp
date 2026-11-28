@@ -723,16 +723,20 @@ std::string resolve_source(const SourceRef& ref, bool offline) {
   const std::string cache = cache_dir();
   const std::string id = ref.repo + (ref.revision.empty() ? "" : "@" + ref.revision);
   const std::string repo = repo_dir(cache, Ref{ref.repo, ""});
+  auto cached = [&](const std::string& snap) {  // which snapshot a repo id named
+    std::fprintf(stderr, "[espetero] %s: %s (in the cache)\n", id.c_str(), models::tilde(snap).c_str());
+    return snap;
+  };
   // The cache first: the revision's snapshot, or the newest complete one.
   if (ref.revision.empty()) {
     for (const std::string& snap : snapshots(repo))
-      if (mlx_complete(snap)) return snap;
+      if (mlx_complete(snap)) return cached(snap);
   } else {
     std::string commit = read_text(repo + "/refs/" + ref.revision);
     while (!commit.empty() && std::isspace(static_cast<unsigned char>(commit.back()))) commit.pop_back();
     if (commit.empty()) commit = ref.revision;
     const std::string snap = repo + "/snapshots/" + commit;
-    if (commit.find('/') == std::string::npos && mlx_complete(snap)) return snap;
+    if (commit.find('/') == std::string::npos && mlx_complete(snap)) return cached(snap);
   }
   if (offline)
     throw Error(id + " is not in the Hugging Face cache (" + cache + "), and downloads are off (HF_HUB_OFFLINE). "
