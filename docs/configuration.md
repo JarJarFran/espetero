@@ -279,7 +279,10 @@ structured output's masked choice included; -100 in practice bans the
 token. A biased request takes the penalized path: its full logits are read
 out on the CPU at every step (no GPU top-k, GPU draw or decode chains), and
 MTP and prompt-lookup drafts are verified against the biased choice, so a
-drafted reply equals the undrafted biased one. Returned `logprobs` are the
+drafted reply equals the undrafted biased one up to floating-point
+near-ties between a verify row and a single-row step (with
+`--legacy-sampling`, a sampled one only in distribution). Keys that name
+the same id (`"5"`, `"05"`) take the last one's bias. Returned `logprobs` are the
 model's raw distribution, before the bias as before the penalties (vLLM's
 default), not OpenAI's biased distribution.
 

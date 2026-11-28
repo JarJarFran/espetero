@@ -266,6 +266,9 @@ void test_logit_bias() {
   check(b.size() == 3 && b[0] == std::make_pair(int32_t(5), -100.0f) && b[1] == std::make_pair(int32_t(17), 2.5f) &&
             b[2] == std::make_pair(int32_t(999), 100.0f),
         "logit_bias pairs in order");
+  const auto dup = parse(R"({"5": 100, "17": 1, "05": -3})");
+  check(dup.size() == 2 && dup[0] == std::make_pair(int32_t(5), -3.0f) && dup[1] == std::make_pair(int32_t(17), 1.0f),
+        "logit_bias \"5\" and \"05\": one token, the last bias");
   check(status_of([&] { parse(R"({"1000": 1})"); }) == 400, "logit_bias id == vocab: 400");
   check(status_of([&] { parse(R"({"99999999999": 1})"); }) == 400 || status_of([&] { parse(R"({"99999999999": 1})"); }) == 422,
         "logit_bias huge id refused");

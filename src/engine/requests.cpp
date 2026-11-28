@@ -147,7 +147,11 @@ std::vector<std::pair<int32_t, float>> parse_logit_bias(const json::Value* v, in
     if (!b.is_number()) throw RequestError(422, "logit_bias: biases are numbers");
     const double x = b.as_double();
     if (!std::isfinite(x) || x < -100 || x > 100) throw RequestError(422, "logit_bias: biases go from -100 to 100");
-    out.emplace_back(int32_t(id), float(x));
+    // "5" and "05" name the same token: the last one wins, as for repeated
+    // keys (never the sum, which could leave [-100, 100]).
+    auto same = std::find_if(out.begin(), out.end(), [&](const auto& e) { return e.first == int32_t(id); });
+    if (same != out.end()) same->second = float(x);
+    else out.emplace_back(int32_t(id), float(x));
   }
   return out;
 }

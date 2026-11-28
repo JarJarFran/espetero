@@ -31,7 +31,8 @@ struct ToolChoice {
 ToolChoice parse_tool_choice(const json::Value* tool_choice, const json::Value* tools);
 
 // OpenAI logit_bias: an object of token ids (decimal strings) to biases in
-// [-100, 100], at most 300 entries. Null, absent or {}: no bias. Throws
+// [-100, 100], at most 300 entries; keys naming the same id ("5", "05"):
+// the last one. Null, absent or {}: no bias. Throws
 // RequestError 422 on a malformed object and 400 on an id >= vocab.
 std::vector<std::pair<int32_t, float>> parse_logit_bias(const json::Value* v, int64_t vocab);
 
