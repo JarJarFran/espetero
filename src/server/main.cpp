@@ -1358,6 +1358,9 @@ int main(int argc, char** argv) {
     llama_compat::Translated t = llama_compat::translate(argc, argv);
     if (t.exit_now) return t.code;
     llama_args = std::move(t.argv);
+    std::string line;  // the API key, if any, went to the environment: none on this line
+    for (const std::string& s : llama_args) line += (line.empty() ? "" : " ") + s;
+    std::fprintf(stderr, "[espetero] as llama-server: %s\n", line.c_str());
     for (std::string& s : llama_args) llama_argv.push_back(s.data());
     llama_argv.push_back(nullptr);
     argc = int(llama_args.size());

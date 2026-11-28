@@ -30,6 +30,21 @@ unsloth/Qwen3.8-27B-unsloth-bnb-4bit's layer-3 `k_proj`: largest error 7.6e-4,
 0.65 % relative RMS against bitsandbytes' dequantization in numpy;
 `tests/bnb_nf4_test.mm`). A LoRA merge is fp32 and matches numpy to 3e-8.
 
+**QLoRA adapters.** An adapter trained with `load_in_4bit=True` learned its
+update on the 4-bit (NF4) base, and Unsloth's `save_pretrained_merged(...,
+"merged_16bit")` of such a run is the dequantized NF4 base plus the update,
+not the 16-bit base plus it. `--lora` on the 16-bit base gives PEFT's merge
+of the adapter (what transformers and llama.cpp give for the same files),
+so its replies differ from that merged export by the base's 4-bit rounding.
+On a real one (`stratosphere/qwen3.5-0.8b-slips-immune-summarization`,
+r 64, rsLoRA, attention, linear-attention and MLP matrices): `--lora`
+replies match a float64 merge of the adapter into the 16-bit base (log
+probabilities within 0.003, one reply parting at a near tie of 9e-5);
+against the repo's merged export the weight differences are 10 to 15
+times the adapter's own update, and simulated NF4 rounding of the base
+accounts for them. For the replies of the trained model, pass `--lora` with
+the bitsandbytes checkpoint it was trained on, when one is published.
+
 **Memory.** Codes are bytes where the engine's kernels need them: IQ2_XXS
 takes 9 bits a weight on the GPU (2.06 in the file), NF4 9 (4.5 in the
 file), IQ1_S 5 and IQ1_M 6. `espetero serve` and `pull` count it before
@@ -64,19 +79,30 @@ What Studio relies on, and what Espetero does with it:
 
 - **Probes.** `--version` prints `version: 1 (espetero-X)` (a build number of
   1 reads as unknown, i.e. current); `--help` lists, in llama-server's layout,
-  only the options Espetero takes. Studio then leaves out what it does not
-  offer: `--reasoning`, `--metrics`, `--slot-save-path`, `--spec-type`,
-  `--cache-ram`, `--ctx-checkpoints`.
+  only the options Espetero takes, `--spec-type [none,draft-mtp]` and
+  `--spec-draft-n-max` among them; `--list-devices` names the Mac's GPU
+  (`MTL0`). Studio then offers MTP speculative decoding and leaves out what
+  Espetero does not take: `--reasoning`, `--metrics`, `--slot-save-path`,
+  `--cache-ram`, `--ctx-checkpoints`, DSpark and DFlash drafters, reasoning
+  budgets.
 - **Command line.** `-m` (any part of a split GGUF), `--port`, `--host`,
   `-c` (0: Espetero's default), `--parallel` (`--users`), `--mmproj`,
   `--no-mmproj`, `--alias` (`--name`), `--api-key` and `--api-key-file` (the
   key reaches the server through the environment, out of the process list),
-  `-md` with an MTP GGUF (`--mtp`), and `LLAMA_ARG_MODEL`, `LLAMA_ARG_PORT`,
-  `LLAMA_ARG_HOST`, `LLAMA_ARG_CTX_SIZE`, `LLAMA_ARG_N_PARALLEL`,
-  `LLAMA_ARG_MMPROJ`, `LLAMA_API_KEY`. The rest of llama-server's options
-  (GPU layers, batch sizes, threads, flash attention, KV types, fit, CPU MoE)
-  are accepted and ignored: Espetero sizes these itself. Unknown options are
-  ignored with a warning.
+  `-md` with an MTP GGUF (`--mtp`), `--spec-draft-n-max` (`--draft`), and
+  `LLAMA_ARG_MODEL`, `LLAMA_ARG_PORT`, `LLAMA_ARG_HOST`, `LLAMA_ARG_CTX_SIZE`,
+  `LLAMA_ARG_N_PARALLEL`, `LLAMA_ARG_MMPROJ`, `LLAMA_ARG_SPEC_TYPE`,
+  `LLAMA_API_KEY`. The rest of llama-server's options (GPU layers, batch
+  sizes, threads, flash attention, KV types, fit, CPU MoE) are accepted and
+  ignored: Espetero sizes these itself. Unknown options are ignored with a
+  warning. The resulting `espetero serve` command line is the log's first
+  line.
+- **Speculative decoding** follows llama-server: none unless asked. An MTP
+  type (`--spec-type draft-mtp`, what Studio sends for MTP or Auto on a
+  model with an MTP head) or `-md` with an MTP head: Espetero's MTP drafts,
+  while they pay; `ngram-*` types: prompt-lookup drafts only; no type,
+  `none` or `--spec-default`: off. Studio's speculative setting (Auto, MTP,
+  Off) therefore reaches the engine.
 - **Endpoints.** `GET /health` without the key (503 while the model loads,
   as llama-server); `GET /props` (`default_generation_settings.n_ctx`,
   `total_slots`, `chat_template`, `modalities`); `GET /slots`
@@ -104,4 +130,9 @@ llama-server, so they do not reach Espetero this way.
 `build/espetero llama-server` was checked against a client that does what
 Studio's `LlamaCppBackend` does (its probes, command line, health wait,
 `/props`, tokenize round trip, the streamed chat body it sends and the
-fields it reads back, `/completion`, `/slots`, SIGTERM).
+fields it reads back, `/completion`, `/slots`, SIGTERM), and under Unsloth
+Studio 2026.10.3 itself (`unsloth studio run --api-only` on
+unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS, M1 Max): Studio's capability probe
+reads MTP and the draft depth; Studio's OpenAI chat (plain, streamed,
+multi-turn, thinking off), Anthropic messages and Responses endpoints
+answer; a 5.4K-token prompt is answered; the engine exits with Studio.
