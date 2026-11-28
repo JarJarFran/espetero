@@ -98,11 +98,14 @@ What Studio relies on, and what Espetero does with it:
   warning. The resulting `espetero serve` command line is the log's first
   line.
 - **Speculative decoding** follows llama-server: none unless asked. An MTP
-  type (`--spec-type draft-mtp`, what Studio sends for MTP or Auto on a
-  model with an MTP head) or `-md` with an MTP head: Espetero's MTP drafts,
-  while they pay; `ngram-*` types: prompt-lookup drafts only; no type,
-  `none` or `--spec-default`: off. Studio's speculative setting (Auto, MTP,
-  Off) therefore reaches the engine.
+  type (`--spec-type draft-mtp`), `-md` with an MTP head, or
+  `--spec-default` (llama-server's default drafting): Espetero's MTP drafts
+  with the head it finds, while they pay; `ngram-*` types: prompt-lookup
+  drafts only; no option or `--spec-type none`: off. Studio counts a Qwen
+  GGUF as MTP-capable only when the head is inside the file, and Unsloth's
+  keep it apart (`MTP/mtp-*.gguf`), so under Auto or MTP Studio sends
+  `--spec-default` and Espetero drafts with that head; Studio's Off sends
+  no option and turns drafting off.
 - **Endpoints.** `GET /health` without the key (503 while the model loads,
   as llama-server); `GET /props` (`default_generation_settings.n_ctx`,
   `total_slots`, `chat_template`, `modalities`); `GET /slots`
@@ -135,4 +138,6 @@ Studio 2026.10.3 itself (`unsloth studio run --api-only` on
 unsloth/Qwen3.8-27B-GGUF:UD-IQ2_XXS, M1 Max): Studio's capability probe
 reads MTP and the draft depth; Studio's OpenAI chat (plain, streamed,
 multi-turn, thinking off), Anthropic messages and Responses endpoints
-answer; a 5.4K-token prompt is answered; the engine exits with Studio.
+answer; a 5.4K-token prompt is answered; Auto launches the engine with
+`--spec-default` and Off with no speculative option; the engine exits with
+Studio within 2 s of SIGTERM.

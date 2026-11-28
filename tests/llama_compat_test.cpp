@@ -75,9 +75,10 @@ int main() {
     check(!has(t, "--speculation") && has(t, "--draft 0"), "ngram: prompt-lookup drafts only: " + joined(t));
   }
   {
-    // Studio's fallback when it believes the binary has no MTP
-    const auto t = run({"-m", "m.gguf", "--spec-default"});
-    check(has(t, "--speculation off"), "--spec-default: off: " + joined(t));
+    // Studio under Auto when no MTP head is baked into the file (Unsloth's Qwen GGUFs keep it in MTP/):
+    // llama-server's default drafting, i.e. Espetero's (MTP with the head it finds, while drafts pay)
+    const auto t = run({"-m", "m.gguf", "--spec-default", "--jinja"});
+    check(!has(t, "--speculation") && !has(t, "--draft"), "--spec-default: Espetero's default drafting: " + joined(t));
   }
   {
     const auto t = run({"-m", "m.gguf", "--spec-type", "none"});

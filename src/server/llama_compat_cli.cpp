@@ -229,8 +229,10 @@ Translated translate(int argc, char** argv) {
   };
   std::string api_key;
   // Speculative decoding as llama-server takes it: none unless asked. --spec-type with an MTP
-  // type (draft-mtp, mtp) or an MTP head given with -md: Espetero's MTP drafts (while they pay);
-  // other types (ngram-*): prompt-lookup drafts only; no type, --spec-default or none: off.
+  // type (draft-mtp, mtp), an MTP head given with -md, or --spec-default (llama-server's
+  // default drafting; what Unsloth Studio sends under Auto when it sees no MTP head baked into
+  // the file): Espetero's MTP drafts while they pay, with the head it finds; other types
+  // (ngram-*): prompt-lookup drafts only; no option or --spec-type none (Studio's Off): off.
   enum class Spec { Off, Mtp, Lookup } spec = Spec::Off;
   for (; i < argc; ++i) {
     std::string a = argv[i], val;
@@ -310,7 +312,7 @@ Translated translate(int argc, char** argv) {
         std::fprintf(stderr, "[espetero] --spec-type %s: Espetero drafts with MTP heads (draft-mtp) or prompt lookup (ngram), ignored\n",
                      val.c_str());
     }
-    // --spec-default: llama.cpp's defaults, no drafting type of its own; nothing to change.
+    else if (n == "--spec-default" && spec == Spec::Off) spec = Spec::Mtp;
   }
   // llama-server's environment variables, where the command line gave nothing.
   auto env = [](const char* k) -> std::string {
