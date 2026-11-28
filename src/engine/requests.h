@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../util/json.h"
@@ -28,6 +29,11 @@ struct ToolChoice {
 // {"name": N}}, ...]}}. Forcing needs a declared tool; "required" among a
 // single tool is that tool (Named). Throws RequestError(422).
 ToolChoice parse_tool_choice(const json::Value* tool_choice, const json::Value* tools);
+
+// OpenAI logit_bias: an object of token ids (decimal strings) to biases in
+// [-100, 100], at most 300 entries. Null, absent or {}: no bias. Throws
+// RequestError 422 on a malformed object and 400 on an id >= vocab.
+std::vector<std::pair<int32_t, float>> parse_logit_bias(const json::Value* v, int64_t vocab);
 
 // The names of the functions in an OpenAI chat tools list.
 std::vector<std::string> tool_names(const json::Value* tools);

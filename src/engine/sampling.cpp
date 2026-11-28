@@ -12,7 +12,15 @@
 
 namespace espetero {
 
+void apply_logit_bias(float* logits, int vocab, const SamplingParams& p) {
+  for (const auto& [tok, b] : p.logit_bias)
+    if (tok >= 0 && tok < vocab) logits[tok] += b;
+}
+
 void PenaltyState::apply(float* logits, const SamplingParams& p) const {
+  // (ids were checked against the vocabulary when the request was parsed)
+  for (const auto& [tok, b] : p.logit_bias)
+    if (tok >= 0) logits[tok] += b;
   for (const auto& [tok, count] : seen_) {
     float& x = logits[tok];
     if (p.repetition_penalty != 1.0) x = x > 0 ? float(x / p.repetition_penalty) : float(x * p.repetition_penalty);

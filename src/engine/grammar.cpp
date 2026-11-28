@@ -1118,7 +1118,7 @@ int32_t masked_argmax(Matcher& m, const Readout& r, const SamplingParams& sp, co
   if (grammar_check() && r.logits && t >= 0) {
     const float* lg = r.logits;
     std::vector<float> buf;
-    if (sp.penalized() && pen && !pen->empty()) {
+    if (sp.penalized() && pen && pen->applies(sp)) {
       buf.assign(lg, lg + r.vocab);
       pen->apply(buf.data(), sp);
       lg = buf.data();
@@ -1133,7 +1133,7 @@ int32_t masked_argmax(Matcher& m, const Readout& r, const SamplingParams& sp, co
 }
 
 static int32_t masked_argmax_fast(Matcher& m, const Readout& r, const SamplingParams& sp, const PenaltyState* pen) {
-  const bool penalized = sp.penalized() && pen && !pen->empty();
+  const bool penalized = sp.penalized() && pen && pen->applies(sp);
   const float* lg = r.logits;
   std::vector<float> buf;
   if (!penalized) {
@@ -1265,7 +1265,7 @@ Distribution masked_distribution(Matcher& m, const Readout& r, const SamplingPar
     }
     return d;
   }
-  const bool penalized = sp.penalized() && pen && !pen->empty();
+  const bool penalized = sp.penalized() && pen && pen->applies(sp);
   const auto mk = m.mask();
   // The GPU candidates hold the masked head when, among them, at least
   // top_k (or every allowed token) are allowed: they are the true top-n.

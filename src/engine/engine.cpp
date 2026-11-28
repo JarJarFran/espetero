@@ -2526,7 +2526,7 @@ Distribution Engine::readout_dist(int tree, int readout, const SamplingParams& s
   }
   const int V = model_->info().vocab;
   const float* lg = model_->logits(tree, readout);
-  if (sp.penalized() && pen && !pen->empty()) {
+  if (sp.penalized() && pen && pen->applies(sp)) {
     std::vector<float> buf(lg, lg + V);
     pen->apply(buf.data(), sp);
     return distribution(buf.data(), V, sp);
@@ -4443,7 +4443,7 @@ void Engine::step() {
           return distribution_topk(tk.ids, tk.x, tk.n, tk.max, tk.total, s->req.sampling);
       }
       const float* lg = model_->logits(s->tree, readout);
-      if (s->req.sampling.penalized() && !s->pen.empty()) {
+      if (s->req.sampling.penalized() && s->pen.applies(s->req.sampling)) {
         thread_local std::vector<float> buf;
         buf.assign(lg, lg + V);
         s->pen.apply(buf.data(), s->req.sampling);

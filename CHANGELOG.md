@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `logit_bias` on `/v1/chat/completions` and `/v1/completions` (OpenAI's:
+  token ids to biases from -100 to 100, at most 300; an id outside the
+  vocabulary is a 400), refused with a 422 until now. The bias is added to
+  the logits before the penalties, sampling, the greedy argmax and
+  structured output's masked choice; drafts are verified against the biased
+  choice. Biased requests read their logits out on the CPU (the penalized
+  path), and returned logprobs stay those of the unbiased distribution
+  ([configuration](docs/configuration.md)).
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.
