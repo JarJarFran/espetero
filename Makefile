@@ -164,6 +164,11 @@ $(BUILD)/glm5_run: tests/glm5_run.mm $(BUILD)/kernels_src.h $(BUILD)/json.o $(MO
 $(BUILD)/glm5_load_test: tests/glm5_load_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# Load-time shape/dtype checks of quantized safetensors views (MLX affine, EQ) on tiny
+# checkpoints in a temporary directory: no model, no GPU.
+$(BUILD)/weights_check_test: tests/weights_check_test.mm $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 $(BUILD)/sampling_test: tests/sampling_test.cpp $(BUILD)/obj/engine/sampling.o
 	$(CXX) $(CXXFLAGS) $^ -framework Accelerate -o $@
 
@@ -227,7 +232,7 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 .PHONY: test
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
-      $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test
+      $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -246,6 +251,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/http
 	$(BUILD)/tok_load_test
 	$(BUILD)/reply_test
 	$(BUILD)/finite_check_test
+	$(BUILD)/weights_check_test
 
 # ---- install / package
 # make install [PREFIX=/usr/local] [DESTDIR=staging]: the espetero binary in

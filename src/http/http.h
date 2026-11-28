@@ -171,6 +171,10 @@ struct Options {
   // Beyond the basics:
   size_t max_header = 64 << 10;    // request line + header fields: 414 / 431 beyond
   int io_timeout_s = 60;           // max stall while reading a body or writing a response (408 / write() false)
+  // Whole request body, from the end of its head: io_timeout_s alone lets a
+  // client that trickles a byte a minute hold a connection forever (slowloris
+  // on the body). 600 s still takes a max_body upload at ~0.45 MB/s. 408.
+  int body_timeout_s = 600;
   bool log_requests = false;       // one line per request on stderr: peer method path status bytes ms
   size_t thread_stack = 8 << 20;   // stack of connection threads (handlers run there)
 };

@@ -715,12 +715,28 @@ class DevModel {
     const std::vector<float> v = gfloats(n);
     return rt_.arena->copy(v.data(), v.size() * 4);
   }
+  // Rows of a GGUF matrix (ggml dims [K, N]): K must be a whole number (>= 1)
+  // of the type's blocks, or the row size is 0 (SIGFPE) or wrong (reads past
+  // the matrix on the GPU).
+  static int gguf_rows(const GGUFFile::Tensor& t, const std::string& n) {
+    const GGMLTypeInfo* ti = t.type == GGML_F32 ? nullptr : ggml_type_info(t.type);
+    if (t.type != GGML_F32 && !ti) fail("glm5: GGUF " + n + ": unknown tensor type " + std::to_string(t.type));
+    const int64_t block = ti ? ti->block : 1, bytes = ti ? ti->bytes : 4;
+    const int64_t K = t.dims.empty() ? 0 : t.dims[0];
+    if (K < block || K % block || K > INT32_MAX)
+      fail("glm5: GGUF " + n + ": rows " + std::to_string(K) + " wide are not a whole number of " + std::to_string(block) +
+           "-wide blocks");
+    const size_t row = size_t(K / block) * size_t(bytes);
+    if (t.nbytes % row || t.nbytes / row > size_t(INT32_MAX))
+      fail("glm5: GGUF " + n + ": " + std::to_string(t.nbytes) + " bytes are not whole rows of " + std::to_string(row));
+    return int(t.nbytes / row);
+  }
   // A GGUF matrix (ggml dims [K, N]); F32 ones run through ds4_gemv_f32.
   Mat gmat(const std::string& n) {
     const GGUFFile::Tensor& t = gtensor(n);
     Mat m;
+    m.N = gguf_rows(t, n);
     m.K = int(t.dims[0]);
-    m.N = int(t.nbytes / (t.type == GGML_F32 ? size_t(m.K) * 4 : size_t(m.K / ggml_type_info(t.type)->block * ggml_type_info(t.type)->bytes)));
     m.w = gcopy(n);
     if (t.type == GGML_F32) m.fmt = kF32;
     else m.fmt = kGG, m.gg = t.type;
@@ -755,7 +771,7 @@ class DevModel {
       const GGUFFile::Tensor& t = gtensor(n, &f);
       std::memcpy(static_cast<uint8_t*>(ptr(b)) + o, f->data(t), t.nbytes);
       o += t.nbytes;
-      N += int(t.nbytes / (t.type == GGML_F32 ? size_t(t.dims[0]) * 4 : size_t(t.dims[0] / ggml_type_info(t.type)->block * ggml_type_info(t.type)->bytes)));
+      N += gguf_rows(t, n);
     }
     m.w = b, m.N = N;
     return m;

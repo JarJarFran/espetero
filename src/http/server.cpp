@@ -196,6 +196,11 @@ struct Conn {
   Io read_head(bool first, size_t& len, int& status);
   Io read_line(std::string_view& line, size_t max_len);
   Io read_fixed(uint64_t n, std::string& body);
+  // The request body's deadline (Options::body_timeout_s, from read_body's
+  // start) and the next read's: the stall timeout, never past the body's.
+  Clock::time_point body_deadline = Clock::time_point::max();
+  Clock::time_point body_io_deadline() const { return std::min(after_seconds(s.opt.io_timeout_s), body_deadline); }
+  bool body_late() const { return Clock::now() >= body_deadline; }
   Io read_chunked(std::string& body);
 
   std::string build_head(const Response& r, int status, std::string_view type, int64_t length, bool chunked,
@@ -376,7 +381,8 @@ Io Conn::read_line(std::string_view& line, size_t max_len) {
     if (pending() > max_len + 1) return Io::Malformed;
     compact();
     from = in.size();
-    if (const Io r = fill(after_seconds(s.opt.io_timeout_s)); r != Io::Ok) return r;
+    if (body_late()) return Io::Timeout;
+    if (const Io r = fill(body_io_deadline()); r != Io::Ok) return r;
   }
 }
 
@@ -390,8 +396,12 @@ Io Conn::read_fixed(uint64_t n, std::string& body) {
   // The rest goes straight from the socket into the body, and never past it:
   // what follows belongs to the next (pipelined) request.
   size_t filled = body.size();
-  auto deadline = after_seconds(s.opt.io_timeout_s);
+  auto deadline = body_io_deadline();
   while (filled < n) {
+    if (body_late()) {
+      body.resize(filled);
+      return Io::Timeout;
+    }
     if (filled == body.size())  // grow the writable window geometrically
       body.resize(size_t(std::min<uint64_t>(n, filled + std::max<size_t>(filled, 256 << 10))));
     size_t got = 0;
@@ -400,7 +410,7 @@ Io Conn::read_fixed(uint64_t n, std::string& body) {
       return r;
     }
     filled += got;
-    deadline = after_seconds(s.opt.io_timeout_s);
+    deadline = body_io_deadline();
   }
   return Io::Ok;
 }
@@ -418,7 +428,8 @@ Io Conn::read_chunked(std::string& body) {
     for (uint64_t left = size; left > 0;) {
       if (pending() == 0) {
         compact();
-        if (const Io r = fill(after_seconds(s.opt.io_timeout_s)); r != Io::Ok) return r;
+        if (body_late()) return Io::Timeout;
+        if (const Io r = fill(body_io_deadline()); r != Io::Ok) return r;
       }
       const size_t take = size_t(std::min<uint64_t>(left, pending()));
       body.append(in, in_pos, take);
@@ -682,7 +693,10 @@ void Conn::serve() {
       iovec iov{const_cast<char*>(k100), sizeof k100 - 1};
       if (send_all(&iov, 1) != Io::Ok) break;
     }
-    if (const Io b = h.chunked ? read_chunked(req.body) : read_fixed(h.content_length, req.body); b != Io::Ok) {
+    body_deadline = after_seconds(s.opt.body_timeout_s);
+    const Io b = h.chunked ? read_chunked(req.body) : read_fixed(h.content_length, req.body);
+    body_deadline = Clock::time_point::max();
+    if (b != Io::Ok) {
       const int st = b == Io::TooLarge ? 413 : b == Io::Malformed ? 400 : b == Io::Timeout ? 408 : 0;
       if (st) {
         keep_alive = false;

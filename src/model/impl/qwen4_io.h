@@ -32,6 +32,18 @@ inline void pread_all(int fd, void* dst, size_t n, uint64_t off) {
   }
 }
 
+// The hash heads of a table, checked at load: as many as the configuration
+// says (bigram and trigram heads), each with a vocabulary of at least one row
+// (ngram_rows divides by it) and its rows [offset, offset + vocab) inside the table.
+inline void check_ngram_heads(const NgramTable& T, int heads, const std::string& where) {
+  if (heads < 1 || T.vocab.size() != size_t(heads) || T.offs.size() != size_t(heads))
+    fail(where + ": n-gram hash heads do not match the configuration");
+  for (size_t h = 0; h < size_t(heads); ++h)
+    if (T.vocab[h] < 1 || T.offs[h] < 0 || T.offs[h] > T.rows - T.vocab[h])
+      fail(where + ": n-gram hash head " + std::to_string(h) + " (offset " + std::to_string(T.offs[h]) + ", vocabulary " +
+           std::to_string(T.vocab[h]) + ") lies outside the table's " + std::to_string(T.rows) + " rows");
+}
+
 // The table rows of a token from its id c0, the previous id c1 and c2 (the id
 // before c1, or EOS when c1 is EOS): bigram heads hash (c0 M0) ^ (c1 M1),
 // trigram heads also ^ (c2 M2); row = offset_h + hash mod vocab_h.

@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -65,7 +66,14 @@ struct ChatEvent {
 // Parse an OpenAI chat request (throws RequestError 422 on invalid input).
 // run = false: the job is only rendered (token counts), never run, so a
 // decision-only model (Engine::generates() false) renders it without "head".
-ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run = true);
+// Images shared by several prepare_chat calls (/v1/systemone: one job per
+// question over the same photos): each URL is fetched, and each image decoded
+// and preprocessed, once; later calls copy the prepared image.
+struct ImageMemo {
+  std::map<std::string, std::string> fetched;     // http(s) URL -> its data URL
+  std::map<std::string, PreparedImage> prepared;  // data URL + '\n' + pixel budget -> the image
+};
+ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run = true, ImageMemo* memo = nullptr);
 // Parse an OpenAI completions request.
 ChatJob prepare_completion(Engine& engine, const json::Value& body);
 

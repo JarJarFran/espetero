@@ -69,7 +69,9 @@ class Reader {
       default: fail(path_ + ": expected an integer GGUF value");
     }
   }
-  void skip(uint32_t t) {
+  // Nested arrays: depth bounded (a crafted file would overflow the stack).
+  void skip(uint32_t t, int depth = 0) {
+    if (depth > 64) fail(path_ + ": GGUF metadata nested too deeply");
     if (t == kString) {
       str();
     } else if (t == kArray) {
@@ -79,7 +81,7 @@ class Reader {
         if (n > uint64_t(e_ - p_) / sz) fail(path_ + ": truncated GGUF array");
         p_ += n * sz;
       } else {
-        for (uint64_t i = 0; i < n; ++i) skip(et);
+        for (uint64_t i = 0; i < n; ++i) skip(et, depth + 1);
       }
     } else if (const size_t sz = scalar_size(t)) {
       need(sz);

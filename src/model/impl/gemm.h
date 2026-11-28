@@ -202,6 +202,8 @@ struct NormFinParamsHost {
 // moe_down_comb's; 1: lane-strided + simd_sum, rgemv EPI_ADDP's) and writes the
 // normalized fp16 rows. h: the residual rows (stride D floats), M rows.
 inline void norm_fin_encode(Enc& E, const NormLink& nl, id<MTLBuffer> h, size_t hoff, int M, int mode) {
+  // Mode 0 stages the P partials of a row in threadgroup memory (stage[256]).
+  if (mode == 0 && nl.P > 256) fail("norm_fin: " + std::to_string(nl.P) + " partials per row (at most 256)");
   const NormFinParamsHost np{nl.P, nl.ld, nl.D, nl.eps, mode};
   E.pipe("norm_fin");
   E.set(0, h, hoff);

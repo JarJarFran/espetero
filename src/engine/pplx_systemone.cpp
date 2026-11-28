@@ -31,6 +31,8 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 
 double round3(double x) { return std::round(x * 1000.0) / 1000.0; }
 
+constexpr size_t kMaxQuestions = 64;
+
 }  // namespace
 
 json::Value systemone(Engine& engine, const json::Value& body) {
@@ -45,6 +47,10 @@ json::Value systemone(Engine& engine, const json::Value& body) {
   const json::Value* questions = body.get("questions");
   if (!questions || !questions->is_object() || questions->size() == 0)
     invalid("questions: an object with at least one question");
+  // One head request (a thread and a rendered prompt) per question: bounded.
+  if (questions->size() > kMaxQuestions)
+    invalid("questions: at most " + std::to_string(kMaxQuestions) + " per request (got " +
+            std::to_string(questions->size()) + ")");
   for (const char* k : {"videos", "audio"})
     if (const json::Value* v = body.get(k); v && !v->is_null() && !(v->is_array() && v->size() == 0))
       invalid(std::string(k) + " are not supported for pplx-decider models");
@@ -63,9 +69,10 @@ json::Value systemone(Engine& engine, const json::Value& body) {
   std::vector<Decision> ds;
   std::vector<ChatJob> jobs;
   const json::Object& qs = questions->as_object();
+  ImageMemo memo;  // every question shows the same images: fetched and decoded once
   for (size_t i = 0; i < qs.keys.size(); ++i) {
     ds.push_back(encode(codes, *state, qs.keys[i], qs.vals[i], images, detail));
-    jobs.push_back(prepare_chat(engine, ds.back().chat));
+    jobs.push_back(prepare_chat(engine, ds.back().chat, true, &memo));
   }
   std::vector<std::future<Engine::HeadResult>> runs;
   for (const ChatJob& j : jobs)

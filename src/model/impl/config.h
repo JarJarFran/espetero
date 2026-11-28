@@ -108,6 +108,9 @@ struct Config {
   }
 
   void set_layers(int interval, const json::Value* types) {
+    // Layers layer_types does not name follow the interval (every interval-th is full attention).
+    if (interval <= 0 && !(types && types->is_array() && types->size() >= size_t(std::max(L, 0))))
+      fail("full_attention_interval " + std::to_string(interval) + ": must be at least 1");
     linear.clear();
     n_full = n_linear = 0;
     for (int i = 0; i < L; ++i) {
@@ -164,6 +167,8 @@ struct Config {
     const int G = H / Hkv;
     if (G != 1 && G != 2 && G != 3 && G != 4 && G != 6 && G != 8 && !(q4 && G == 12))
       fail("unsupported GQA group " + std::to_string(G));
+    if (q4 && (ngram_heads < 1 || ngram_heads > 64))
+      fail("unsupported qwen4_exp n-gram heads per n-gram " + std::to_string(ngram_heads) + " (1 to 64)");
     if (q4 && (hc != 4 || hc_rank % 64 || !E || ple_layer < 0 || ple_layer >= L || ngram != 3 || ple_conv_k != 4 ||
                idx_ratio != 4 || idx_hd != 128 || idx_kv != 1))
       fail("unsupported qwen4_exp geometry (4 residual streams, low rank a multiple of 64, MoE, n-gram 3 with conv 4, "
@@ -227,6 +232,8 @@ struct VisionConfig {
     if (gemma) {
       if (merge < 1 || tps != 1 || D % 64 || I % 8 || out != text_hidden || n_pos < 1 || hd % 4 || depth < 1)
         fail("unsupported Gemma 4 vision geometry");
+      // g4v_pool stages one row of D floats in threadgroup memory (float4 row[512]).
+      if (D > 2048) fail("unsupported Gemma 4 vision width " + std::to_string(D) + " (at most 2048)");
       return;
     }
     side = int(std::lround(std::sqrt(double(n_pos))));

@@ -549,7 +549,8 @@ inline void load_q4_ple(Model& m, const SafetensorsSource& src, const std::strin
   if (T.shards.empty()) fail(sh + ": no shards");
   int64_t total = 0;
   for (int64_t v : T.vocab) total += v;
-  if (total > T.rows || T.offs.back() + T.vocab.back() > T.rows) fail(sh + ": hash heads exceed the table");
+  check_ngram_heads(T, heads, sh);
+  if (total > T.rows) fail(sh + ": hash heads exceed the table");
   for (const std::string& f : T.files) {
     const int fd = ::open(f.c_str(), O_RDONLY);
     if (fd < 0) fail("cannot open " + f);
@@ -729,7 +730,7 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
   if (int(mult.size()) != c.ngram || int(T.vocab.size()) != heads || int(T.offs.size()) != heads)
     fail("qwen4exp: n-gram hash constants do not match the configuration");
   std::copy(mult.begin(), mult.end(), T.mult);
-  if (T.offs.back() + T.vocab.back() > T.rows) fail("qwen4exp: hash heads exceed the n-gram table");
+  check_ngram_heads(T, heads, "qwen4exp");
   NgramTable::Shard S;
   S.file = 0;
   S.w = t->offset;

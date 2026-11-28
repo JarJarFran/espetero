@@ -31,6 +31,18 @@ struct GemmaArgs {
   const std::string& s;
   size_t i = 0;
   bool ok = true;
+  // The text is model output (a prompt can make it emit any nesting): the
+  // recursion stops at kMaxDepth, as the JSON parser does at its own limit.
+  static constexpr int kMaxDepth = 64;
+  int depth = 0;
+  struct Nest {
+    GemmaArgs& a;
+    bool over;
+    explicit Nest(GemmaArgs& g) : a(g), over(++g.depth > kMaxDepth) {
+      if (over) a.ok = false, a.i = a.s.size();  // give up: every loop ends at once
+    }
+    ~Nest() { --a.depth; }
+  };
   static constexpr const char* kQ = "<|\"|>";
   bool at_quote() const { return s.compare(i, 5, kQ) == 0; }
   void ws() {
@@ -53,6 +65,8 @@ struct GemmaArgs {
     if (at_quote()) return json::Value(quoted());
     if (s[i] == '{') return object();
     if (s[i] == '[') {
+      const Nest nest(*this);
+      if (nest.over) return json::Value();
       ++i;
       json::Value a = json::Value::array();
       ws();
@@ -89,6 +103,8 @@ struct GemmaArgs {
   }
   json::Value object() {
     json::Value o = json::Value::object();
+    const Nest nest(*this);
+    if (nest.over) return o;
     ++i;  // {
     ws();
     if (i < s.size() && s[i] == '}') {

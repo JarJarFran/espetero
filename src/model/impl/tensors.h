@@ -125,6 +125,7 @@ class SafetensorsSource : public WeightSource {
                " (this build reads version 2, lane sub-blocks): convert the checkpoint again with espetero quantize");
         auto ov = overrides_.find(base);
         const int bits = ov != overrides_.end() ? ov->second.first : default_bits_;
+        check_quant(base, bits, 16);
         if (e.shape.size() != 2 && e.shape.size() != 3) fail(base + ": unexpected EQ rank");
         int64_t rows = 1;
         for (size_t i = 0; i + 1 < e.shape.size(); ++i) rows *= e.shape[i];
@@ -132,6 +133,10 @@ class SafetensorsSource : public WeightSource {
         if (e.shape.back() * 32 % bits || in % 64 || s->second.shape.back() * 16 != in ||
             sup->second.shape.back() != (in + 255) / 256 || sup->second.dtype != "F16")
           fail(base + ": EQ tensors do not match their width");
+        // Every row has its sub-scales and super-scales (the loader copies rows x row bytes of each).
+        if (lead_rows(s->second.shape) != rows || lead_rows(sup->second.shape) != rows)
+          fail(base + ": EQ .scales " + shape_str(s->second.shape) + " / .super " + shape_str(sup->second.shape) +
+               " do not have the weight's " + std::to_string(rows) + " rows");
         t.kind = TensorView::EQQuant;
         t.shape = {rows, in};
         t.bits = bits;
@@ -153,6 +158,7 @@ class SafetensorsSource : public WeightSource {
       auto ov = overrides_.find(base);
       const int bits = ov != overrides_.end() ? ov->second.first : default_bits_;
       const int group = ov != overrides_.end() ? ov->second.second : default_group_;
+      check_quant(base, bits, group);
       // Rank 2, or rank 3 for stacked experts ([E, out, in] read as [E * out, in]).
       if (e.shape.size() != 2 && e.shape.size() != 3) fail(base + ": unexpected quantized rank");
       int64_t rows = 1;
@@ -162,6 +168,13 @@ class SafetensorsSource : public WeightSource {
         fail(base + ": quantized shape does not match its width and group");
       if (s->second.dtype != "BF16" && s->second.dtype != "F16")
         fail(base + ": unsupported scale dtype " + s->second.dtype);
+      // Scales and biases: [rows, in / group] each, one 2-byte dtype for both (the loader copies rows x groups x 2 bytes).
+      if (lead_rows(s->second.shape) != rows)
+        fail(base + ": .scales " + shape_str(s->second.shape) + " does not have the weight's " + std::to_string(rows) +
+             " rows of " + std::to_string(in / group) + " groups");
+      if (z->second.shape != s->second.shape || z->second.dtype != s->second.dtype)
+        fail(base + ": .biases (" + z->second.dtype + " " + shape_str(z->second.shape) + ") differ from .scales (" +
+             s->second.dtype + " " + shape_str(s->second.shape) + ")");
       t.kind = TensorView::MLXQuant;
       t.shape = {rows, in};
       t.bits = bits;
@@ -217,6 +230,26 @@ class SafetensorsSource : public WeightSource {
     size_t offset = 0, nbytes = 0;
     int file = 0;
   };
+
+  // The config's quantization of a matrix, before its values divide anything:
+  // bits 1-8 and a positive group (the loader and the kernels check which ones they run).
+  static void check_quant(const std::string& base, int bits, int group) {
+    if (bits < 1 || bits > 8 || group < 1)
+      fail(base + ": quantization bits " + std::to_string(bits) + ", group_size " + std::to_string(group) +
+           " in config.json (bits 1 to 8, group_size at least 1)");
+  }
+  // Rows of a [..., cols] shape (the product of its leading dimensions; -1: rank 0).
+  static int64_t lead_rows(const std::vector<int64_t>& shape) {
+    if (shape.empty()) return -1;
+    int64_t r = 1;
+    for (size_t i = 0; i + 1 < shape.size(); ++i) r *= shape[i];
+    return r;
+  }
+  static std::string shape_str(const std::vector<int64_t>& shape) {
+    std::string out = "[";
+    for (size_t i = 0; i < shape.size(); ++i) out += (i ? ", " : "") + std::to_string(shape[i]);
+    return out + "]";
+  }
 
   // Bytes per element of the safetensors dtypes (0: unknown, not checked).
   static size_t dtype_bytes(const std::string& t) {

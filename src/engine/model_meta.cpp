@@ -67,8 +67,8 @@ class GgufMeta {
     bool ok = false;
     try {
       ok = parse(wanted, why);
-    } catch (const std::exception&) {
-      why = "truncated GGUF metadata";
+    } catch (const std::exception& e) {
+      why = std::strcmp(e.what(), "truncated") == 0 ? "truncated GGUF metadata" : e.what();
     }
     ::munmap(base, size);
     return ok;
@@ -144,7 +144,9 @@ class GgufMeta {
     }
     return v;
   }
-  void skip(uint32_t t) {
+  // Nested arrays: depth bounded (a crafted file would overflow the stack).
+  void skip(uint32_t t, int depth = 0) {
+    if (depth > 64) throw std::runtime_error("GGUF metadata nested too deeply");
     if (t == 8) {
       const uint64_t n = u64();
       need(n);
@@ -156,7 +158,7 @@ class GgufMeta {
         if (n > uint64_t(e_ - p_) / w) throw std::runtime_error("truncated");
         p_ += n * w;
       } else {
-        for (uint64_t i = 0; i < n; ++i) skip(et);
+        for (uint64_t i = 0; i < n; ++i) skip(et, depth + 1);
       }
     } else if (const size_t w = width(t)) {
       need(w);

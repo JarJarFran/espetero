@@ -60,6 +60,23 @@ const char* kE4b = R"({"model_type": "gemma4", "text_config": {"model_type": "ge
 
 void config_tests() {
   {
+    // full_attention_interval divides the layer index: 0 is refused (it was a SIGFPE), 4 sets the pattern.
+    std::string why;
+    try {
+      native::config_from_mlx(json::parse(R"({"model_type": "qwen3_5", "num_hidden_layers": 8, "full_attention_interval": 0})"));
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    check(why.find("full_attention_interval 0: must be at least 1") != std::string::npos, "config: interval 0 refused: " + why);
+    try {
+      const native::Config c =
+          native::config_from_mlx(json::parse(R"({"model_type": "qwen3_5", "num_hidden_layers": 8, "full_attention_interval": 4})"));
+      check(c.n_full == 2 && c.n_linear == 6, "config: interval 4");
+    } catch (const std::exception& e) {
+      check(false, std::string("config: interval 4: ") + e.what());
+    }
+  }
+  {
     const native::Config c = native::config_from_gemma(json::parse(kDense));
     check(c.gemma && c.D == 5376 && c.I == 21504 && c.L == 6 && c.H == 32, "dense: sizes");
     check(c.Hkv == 16 && c.Hkv_g == 4 && c.HD == 256 && c.HDg == 512 && c.k_eq_v, "dense: heads");
@@ -134,6 +151,19 @@ void tool_tests() {
   // An unterminated call (the reply was cut) still parses what is complete.
   before = parse_gemma_tool_calls("<|tool_call>call:f{a:1}", calls);
   check(calls.is_array() && calls.size() == 1 && args_of(calls, 0) == R"({"a":1})", "tool: no closing mark");
+  // Nesting is bounded (model output: a run of brackets must not overflow the stack).
+  before = parse_gemma_tool_calls("<|tool_call>call:f{a:" + std::string(200000, '[') + "}<tool_call|>", calls);
+  check(calls.is_array() && calls.size() == 1, "tool: deep [ nesting stops");
+  std::string deep = "<|tool_call>call:f{";
+  for (int k = 0; k < 100000; ++k) deep += "a:{";
+  before = parse_gemma_tool_calls(deep + "}<tool_call|>", calls);
+  check(calls.is_array() && calls.size() == 1, "tool: deep { nesting stops");
+  // Up to the limit it still parses.
+  std::string ok = "<|tool_call>call:f{a:" + std::string(60, '[') + "1" + std::string(60, ']') + "}<tool_call|>";
+  before = parse_gemma_tool_calls(ok, calls);
+  check(calls.is_array() && calls.size() == 1 &&
+            args_of(calls, 0) == "{\"a\":" + std::string(60, '[') + "1" + std::string(60, ']') + "}",
+        "tool: 60 levels parse");
 }
 
 }  // namespace
@@ -157,6 +187,17 @@ void vision_config_tests() {
     ok = false;
   }
   check(ok && v.hd == 72, "vision: validates (head dim 72)");
+  {  // wider than g4v_pool's threadgroup row (2048): refused, not a threadgroup memory overrun
+    native::VisionConfig w = v;
+    w.D = 2560, w.heads = 32;  // head dim 80, a multiple of 64 wide
+    std::string why;
+    try {
+      w.validate(2816);
+    } catch (const std::exception& e) {
+      why = e.what();
+    }
+    check(why == "unsupported Gemma 4 vision width 2560 (at most 2048)", "vision: D 2560 refused: " + why);
+  }
   ok = false;
   try {
     native::vision_from_gemma(json::parse(R"({"vision_config": {"use_clipped_linears": true}})"), 2816);
