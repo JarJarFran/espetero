@@ -715,6 +715,19 @@ inline std::string out_dir(const Args& a) {
 
 inline std::string bin(const Args& a) { return a.get("bin", "build/espetero"); }
 
+// Where big files go (checkpoints, captures): --tmp, else $E2E_TMP/GROUP-PID, else $TMPDIR/espetero-e2e-GROUP-PID.
+inline std::string tmp_dir(const Args& a) {
+  std::string t = a.get("tmp", "");
+  if (t.empty()) {
+    const char* e = std::getenv("E2E_TMP");
+    const char* td = std::getenv("TMPDIR");
+    t = (e && *e) ? std::string(e) + "/" + a.group + "-" + std::to_string(::getpid())
+                  : std::string(td && *td ? td : "/tmp") + "/espetero-e2e-" + a.group + "-" + std::to_string(::getpid());
+  }
+  mkdirs(t);
+  return t;
+}
+
 // Serve arguments every group uses: greedy comparisons need the undrafted path.
 inline std::vector<std::string> serve_args(const std::string& model, std::vector<std::string> extra = {}) {
   std::vector<std::string> v{"--model", model, "--context", "4096", "--users", "1", "--no-webui", "--speculation", "off"};

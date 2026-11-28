@@ -113,11 +113,11 @@ E2E_GROUP("api", "the HTTP API's consistency on --model: streams, tokenize, usag
   return res.finish(out);
 }
 
-// quant --model BF16_DIR --tmp DIR [--preset eqd4m]: two runs give the same checkpoint, it serves, --only is a subset.
+// quant --model BF16_DIR [--tmp DIR] [--preset eqd4m]: two runs give the same checkpoint, it serves, --only is a subset.
 E2E_GROUP("quant", "quantize --model BF16 twice (--calib none): bit-identical, servable, --only a subset of it") {
   Results res;
-  const std::string out = out_dir(args), m = args.need("model"), T = args.need("tmp"), preset = args.get("preset", "eqd4m");
-  mkdirs(T);
+  const std::string out = out_dir(args), m = args.need("model"), T = tmp_dir(args), preset = args.get("preset", "eqd4m");
+  res.info("tmp", T);
   const std::string B = bin(args);
   const int r1 = run({B, "quantize", "--model", m, "--preset", preset, "--calib", "none", "--out", T + "/q1"}, out + "/q1.log");
   const int r2 = run({B, "quantize", "--model", m, "--preset", preset, "--calib", "none", "--out", T + "/q2"}, out + "/q2.log");
