@@ -102,7 +102,8 @@ struct SourceRef {
   std::string revision;  // "" = main
 };
 // Whether `model` is ORG/NAME[@REVISION]: not an existing path, a repo id
-// parse_ref accepts without a ":QUANT", and a revision of [A-Za-z0-9._/-].
+// parse_ref accepts without a ":QUANT", and a revision of [A-Za-z0-9._/-]
+// (no "..", no leading or trailing '/').
 bool parse_source(const std::string& model, SourceRef& out);
 
 // The files of a repository (paths relative to its root) that quantize
@@ -115,7 +116,8 @@ std::vector<std::string> source_files(const std::vector<std::string>& files);
 // complete (config.json, tokenizer.json and every weight file): the snapshot
 // the revision names (refs/<revision>, or the commit itself), else the newest
 // one. Otherwise, unless `offline`, the repository's listing at the revision
-// (no file yet), the disk check (the bytes of source_files() not in the
+// (no file yet; config.json, tokenizer.json and *.safetensors required), the
+// disk check (the bytes of source_files() not in the
 // cache's blobs against the free space of the cache's disk, refused with
 // both numbers before anything is written; ESPETERO_HUB_DISK_FREE, in
 // bytes, stands in for the free space in tests), the files and sizes

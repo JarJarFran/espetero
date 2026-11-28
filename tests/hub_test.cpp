@@ -1411,6 +1411,7 @@ static void test_quantize_source(FakeHub& hub) {
   CHECK(hub::parse_source("acme/Bf16@refs/pr/1", s) && s.revision == "refs/pr/1");
   CHECK(!hub::parse_source("acme/Bf16@", s));
   CHECK(!hub::parse_source("acme/Bf16@a b", s));
+  CHECK(!hub::parse_source("acme/Bf16@../../x", s) && !hub::parse_source("acme/Bf16@/x", s));
   CHECK(!hub::parse_source("acme/Bf16:Q4_K_M", s));
   CHECK(!hub::parse_source("a/b/c", s));
   CHECK(!hub::parse_source("", s));
@@ -1484,6 +1485,11 @@ static void test_quantize_source(FakeHub& hub) {
   hub.repos["acme/BinOnly"] = small_repo(commit, {{"config.json", k4BConfig}, {"pytorch_model.bin", "x"}});
   e = error_of([] { hub::resolve_source({"acme/BinOnly", ""}, false); });
   CHECK_MSG(contains(e, "not a checkpoint quantize reads"), e);
+  hub.repos["acme/NoTok"] = small_repo(commit, {{"config.json", k4BConfig}, {"model.safetensors", safetensors({{"w", {"BF16", 64}}})}});
+  e = error_of([] { hub::resolve_source({"acme/NoTok", ""}, false); });
+  CHECK_MSG(contains(e, "not a checkpoint quantize reads"), e);
+  struct stat nst;
+  CHECK(::stat((cache + "/models--acme--NoTok").c_str(), &nst) != 0);  // nothing written
   env("HF_ENDPOINT", "");
 }
 

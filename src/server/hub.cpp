@@ -694,7 +694,7 @@ bool parse_source(const std::string& model, SourceRef& out) {
   std::string rev;
   if (at != std::string::npos) {
     rev = model.substr(at + 1);
-    if (rev.empty()) return false;
+    if (rev.empty() || rev.front() == '/' || rev.back() == '/' || rev.find("..") != std::string::npos) return false;
     for (const char ch : rev)
       if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '.' && ch != '_' && ch != '-' && ch != '/') return false;
   }
@@ -743,8 +743,8 @@ std::string resolve_source(const SourceRef& ref, bool offline) {
   const std::vector<std::string> files = source_files(all);
   bool weights = false;
   for (const std::string& f : files) weights = weights || ends_with(lower(f), ".safetensors");
-  if (!info.find("config.json") || !weights)
-    throw Error(id + " has no config.json and *.safetensors weights: not a checkpoint quantize reads");
+  if (!info.find("config.json") || !info.find("tokenizer.json") || !weights)
+    throw Error(id + " has no config.json, tokenizer.json and *.safetensors weights: not a checkpoint quantize reads");
   // The disk, before anything is written: the bytes not in the cache's blobs.
   int64_t total = 0, need = 0;
   for (const std::string& f : files) {
