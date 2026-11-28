@@ -181,8 +181,8 @@ encoders receive the merged fp32 rows. A matrix the adapter names that no rule
 encodes is written as the merged fp32 values.
 
 `config.json` records the adapter under `eq_format.lora`: its `path` and a
-`hash` (FNV-1a 64 of `adapter_config.json` and of the name and size of each
-file in the adapter directory). The adapter is refused, before anything is
+`hash` (FNV-1a 64 of `adapter_config.json` and of the name, size and bytes of
+each file in the adapter directory: two checkpoints of one training differ). The adapter is refused, before anything is
 captured or written, when `lora.h` refuses it (DoRA, `modules_to_save`, a
 `peft_type` other than LORA, embedding adapters, no lora_A / lora_B pairs), when
 it names a matrix the checkpoint does not serve as itself, and with an MLX or

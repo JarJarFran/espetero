@@ -910,7 +910,8 @@ const char* kUsage =
     "             rank_pattern, alpha_pattern): a fine-tune to an EQ checkpoint in one command\n";
 
 // The adapter's identity for config.json: FNV-1a 64 of adapter_config.json's bytes and of the
-// name and size of each regular file in the adapter directory (sorted by name).
+// name, size and bytes of each regular file in the adapter directory (sorted by name), so two
+// checkpoints of one training (same config, same file sizes) get different hashes.
 std::string lora_hash(const std::string& dir) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&](const void* p, size_t n) {
@@ -930,13 +931,18 @@ std::string lora_hash(const std::string& dir) {
     ::closedir(d);
   }
   std::sort(files.begin(), files.end());
+  std::vector<char> buf(1 << 20);
   for (const auto& [n, sz] : files) {
     mix(n.data(), n.size() + 1);
     mix(&sz, sizeof sz);
+    FILE* f = std::fopen((dir + "/" + n).c_str(), "rb");
+    if (!f) fail("--lora: cannot read " + dir + "/" + n);
+    for (size_t got; (got = std::fread(buf.data(), 1, buf.size(), f)) > 0;) mix(buf.data(), got);
+    std::fclose(f);
   }
-  char buf[17];
-  std::snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
-  return buf;
+  char hex[17];
+  std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+  return hex;
 }
 
 struct Args {
