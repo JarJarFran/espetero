@@ -649,6 +649,91 @@ inline uint64_t st_data_bytes(const std::map<std::string, Tensor>& idx) {
   return n;
 }
 
+// A tensor's values as floats (F32, F16, BF16); empty for another dtype.
+inline std::vector<float> st_floats(const Tensor& t) {
+  const std::string b = st_bytes(t);
+  std::vector<float> v;
+  if (t.dtype == "F32") {
+    v.resize(b.size() / 4);
+    std::memcpy(v.data(), b.data(), v.size() * 4);
+  } else if (t.dtype == "BF16" || t.dtype == "F16") {
+    v.resize(b.size() / 2);
+    for (size_t i = 0; i < v.size(); ++i) {
+      uint16_t h;
+      std::memcpy(&h, b.data() + 2 * i, 2);
+      if (t.dtype == "BF16") {
+        const uint32_t u = uint32_t(h) << 16;
+        std::memcpy(&v[i], &u, 4);
+      } else {
+        v[i] = float(*reinterpret_cast<const _Float16*>(&h));
+      }
+    }
+  }
+  return v;
+}
+
+struct NewTensor {
+  std::string dtype;
+  std::vector<int64_t> shape;
+  std::string bytes;
+};
+
+// Write a safetensors file (names sorted, header padded to 8 bytes).
+inline bool st_write(const std::string& path, const std::map<std::string, NewTensor>& ts,
+                     const std::map<std::string, std::string>& meta = {}) {
+  Value h = Value::object();
+  if (!meta.empty()) {
+    Value m = Value::object();
+    for (const auto& [k, v] : meta) m.set(k, Value(v));
+    h.set("__metadata__", m);
+  }
+  uint64_t off = 0;
+  for (const auto& [k, t] : ts) {
+    Value sh = Value::array();
+    for (int64_t d : t.shape) sh.push_back(Value(d));
+    h.set(k, obj({{"dtype", Value(t.dtype)}, {"shape", sh}, {"data_offsets", arr({Value(off), Value(off + t.bytes.size())})}}));
+    off += t.bytes.size();
+  }
+  std::string hs = json::dump(h);
+  while (hs.size() % 8) hs += ' ';
+  FILE* f = std::fopen(path.c_str(), "wb");
+  if (!f) return false;
+  const uint64_t n = hs.size();
+  bool ok = std::fwrite(&n, 8, 1, f) == 1 && std::fwrite(hs.data(), 1, hs.size(), f) == hs.size();
+  for (const auto& [_, t] : ts) ok = ok && std::fwrite(t.bytes.data(), 1, t.bytes.size(), f) == t.bytes.size();
+  return std::fclose(f) == 0 && ok;
+}
+
+// A 2-D F32 tensor transposed ([r, c] -> [c, r]).
+inline NewTensor transpose_f32(const Tensor& t) {
+  const std::vector<float> v = st_floats(t);
+  const int64_t r = t.shape.at(0), c = t.shape.at(1);
+  std::vector<float> o(v.size());
+  for (int64_t i = 0; i < r; ++i)
+    for (int64_t j = 0; j < c; ++j) o[size_t(j * r + i)] = v[size_t(i * c + j)];
+  NewTensor n{"F32", {c, r}, std::string(reinterpret_cast<const char*>(o.data()), o.size() * 4)};
+  return n;
+}
+
+inline bool copy_file(const std::string& from, const std::string& to) { return write_file(to, read_file(from)); }
+
+// `espetero quantize ARGS` to OUT/q-NAME.log: the exit code and the log.
+inline std::pair<int, std::string> quantize(const std::string& b, const std::string& out, const std::string& name,
+                                            std::vector<std::string> a, const std::string& cwd = "") {
+  a.insert(a.begin(), {b, "quantize"});
+  const std::string log = out + "/q-" + name + ".log";
+  const int rc = run(a, log, 7200, cwd);
+  return {rc, read_file(log)};
+}
+
+inline Value json_file(const std::string& p) {
+  try {
+    return json::parse(read_file(p));
+  } catch (const std::exception&) {
+    return Value();
+  }
+}
+
 struct StDiff {
   size_t a = 0, b = 0, only_a = 0, only_b = 0, differ = 0;
   std::vector<std::string> examples;
