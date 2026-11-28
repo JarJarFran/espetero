@@ -581,3 +581,55 @@ kernel void ink_gemm_bf16(device const ushort* W [[buffer(0)]], device const flo
     if (m < p.M && n < p.N) Y[ulong(m) * ulong(p.ys) + ulong(n)] = ys_[sg][r][c];
   }
 }
+
+// glm5_route with an exact sigmoid (precise::exp): the routing must pick the experts the CPU path (and the
+// reference) picks; the fast exp differs between GPU generations and flips near-tied experts.
+kernel void ink_route(device const float* L [[buffer(0)]], device const float* bias [[buffer(1)]],
+                       device int* sel [[buffer(2)]], device float* wout [[buffer(3)]],
+                       constant Glm5RouteP& p [[buffer(4)]], uint m [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int PER = 16;
+  float sc[PER], b[PER];
+  for (int i = 0; i < PER; ++i) {
+    const int e = int(lane) + 32 * i;
+    if (e < p.E) {
+      sc[i] = 1.0f / (1.0f + precise::exp(-L[ulong(m) * ulong(p.E) + ulong(e)]));
+      b[i] = sc[i] + bias[e];
+    } else {
+      sc[i] = 0.0f;
+      b[i] = -INFINITY;
+    }
+  }
+  float tot = 0.0f;
+  int chosen[8];
+  float cw[8];
+  for (int r = 0; r < p.k; ++r) {
+    float best = -INFINITY;
+    int bi = INT_MAX;
+    for (int i = 0; i < PER; ++i) {
+      const int e = int(lane) + 32 * i;
+      if (b[i] > best || (b[i] == best && e < bi)) best = b[i], bi = e;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ob = simd_shuffle_xor(best, ushort(off));
+      const int oi = simd_shuffle_xor(bi, ushort(off));
+      if (ob > best || (ob == best && oi < bi)) best = ob, bi = oi;
+    }
+    chosen[r] = bi;
+    const int owner = bi % 32, slot = bi / 32;
+    float s = 0.0f;
+    for (int i = 0; i < PER; ++i)
+      if (int(lane) == owner && i == slot) {
+        s = sc[i];
+        b[i] = -INFINITY;
+      }
+    s = simd_sum(s);
+    cw[r] = s;
+    tot += s;
+  }
+  if (lane == 0)
+    for (int r = 0; r < p.k; ++r) {
+      sel[ulong(m) * ulong(p.k) + ulong(r)] = chosen[r];
+      wout[ulong(m) * ulong(p.k) + ulong(r)] = cw[r] / (tot + 1e-20f) * p.route_scale;
+    }
+}

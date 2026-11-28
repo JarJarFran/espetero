@@ -409,7 +409,19 @@ class DevModel {
         const std::vector<float> a13 = floats(x + "w13_weight_amax"), d13 = floats(x + "w13_weight_outer_scale_denominator");
         const std::vector<float> a2 = floats(x + "w2_weight_amax"), d2 = floats(x + "w2_weight_outer_scale_denominator");
         if (int(a13.size()) != c_.E || int(a2.size()) != c_.E || d13.size() != 1 || d2.size() != 1) fail("inkling2: NVFP4 factors");
-        for (int i = 0; i < c_.E; ++i) e.f13.push_back(a13[size_t(i)] / d13[0]), e.f2.push_back(a2[size_t(i)] / d2[0]);
+        // ESPETERO_INKLING_AMAX_BF16=1 (diagnostic): amax and the denominator rounded to bf16 first, as transformers'
+        // loader does (it casts every source of the dequantization to the parameter dtype). The checkpoint stores fp32.
+        static const bool amax_bf16 = std::getenv("ESPETERO_INKLING_AMAX_BF16") && std::atoi(std::getenv("ESPETERO_INKLING_AMAX_BF16"));
+        auto r = [](float v) {
+          if (!amax_bf16) return v;
+          uint32_t u;
+          std::memcpy(&u, &v, 4);
+          u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+          std::memcpy(&v, &u, 4);
+          return v;
+        };
+        for (int i = 0; i < c_.E; ++i)
+          e.f13.push_back(r(a13[size_t(i)]) / r(d13[0])), e.f2.push_back(r(a2[size_t(i)]) / r(d2[0]));
       } else if (t13.dtype == "F8_E4M3") {
         e.fmt = 1;
         if (int(t13.shape[2]) != c_.D || int(t2.shape[2]) != c_.I || t(x + "w13_weight_scale").dtype != "U8") fail("inkling2: " + x + ": MXFP8 layout");
@@ -753,7 +765,7 @@ class DevModel {
         int M, E, k;
         float rs;
       } p{T, c_.E, K, c_.route_scale};
-      E.pipe("glm5_route");
+      E.pipe("ink_route");
       E.set(0, RL_);
       E.set(1, w.bias);
       E.set(2, RSEL_);
