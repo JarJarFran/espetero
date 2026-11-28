@@ -146,7 +146,16 @@ int main(int argc, char** argv) {
   }
   CHECK(refuses([] { parse_calib_mix("a.safetensors:0.5,b.safetensors"); }, "has none"));
   CHECK(refuses([] { parse_calib_mix("a.safetensors:-1,b.safetensors:2"); }, ">= 0"));
-  CHECK(refuses([] { parse_calib_mix("a.safetensors:0,b.safetensors:0"); }, "sum to 0"));
+  CHECK(refuses([] { parse_calib_mix("a.safetensors:0,b.safetensors:0"); }, "finite number > 0"));
+  CHECK(refuses([] { parse_calib_mix("a.safetensors:1e308,b.safetensors:1e308"); }, "finite number > 0"));
+  {  // the weights normalized as tools/calib_mix.py does: by Python's sum() (compensated since 3.12),
+     // 0.1 + 0.2 + 0.3 = 0.6 there, 0.6000000000000001 summed left to right
+    const auto w = calib_mix_weights(parse_calib_mix("a:0.1,b:0.2,c:0.3"));
+    CHECK(w.size() == 3 && w[0] == 0.1 / 0.6 && w[1] == 0.2 / 0.6 && w[2] == 0.3 / 0.6);
+    CHECK(w[0] == 0.16666666666666669 && w[1] == 0.33333333333333337 && w[2] == 0.5);  // numpy's, Python 3.13
+    const auto w2 = calib_mix_weights(parse_calib_mix("a:0.6,b:0.4"));
+    CHECK(w2.size() == 2 && w2[0] == 0.6 && w2[1] == 0.4);
+  }
 
   // The mix against the explicit sums
   calib_mix(parse_calib_mix(D + "/a.safetensors:0.6," + D + "/b.safetensors:0.4"), D + "/mix.safetensors");

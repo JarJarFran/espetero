@@ -25,8 +25,14 @@ struct CalibSource {
 
 // The sources of a --calib value written PATH:W[,PATH:W...]; empty when no
 // item carries a weight (a plain file or comma-separated parts: read as one, as
-// before). Fails when only some items carry one, or on a negative weight.
+// before). Fails when only some items carry one, on a negative weight, or when
+// the weights do not sum to a finite number > 0.
 std::vector<CalibSource> parse_calib_mix(const std::string& spec);
+
+// The normalized weights w_j / sum: the sum as tools/calib_mix.py takes it,
+// Python's sum() (compensated since Python 3.12; the plain sum for two
+// weights). Fails unless the sum is finite and > 0.
+std::vector<double> calib_mix_weights(const std::vector<CalibSource>& src);
 
 // Writes the mix of `src` to `out` (one safetensors file). Fails, naming the
 // file and tensor, when the sources are not statistics of the same model:

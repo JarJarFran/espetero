@@ -208,7 +208,8 @@ ranges (`--calib-layers A:B`, merged with `tools/calib_merge.py`) or, for
 Flash-Next, with the forward of a smaller checkpoint (`--calib-model`).
 Captures of different texts mix with no new forward:
 `--calib A.calib.safetensors:0.6,B.calib.safetensors:0.4` gives every source
-a weight (normalized to sum 1; the parts of a `--calib-layers` capture are
+a weight (normalized to sum 1 by Python's `sum()`, as the tool does: compensated
+since Python 3.12; the parts of a `--calib-layers` capture are
 joined with `+`, as in `a-0-32.safetensors+a-32-64.safetensors:0.5`). The mix
 is the math of `tools/calib_mix.py OUTDIR W:FILES ...`, which still works:
 per matrix the weighted sum of the full E[x x^T] when every source has one

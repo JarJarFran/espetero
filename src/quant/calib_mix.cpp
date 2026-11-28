@@ -117,6 +117,24 @@ inline float full_at(const T& t, size_t i, size_t j) {
 
 inline float diag_at(const T& t, size_t i) { return t.kind == 'D' ? t.p[i] : full_at(t, i, i); }
 
+// Python's sum() of floats (CPython 3.12 and later: Neumaier's compensated sum), the sum
+// tools/calib_mix.py normalizes the weights by; with two weights it is the plain sum.
+double py_sum(const std::vector<CalibSource>& cs) {
+  double f = 0, c = 0;
+  for (size_t j = 0; j < cs.size(); ++j) {
+    const double x = cs[j].weight;
+    if (j == 0) {
+      f = 0.0 + x;
+      continue;
+    }
+    const double t = f + x;
+    c += std::fabs(f) >= std::fabs(x) ? (f - t) + x : (x - t) + f;
+    f = t;
+  }
+  if (c != 0 && std::isfinite(c)) f += c;
+  return f;
+}
+
 }  // namespace
 
 std::vector<CalibSource> parse_calib_mix(const std::string& spec) {
@@ -151,10 +169,17 @@ std::vector<CalibSource> parse_calib_mix(const std::string& spec) {
   if (weighted != out.size())
     fail("--calib: a mix gives every file a weight (PATH:W,PATH:W,...; parts of one capture joined with '+'): " + unweighted +
          " has none");
-  double sum = 0;
-  for (const CalibSource& s : out) sum += s.weight;
-  if (!(sum > 0)) fail("--calib: the weights of a mix sum to 0");
+  const double sum = py_sum(out);
+  if (!(sum > 0) || !std::isfinite(sum)) fail("--calib: the weights of a mix must sum to a finite number > 0");
   return out;
+}
+
+std::vector<double> calib_mix_weights(const std::vector<CalibSource>& cs) {
+  const double sum = py_sum(cs);
+  if (!(sum > 0) || !std::isfinite(sum)) fail("--calib: the weights of a mix must sum to a finite number > 0");
+  std::vector<double> w(cs.size());
+  for (size_t j = 0; j < cs.size(); ++j) w[j] = cs[j].weight / sum;
+  return w;
 }
 
 void calib_mix(const std::vector<CalibSource>& cs, const std::string& out) {
@@ -171,11 +196,7 @@ void calib_mix(const std::vector<CalibSource>& cs, const std::string& out) {
           fail("--calib-out " + out + " is a source of the mix");
       }
   }
-  // Normalized weights: w_j / sum (sum left to right, as Python's sum)
-  double sum = 0;
-  for (const CalibSource& c : cs) sum += c.weight;
-  std::vector<double> w(cs.size());
-  for (size_t j = 0; j < cs.size(); ++j) w[j] = cs[j].weight / sum;
+  const std::vector<double> w = calib_mix_weights(cs);
 
   // Same model: the same matrices, widths, expert statistics, expert weighting and model id
   const Src& s0 = s[0];
