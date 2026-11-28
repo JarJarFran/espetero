@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`espetero quantize --calib A.calib.safetensors:0.6,B.calib.safetensors:0.4`**: encodes with the weighted mix of earlier calibration captures of the model (weights normalized to sum 1, parts of a capture joined with `+`), the math of `tools/calib_mix.py` bit for bit, saved to `--calib-out` (default `OUT.calib.safetensors`). Every statistic is mixed: full or packed E[x x^T] (diagonals when a source has only those), per-expert diagonals and E[x x^T], routing counts and token counts. Sources of another model (another matrix set, width or expert shape, expert weighting or metadata `model`) are refused with the file and tensor named. A `--calib` value without weights is read as before ([docs/quantize.md](docs/quantize.md)); `make test` runs `build/calib_mix_test`.
+
 ## 0.3.0 (2026-11-28)
 
 - **LingSante-3.1-air-VL** (`bailing_moe_v3_vl`: Kimi-delta-attention and MLA layers, 512-expert MoE with an ungated shared expert, a SwiGLU limit on the last layers) from MLX affine checkpoints, text and images, checked layer by layer against an fp32 numpy reference of the BF16 shards (`tools/lingsante_ref.py`, design and checks in [docs/lingsante.md](docs/lingsante.md)). `espetero quantize` takes it (its calibration taps include the clamped MLP activations; `tests/clamp_taps.mm`). Known limit: its chats get no prompt checkpoints yet (its `<role>` turn headers are not recognised), so every turn reads the whole conversation again.
