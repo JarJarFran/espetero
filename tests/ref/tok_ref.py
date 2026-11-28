@@ -77,6 +77,9 @@ HF_LFM2_16 = os.environ.get("TOK_REF_LFM2_16") or _hub("LiquidAI/LFM2.5-VL-1.6B"
 # its tokenizer.json, tokenizer_config.json and chat_template.jinja; compared when given or cached.
 HF_GLM5 = os.environ.get("TOK_REF_GLM5") or _hub("zai-org/GLM-5.3-Flash")
 GGUF_GLM5 = os.environ.get("TOK_REF_GGUF_GLM5")  # the first shard of unsloth's GLM-5.3-Flash GGUF (it holds the tokenizer)
+# LingSante (inclusionAI Ling 3.x: Qwen2's regex spelled with possessives, NFC): a directory with its tokenizer.json,
+# tokenizer_config.json and chat_template.jinja (the converted model dir); compared when given.
+HF_LING = os.environ.get("TOK_REF_LING")
 LLAMA3_RE = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|"
              r"\s*[\r\n]+|\s+(?!\S)|\s+")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -474,7 +477,42 @@ def build_corpus():
                "😀" * 2000, "中" * 5000, "!" * 3000, "-=" * 2000, "é" * 3000, "e" + C(0x301) * 500,
                "".join(R.choice(LANG_SAMPLES) for _ in range(40)).replace(" ", ""),
                "Supercalifragilisticexpialidocious" * 100, "ـ" * 1000, C(0xFFFD) * 1000]
+    corpus += pretok_boundaries()
     return corpus
+
+
+def pretok_boundaries():
+    """Systematic strings at the pre-tokenizer pieces' edges (no randomness, appended last so the rest of the
+    corpus is unchanged): punctuation runs before CR/LF, a non-letter before letters, digits after letters, a
+    space before punctuation, mixed CR/LF runs with spaces around them, and all four in one string."""
+    P = ["!", "...", "?!", ")", "\u2014", "\u00ab\u00bb", "#$", "'", "''", "\u2019", "%)", "*/"]
+    E = ["\r\n", "\n", "\r", "\r\n\n", "\n\r\n", "\n\n", " \r\n", "\r\n ", "\r\n\n  ", "  \r\n\n ",
+         "\t\r\n", "\u3000\n", "\n\u00a0", "\r\r\n", ""]
+    L = ["abc", "Abc", "\u00fcn\u00ef", "\u65e5\u672c", "caf\u00e9", "a\u0301b", "\u03a9"]
+    D = ["1", "123", "\u0663\u0664", "\u00b2", "\u216b"]
+    X = [" ", "-", "_", "'", '"', "(", "@", "\t", "\u00a0", "\u200b"]
+    S = ["", " ", "  ", "\t", " \t "]
+    out = []
+    for p in P:
+        for e in E:
+            out += [p + e, p + e + "x", "a" + p + e, " " + p + e + "b"]
+    for x in X:
+        for l in L:
+            out += [x + l, "1" + x + l, x + x + l]
+    for l in L:
+        for d in D:
+            out += [l + d, l + d + l, l + " " + d]
+    for p in P:
+        out += [" " + p, "  " + p, "a " + p, " " + p + " ", "\n " + p]
+    for e in E:
+        for sp in S:
+            out += ["a" + e + sp, "a" + sp + e + sp + "b", e + sp, sp + e]
+    for l in L:
+        for p in P:
+            for e in E:
+                for d in D:
+                    out.append(l + p + e + d + " " + p + l)
+    return out
 
 
 def bench_text():
@@ -646,6 +684,8 @@ def main():
         makers.append(("glm5", lambda: hf_ref("glm5", HF_GLM5)))
         if GGUF_GLM5:
             makers.append(("glm5-gguf", lambda: gguf_ref("glm5-gguf", GGUF_GLM5, HF_GLM5)))
+    if HF_LING:
+        makers.append(("lingsante", lambda: hf_ref("lingsante", HF_LING)))
     if HF_GEMMA4 and GGUF_GEMMA4:  # <eos> is a normal token in the GGUF; the engine keeps it special, as tokenizer.json does
         makers.append(("gemma4-gguf", lambda: gguf_ref("gemma4-gguf", GGUF_GEMMA4, HF_GEMMA4, special_extra=("<eos>",))))
     keep = os.environ.get("TOK_REF_ONLY", "").split(",") if os.environ.get("TOK_REF_ONLY") else None  # e.g. gemma4,qwen35

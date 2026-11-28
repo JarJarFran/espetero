@@ -70,6 +70,10 @@ struct Spec {
   int32_t image_token_id = 248056;
   int32_t vision_start_id = 248053;   // Gemma 4: <|image> (boi)
   int32_t vision_end_id = 248054;     // Gemma 4: <image|> (eoi)
+  // LingSante (bailing_moe_v3_vl): image rows take centred M-RoPE positions (t = s, h = s + i - (gh - 1) / 2,
+  // w = s + j - (gw - 1) / 2 for the first image row's text position s; the next text position is
+  // max(t) + 1), and min_pixels / max_pixels come from its preprocessor config (within the budget).
+  bool centred = false;
 
   int factor() const { return patch * merge; }
   int row_dim() const { return 3 * temporal * patch * patch; }

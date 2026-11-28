@@ -56,6 +56,11 @@ $(BUILD)/bench_native: tests/bench_native.mm $(BUILD)/model.o $(BUILD)/json.o
 $(BUILD)/kld_dump: tests/kld_dump.mm $(BUILD)/model.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# The engine's MLP activations of one pass through the calibration taps (LingSante's
+# SwiGLU-limit check).
+$(BUILD)/clamp_taps: tests/clamp_taps.mm $(BUILD)/model.o $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 # A checkpoint's tile image (src/model/impl/tiles.h).
 $(BUILD)/espetero_tiles: tests/tiles.mm $(BUILD)/model.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
@@ -155,6 +160,10 @@ $(BUILD)/gguf_iq_test: tests/gguf_iq_test.mm $(BUILD)/json.o
 $(BUILD)/gguf_gemv_test: tests/gguf_gemv_test.mm $(BUILD)/kernels_src.h $(MODEL_HDRS)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/gguf_gemv_test.mm $(FRAMEWORKS) -o $@
 
+# LingSante kernels against CPU transcriptions of tools/lingsante_ref.py (no model; a GPU job)
+$(BUILD)/ling_kernels_test: tests/ling_kernels_test.mm $(BUILD)/kernels_src.h $(MODEL_HDRS)
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/ling_kernels_test.mm $(FRAMEWORKS) -o $@
+
 # GLM-5.3-Flash development driver: build/glm5_run MODEL_DIR REF_DIR OUT_DIR [layers] (tools/glm5_ref.py's case)
 $(BUILD)/glm5_run: tests/glm5_run.mm $(BUILD)/kernels_src.h $(BUILD)/json.o $(MODEL_HDRS)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/glm5_run.mm $(BUILD)/json.o $(FRAMEWORKS) -o $@
@@ -190,6 +199,10 @@ $(BUILD)/http_test: tests/http_test.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(
 
 VISION_OBJS := $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(VISION_SRC)) $(patsubst src/%.mm,$(BUILD)/obj/%.o,$(VISION_MM))
 $(BUILD)/vision_limits_test: tests/vision_limits_test.cpp $(VISION_OBJS) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
+
+# LingSante's centred image positions and processor settings (no model, no reference data).
+$(BUILD)/ling_vision_test: tests/ling_vision_test.cpp $(VISION_OBJS) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
 
 # Hugging Face ids, downloads into the hub cache from a fake Hub on 127.0.0.1,

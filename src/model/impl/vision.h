@@ -178,6 +178,28 @@ inline const std::vector<float>& minicpm_pos(Model& m, int gh, int gw) {
   return cache.emplace(std::make_pair(gh, gw), std::move(out)).first->second;
 }
 
+// Parity (tools/lingsante_ref.py --image): ESPETERO_VIT_DUMP=dir writes, for every pass with images
+// (V<n> its count), the processor's patch rows (V<n>_pixels.f32, float32 [P][patch_dim], and V<n>_grid.txt:
+// patch0 n_patch t h w per image), the tower's input after the position embedding (V<n>_x.f32), every
+// block's output (V<n>_b<i>.f32, float32 [P][D]), the merger norm (V<n>_norm.f16, [P][D]), the merger
+// MLP's hidden (V<n>_mid.f16, [P / 4][hidden]) and the output rows (V<n>_out.f32, [P / 4][out]). Each
+// dump waits for the GPU (debug only).
+inline const char* vit_dump_dir() {
+  static const char* d = std::getenv("ESPETERO_VIT_DUMP");
+  return d && *d ? d : nullptr;
+}
+inline int& vit_dump_pass() {
+  static int n = 0;
+  return n;
+}
+inline void vit_dump_write(const std::string& tag, const void* p, size_t bytes) {
+  const std::string f = std::string(vit_dump_dir()) + "/V" + std::to_string(vit_dump_pass()) + "_" + tag;
+  if (FILE* fh = std::fopen(f.c_str(), "wb")) {
+    std::fwrite(p, 1, bytes, fh);
+    std::fclose(fh);
+  }
+}
+
 // One image of a pass: its patch rows in the vision batch, its merged tokens
 // in the tower's output and the decoder rows they replace.
 struct ImageJob {
@@ -199,6 +221,18 @@ inline void prepare_images(Model& m, const std::vector<ImageJob>& jobs) {
   const VisionConfig& c = m.vis.c;
   VScratch& v = m.vs;
   const int kp = m.vis.patch.kp, pd = c.patch_dim();
+  if (vit_dump_dir() && !jobs.empty()) {
+    ++vit_dump_pass();
+    std::string grid;
+    std::vector<float> all;
+    for (const ImageJob& J : jobs) {
+      grid += std::to_string(J.patch0) + " " + std::to_string(J.n_patch) + " " + std::to_string(J.im->grid_t) + " " +
+              std::to_string(J.im->grid_h) + " " + std::to_string(J.im->grid_w) + "\n";
+      all.insert(all.end(), J.im->pixels, J.im->pixels + size_t(J.n_patch) * size_t(pd));
+    }
+    vit_dump_write("grid.txt", grid.data(), grid.size());
+    vit_dump_write("pixels.f32", all.data(), all.size() * 4);
+  }
   int32_t* pidx = static_cast<int32_t*>([v.pidx contents]);
   float* pw = static_cast<float*>([v.pw contents]);
   int32_t* hw = static_cast<int32_t*>([v.hw contents]);
@@ -235,8 +269,17 @@ inline void prepare_images(Model& m, const std::vector<ImageJob>& jobs) {
   for (const ImageJob& J : jobs) {
     const int gt = J.im->grid_t, gh = J.im->grid_h, gw = J.im->grid_w;
     std::vector<float> hs(static_cast<size_t>(gh)), ws(static_cast<size_t>(gw));
-    for (int i = 0; i < gh; ++i) hs[size_t(i)] = gh > 1 ? float(i) * (float(side - 1) / float(gh - 1)) : 0.0f;
-    for (int j = 0; j < gw; ++j) ws[size_t(j)] = gw > 1 ? float(j) * (float(side - 1) / float(gw - 1)) : 0.0f;
+    if (c.ling) {  // torch.linspace(0, side - 1, n) in float32: the first half from 0, the second from the end
+      auto linspace = [&](std::vector<float>& v, int n) {
+        const float end = float(side - 1), step = n > 1 ? end / float(n - 1) : 0.0f;
+        for (int i = 0; i < n; ++i) v[size_t(i)] = i < n / 2 ? step * float(i) : end - step * float(n - 1 - i);
+      };
+      linspace(hs, gh);
+      linspace(ws, gw);
+    } else {
+      for (int i = 0; i < gh; ++i) hs[size_t(i)] = gh > 1 ? float(i) * (float(side - 1) / float(gh - 1)) : 0.0f;
+      for (int j = 0; j < gw; ++j) ws[size_t(j)] = gw > 1 ? float(j) * (float(side - 1) / float(gw - 1)) : 0.0f;
+    }
     int r = J.patch0;
     for (int t = 0; t < gt; ++t)
       for (int bh = 0; bh < gh / 2; ++bh)
@@ -251,10 +294,21 @@ inline void prepare_images(Model& m, const std::vector<ImageJob>& jobs) {
               pidx[r * 4 + 1] = fh * side + cw;
               pidx[r * 4 + 2] = ch * side + fw;
               pidx[r * 4 + 3] = ch * side + cw;
-              pw[r * 4 + 0] = bf16_round((1.0f - dh) * (1.0f - dw));
-              pw[r * 4 + 1] = bf16_round((1.0f - dh) * dw);
-              pw[r * 4 + 2] = bf16_round(dh * (1.0f - dw));
-              pw[r * 4 + 3] = bf16_round(dh * dw);
+              if (c.ling) {  // the reference's order of operations (separate statements: no FMA contraction)
+                const float w11 = dh * dw;
+                const float w10 = dh - w11;
+                const float w01 = dw - w11;
+                const float w00 = (1.0f - dh) - w01;
+                pw[r * 4 + 0] = bf16_round(w00);
+                pw[r * 4 + 1] = bf16_round(w01);
+                pw[r * 4 + 2] = bf16_round(w10);
+                pw[r * 4 + 3] = bf16_round(w11);
+              } else {
+                pw[r * 4 + 0] = bf16_round((1.0f - dh) * (1.0f - dw));
+                pw[r * 4 + 1] = bf16_round((1.0f - dh) * dw);
+                pw[r * 4 + 2] = bf16_round(dh * (1.0f - dw));
+                pw[r * 4 + 3] = bf16_round(dh * dw);
+              }
               hw[r * 2 + 0] = i;
               hw[r * 2 + 1] = j;
               seg[r * 2 + 0] = J.patch0;
@@ -328,6 +382,12 @@ inline void encode_vision(Model& m, Enc& E, int P, id<MTLBuffer> h) {
     return e && *e ? std::atoi(e) : 2048;
   }();
   const int flush_every = flush_from > 0 && P >= flush_from ? 1 : 0;
+  const bool dumping = vit_dump_dir() != nullptr;
+  auto dump = [&](const std::string& tag, id<MTLBuffer> b, size_t bytes) {
+    E.flush();
+    vit_dump_write(tag, [b contents], bytes);
+  };
+  if (dumping) dump("x.f32", v.x, size_t(P) * size_t(D) * 4);
   int bi = 0;
   std::snprintf(E.phase, sizeof(E.phase), "vision, %d patch rows", P);
   for (const VBlock& B : m.vis.blocks) {
@@ -372,6 +432,7 @@ inline void encode_vision(Model& m, Enc& E, int P, id<MTLBuffer> h) {
       gemm_h(E, DM.fc1, v.xn, 0, Dm, v.mact, 0, Dm, P / 4, 3);
       gemm_h(E, DM.fc2, v.mact, 0, Dm, v.ds, j * size_t(P / 4) * size_t(c.out) * 4, c.out, P / 4, 0);
     }
+    if (dumping) dump("b" + std::to_string(bi - 1) + ".f32", v.x, size_t(P) * size_t(D) * 4);
   }
   layernorm(E, v.x, m.vis.mnw, m.vis.mnb, v.xn, P, D, c.eps);
   id<MTLBuffer> merged = v.xn;
@@ -389,8 +450,11 @@ inline void encode_vision(Model& m, Enc& E, int P, id<MTLBuffer> h) {
     E.groups(MTLSizeMake(size_t(P / 4), 1, 1), MTLSizeMake(256, 1, 1));
     merged = v.o;
   }
+  if (dumping) dump("norm.f16", v.xn, size_t(P) * size_t(D) * 2);
   gemm_h(E, m.vis.m1, merged, 0, Dm, v.mact, 0, Dh, P / 4, 3);
+  if (dumping) dump("mid.f16", v.mact, size_t(P / 4) * size_t(Dh) * 2);
   gemm_h(E, m.vis.m2, v.mact, 0, Dh, v.out, 0, c.out, P / 4, 0);
+  if (dumping) dump("out.f32", v.out, size_t(P / 4) * size_t(c.out) * 4);
   E.pipe("scatter_rows_f32");
   E.set(0, v.out);
   E.set(1, h);

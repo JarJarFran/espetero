@@ -28,6 +28,9 @@
 //   gen:     G greedy tokens after ids[:P] (plain decode steps), with each step's top-2 margin,
 //            and the same G tokens through a decode chain (run_chain) as gen_chain;
 //   batch:   every case's prefill in one forest (their last rows).
+// LingSante takes the same {"file", "row"} images, preprocessed with its own processor settings
+// (vision::spec_from_model_dir: min_pixels 4096, the --image-pixels budget as the cap), and every root
+// gets its slice of the case's centred M-RoPE positions (tools/lingsante_ref.py --image compares).
 // tests/ref/gemma4_ref.py computes the reference and compares.
 #include <cmath>
 #include <cstdio>
@@ -106,6 +109,7 @@ int main(int argc, char** argv) {
   std::vector<std::vector<vision::Prepared>> all_prepared;
   std::vector<std::vector<float>> pixels;  // per case: LFM2-VL's dumped patch rows
   std::vector<std::vector<ImageRef>> image_refs;
+  std::deque<std::vector<int32_t>> all_pos;  // per case: LingSante's [ids][3] M-RoPE positions (images only)
   std::deque<std::vector<ImageRef>> shifted;  // per-pass copies (rows relative to their roots)
   for (const json::Value& cs : cases.get("cases")->as_array()) {
     std::vector<int32_t> ids;
@@ -119,13 +123,16 @@ int main(int argc, char** argv) {
     std::vector<int> rows;
     pixels.emplace_back();
     image_refs.push_back({});
+    const bool ling_images = I.family == "bailing_moe_v3_vl";
+    vision::Spec spec;
+    all_pos.emplace_back();
     if (const json::Value* ims = cs.get("images"); ims && ims->is_array() && ims->size()) {
-      if (I.family != "gemma4" || !I.vision) {
-        std::fprintf(stderr, "images: Gemma 4 vision models only (others need M-RoPE positions)\n");
+      if ((I.family != "gemma4" && !ling_images) || !I.vision) {
+        std::fprintf(stderr, "images: Gemma 4 and LingSante vision models only (others need M-RoPE positions)\n");
         return 1;
       }
-      vision::Spec spec;
-      spec.set_gemma4(image_pixels, I.vision_patch, I.vision_merge);
+      if (ling_images) spec = vision::spec_from_model_dir(argv[1], image_pixels);  // centred positions, its pixel bounds
+      else spec.set_gemma4(image_pixels, I.vision_patch, I.vision_merge);
       for (const json::Value& im : ims->as_array()) {
         vision::RGBImage rgb;
         std::string err;
@@ -165,8 +172,15 @@ int main(int argc, char** argv) {
       r.row = rows[k];
       image_refs.back().push_back(r);
     }
+    if (ling_images && !prepared.empty()) {  // M-RoPE positions of every id (the image runs must match the grids)
+      std::vector<std::array<int, 3>> grids;
+      for (const vision::Prepared& p : prepared) grids.push_back({p.grid_t, p.grid_h, p.grid_w});
+      for (const auto& q : vision::mrope_positions(ids, grids, spec, 0, nullptr))
+        all_pos.back().insert(all_pos.back().end(), q.begin(), q.end());
+    }
     all_prepared.push_back(std::move(prepared));
     const std::vector<ImageRef>& refs = image_refs.back();
+    const std::vector<int32_t>& cpos = all_pos.back();
     auto with_images = [&](TreeSpec& t, int from) {
       if (refs.empty()) return;
       auto& v = shifted.emplace_back();
@@ -177,6 +191,7 @@ int main(int argc, char** argv) {
         }
       t.images = v.data();
       t.n_images = int(v.size());
+      if (!cpos.empty()) t.root_pos = cpos.data() + size_t(from) * 3;  // LingSante: the root's slice of the positions
     };
     json::Value rc = json::Value::object();
     PassStats st;
@@ -377,6 +392,7 @@ int main(int argc, char** argv) {
         ts[i].images = image_refs[i].data();
         ts[i].n_images = int(image_refs[i].size());
       }
+      if (!all_pos[i].empty()) ts[i].root_pos = all_pos[i].data();
     }
     model->run(ts);
     json::Value b = json::Value::array();

@@ -572,6 +572,59 @@ struct MlxSrc : QSource {
   const native::SafetensorsSource& raw() const override { return s; }
 };
 
+// LingSante (bailing_moe_v3_vl): the routed experts of its BF16 checkpoint only, each layer's
+// per-expert tensors (model.layers.N.mlp.experts.E.{gate,up,down}_proj.weight) stacked as
+// model.layers.N.mlp.switch_mlp.{gate,up,down}_proj.weight [E, out, in], the names
+// tools/lingsante_convert.py writes. Every other tensor of the output comes from --base (an MLX
+// affine file of the same model, copied as stored).
+struct LingSrc : QSource {
+  explicit LingSrc(const std::string& dir) : s(dir) {
+    static const std::regex single(R"(^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$)");
+    for (const std::string& n : s.names()) {
+      std::smatch mm;
+      if (!std::regex_match(n, mm, single)) continue;
+      auto& v = stacks["model.layers." + mm[1].str() + ".mlp.switch_mlp." + mm[3].str() + ".weight"];
+      const size_t e = size_t(std::stoul(mm[2].str()));
+      if (v.size() <= e) v.resize(e + 1);
+      v[e] = n;
+    }
+    if (stacks.empty()) fail(dir + ": no routed experts (model.layers.N.mlp.experts.E.*_proj.weight)");
+    for (const auto& [k, v] : stacks) {
+      for (const std::string& x : v)
+        if (x.empty()) fail(dir + ": " + k + " misses an expert");
+      names_.push_back(k);
+    }
+  }
+  native::SafetensorsSource s;
+  std::map<std::string, std::vector<std::string>> stacks;
+  std::vector<std::string> names_;
+  const json::Value& config() const override { return s.config(); }
+  std::vector<std::string> names() const override { return names_; }
+  std::pair<std::string, std::vector<int64_t>> info(const std::string& n) const override {
+    auto it = stacks.find(n);
+    if (it == stacks.end()) fail("missing tensor " + n);
+    const auto l = s.locate(it->second[0]);
+    std::vector<int64_t> sh = l.shape;
+    sh.insert(sh.begin(), int64_t(it->second.size()));
+    return {l.dtype, sh};
+  }
+  std::vector<float> f32(const std::string& n) const override {
+    auto it = stacks.find(n);
+    if (it == stacks.end()) fail("missing tensor " + n);
+    const auto l0 = s.locate(it->second[0]);
+    const size_t one = size_t(numel(l0.shape));
+    std::vector<float> w(one * it->second.size());
+    native::parallel_for(it->second.size(), [&](size_t e) {
+      const auto l = s.locate(it->second[e]);
+      if (l.shape != l0.shape || l.dtype != l0.dtype) fail(it->second[e] + ": experts differ in shape or dtype");
+      for (size_t i = 0; i < one; ++i) w[e * one + i] = native::dense_at(l.data, l.dtype, i);
+    });
+    return w;
+  }
+  TensorView view(const std::string& n) const override { fail(n + ": a stacked expert tensor has no stored bytes"); }
+  const native::SafetensorsSource& raw() const override { return s; }
+};
+
 // ---------------------------------------------------------------- pruned experts
 
 // --keep-experts FILE: {"<layer>": [expert ids], ..., "mtp": [...]}; list order
@@ -793,7 +846,7 @@ const char* kUsage =
     "         [--calib FILE | --calib none] [--calib-data file:PATH[+...]] [--calib-tokens N] [--ctx N]\n"
     "         [--calib-out FILE] [--calib-only] [--calib-experts f16|q8] [--calib-expert-weight count|router] [--calib-layers A:B]\n"
     "         [--hessian-max N] [--hessian-pack N] [--no-mtp] [--shard-gb G] [--tiles]\n"
-    "         [--calib-model DIR] [--keep-experts FILE] [--expert-split H|FILE] [--ple-bits 4|8]\n"
+    "         [--calib-model DIR] [--keep-experts FILE] [--expert-split H|FILE] [--ple-bits 4|8] [--base DIR]\n"
     "       espetero quantize --preset NAME --print-rules [--model HF_DIR | --layers N]\n"
     "\n"
     "A Hugging Face BF16 checkpoint (Qwen3.5 / Qwen3.6, dense Gemma 4, Qwen4-Exp) to an EQ checkpoint;\n"
@@ -817,7 +870,9 @@ const char* kUsage =
     "             runs the forward's experts as 8-bit copies (less memory; default f16, exact);\n"
     "             --calib-expert-weight router weights each routed pair of an expert's statistics by\n"
     "             its routing weight (default count: every pair once)\n"
-    "             several comma-separated files read as one (the parts of --calib-layers captures)\n"
+    "             several comma-separated files read as one (the parts of --calib-layers captures);\n"
+    "             a --calib-data source written SRC@N gives at most N whole windows of its own (then every\n"
+    "             source is windowed alone, from its start)\n"
     "  --hessian-max   capture the full E[x x^T] of inputs up to N wide (16384), else only its\n"
     "             diagonal (+gptq then falls back to +imat); --hessian-pack N saves full ones wider\n"
     "             than N (16384) as their upper triangle (half the bytes)\n"
@@ -842,7 +897,12 @@ const char* kUsage =
     "             order) in mlp.switch_mlp.*, the rest in mlp.switch_mlp_b.*, each by the rules for its path\n"
     "             (the second EQV, e.g. preset fnxmix); FILE: JSON {\"<layer>\": H, ...}, unlisted layers whole\n"
     "  --ple-bits Qwen4-Exp n-gram table (read from disk at run time, outside the rules): MLX affine\n"
-    "             4-bit (default, the oQ4e layout, 100 B per row) or 8-bit, group 32, bf16 scales\n";
+    "             4-bit (default, the oQ4e layout, 100 B per row) or 8-bit, group 32, bf16 scales\n"
+    "  --base DIR an MLX checkpoint of the same model: every tensor of a module no rule encodes is copied\n"
+    "             from it as stored, with its quantization entries, config.json and small files (the\n"
+    "             encoded modules replace its own); required for LingSante (bailing_moe_v3_vl), whose\n"
+    "             BF16 source gives its routed experts only (e.g. --fmt '*switch_mlp*=eql:4:16:cb+imat'\n"
+    "             --base <the tools/lingsante_convert.py file> --calib-model <the same file>)\n";
 
 struct Args {
   std::map<std::string, std::string> kv;
@@ -943,7 +1003,17 @@ int cmd_quantize(int argc, char** argv) {
   if (calib != "none") stats = std::make_unique<CalibFile>(calib);
 
   std::unique_ptr<QSource> srcp;
-  {
+  // --base DIR: an MLX checkpoint of the same model whose tensors the plan does not encode are copied
+  // as stored (its quantization entries, config and small files kept); LingSante needs one.
+  std::unique_ptr<native::SafetensorsSource> base;
+  std::string base_dir = a.get("base", "");
+  while (base_dir.size() > 1 && base_dir.back() == '/') base_dir.pop_back();
+  const bool ling = json::parse(native::read_file(model + "/config.json")).get_string("model_type", "") == "bailing_moe_v3_vl";
+  if (ling && base_dir.empty()) fail(model + ": LingSante converts its routed experts only: give --base <its MLX affine file>");
+  if (!base_dir.empty()) base = std::make_unique<native::SafetensorsSource>(base_dir);
+  if (ling) {
+    srcp = std::make_unique<LingSrc>(model);
+  } else {
     bool hf = false;
     {
       native::SafetensorsSource probe(model);
@@ -1090,10 +1160,30 @@ int cmd_quantize(int argc, char** argv) {
   std::vector<std::string> kept;
   for (const std::string& name : src.names()) {
     if (replaced.count(name) || skipped(name) || (is_ple(name) && std::regex_match(name, ple_re))) continue;
+    if (base) fail("--base: " + name + " is in no rule (with --base every source tensor is encoded; the rest comes from the base)");
     auto [dtype, shape] = src.info(name);
     if (const auto* kl = keep.of(name)) shape[0] = int64_t(kl->size());
     tensors.push_back({name, dtype, shape});
     kept.push_back(name);
+  }
+  // --base: every base tensor of a module the plan does not encode, as stored
+  std::vector<std::string> base_kept;
+  if (base) {
+    std::set<std::string> planned;
+    for (const Item& it : plan) planned.insert(it.path);
+    auto module_of = [](const std::string& n) {
+      for (const char* x : {".weight", ".scales", ".biases", ".super", ".codebook"})
+        if (ends_with(n, x)) return n.substr(0, n.size() - std::strlen(x));
+      return n;
+    };
+    for (const std::string& n : base->names()) {
+      if (planned.count(module_of(n)) || !wanted(n)) continue;  // (--only filters the base's tensors too)
+      const auto l = base->locate(n);
+      tensors.push_back({n, l.dtype, l.shape});
+      base_kept.push_back(n);
+    }
+    for (const Item& it : plan)
+      if (!base->has(it.path + ".weight")) fail("--base: " + base_dir + " has no " + it.path + ".weight to replace");
   }
   for (const PleShard& p : ple) {
     tensors.push_back({p.out + ".weight", "U32", {p.rows, p.width * ple_bits / 32}});
@@ -1126,6 +1216,12 @@ int cmd_quantize(int argc, char** argv) {
   qcfg.set("group_size", json::Value(64));
   qcfg.set("bits", json::Value(8));
   qcfg.set("mode", json::Value("affine"));
+  if (base) {  // the base's entries (its default and every override); the plan's modules replace theirs below
+    const json::Value* bq = base->config().get("quantization");
+    if (!bq || !bq->is_object()) bq = base->config().get("quantization_config");
+    if (!bq || !bq->is_object()) fail("--base: " + base_dir + "/config.json has no quantization");
+    qcfg = *bq;
+  }
   std::map<std::string, int64_t> counts;
   int gptq_fallbacks = 0;
   for (size_t i = 0; i < plan.size(); ++i) {
@@ -1186,6 +1282,14 @@ int cmd_quantize(int argc, char** argv) {
     }
     src.release();
   }
+  for (size_t i = 0; i < base_kept.size(); ++i) {
+    const auto l = base->locate(base_kept[i]);
+    prefetch_sequential(l.data, size_t(l.nbytes));
+    w.write(base_kept[i], l.data, size_t(l.nbytes));
+    if (i % 64 == 0 || i + 1 == base_kept.size())
+      std::fprintf(stderr, "\r[quantize] base %zu/%zu  %.0fs\033[K", i + 1, base_kept.size(), native::ms_since(t0) / 1000.0);
+  }
+  if (!base_kept.empty()) std::fprintf(stderr, "\n");
   for (size_t i = 0; i < ple.size(); ++i) {
     const PleShard& p = ple[i];
     const std::string sb = p.src.substr(0, p.src.size() - 7);
@@ -1242,7 +1346,7 @@ int cmd_quantize(int argc, char** argv) {
   idx.set("weight_map", std::move(wm));
   const json::DumpOptions pretty{",", ": ", false, 1, false};
   write_text(out + "/model.safetensors.index.json", json::dump(idx, pretty));
-  json::Value config = json::parse(native::read_file(model + "/config.json"));
+  json::Value config = json::parse(native::read_file((base ? base_dir : model) + "/config.json"));
   if (keep.K) {  // the pruned expert count (the largest; each layer's own in num_experts_per_layer)
     json::Value* t = config.get("text_config");
     json::Value& tcw = t && t->is_object() ? *t : config;
@@ -1260,13 +1364,15 @@ int cmd_quantize(int argc, char** argv) {
   eqf.set("preset", json::Value(a.has("fmt") ? "custom" : pname));
   eqf.set("rules", json::Value(rules_spec));
   if (a.has("enc-opts")) eqf.set("encoder", json::Value(enc_opts_str(enc_opts())));
+  if (base) eqf.set("base", json::Value(base_dir));  // the tensors no rule encodes, copied from this file
   config.set("eq_format", std::move(eqf));
   write_text(out + "/config.json", json::dump(config, pretty));
-  if (DIR* d = ::opendir(model.c_str())) {
+  const std::string small_from = base ? base_dir : model;
+  if (DIR* d = ::opendir(small_from.c_str())) {
     while (dirent* e = ::readdir(d)) {
       const std::string n = e->d_name;
       if ((ends_with(n, ".json") || ends_with(n, ".jinja")) && n != "config.json" && n != "model.safetensors.index.json")
-        copy_file(model + "/" + n, out + "/" + n);
+        copy_file(small_from + "/" + n, out + "/" + n);
     }
     ::closedir(d);
   }
@@ -1278,8 +1384,17 @@ int cmd_quantize(int argc, char** argv) {
     std::snprintf(b, sizeof(b), "%s%s %.1f%%", mix.empty() ? "" : ", ", k.c_str(), 100.0 * double(c) / double(std::max<int64_t>(n, 1)));
     mix += b;
   }
-  std::fprintf(stderr, "[quantize] %s: %.2f GB, %.3f bits per weight; %s (%.0f s)\n", out.c_str(), double(w.total_bytes()) / 1e9,
-               8.0 * double(w.total_bytes()) / double(params), mix.c_str(), native::ms_since(t0) / 1000.0);
+  if (base) {  // (params counts the encoded tensors only)
+    size_t enc = 0;
+    for (const Item& it : plan)
+      for (const StTensor& t : outputs(it)) enc += t.nbytes();
+    std::fprintf(stderr, "[quantize] %s: %.2f GB in all (%zu tensors from the base); the encoded %.2f GB, %.3f bits per weight; %s (%.0f s)\n",
+                 out.c_str(), double(w.total_bytes()) / 1e9, base_kept.size(), double(enc) / 1e9, 8.0 * double(enc) / double(params),
+                 mix.c_str(), native::ms_since(t0) / 1000.0);
+  } else {
+    std::fprintf(stderr, "[quantize] %s: %.2f GB, %.3f bits per weight; %s (%.0f s)\n", out.c_str(), double(w.total_bytes()) / 1e9,
+                 8.0 * double(w.total_bytes()) / double(params), mix.c_str(), native::ms_since(t0) / 1000.0);
+  }
   if (!ple.empty()) {  // Qwen4-Exp: what is resident (the n-gram table is read from disk)
     int64_t pb = 0, pp = 0;
     for (const PleShard& p : ple) pp += p.rows * p.width, pb += p.rows * p.width * (ple_bits + 1) / 8;

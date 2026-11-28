@@ -110,7 +110,7 @@ kernel void moe_vq_gemv(
         if ((c / 8) % 2 == 0 && nloc + c < p.Ne) {
           const float u = part[m][c + 8];
           const int out = ((nloc + (c / 8) * 8) / 16) * 8 + (c % 8);
-          ((device half*)Yv)[orow + out] = half(glu_gate(v) * u);
+          ((device half*)Yv)[orow + out] = half(glu_mul(v, u));
         }
       } else if (nloc + c < p.Ne) {
         device float* y = (device float*)Yv + orow + nloc + c;
@@ -221,7 +221,7 @@ kernel void moe_vq_gemm8(
       if ((c / 8) % 2 == 0 && nloc + c < p.Ne) {
         const float u = part[0][m][c + 8] + part[1][m][c + 8];
         const int out = ((nloc + (c / 8) * 8) / 16) * 8 + (c % 8);
-        ((device half*)Yv)[orow + out] = half(glu_gate(val) * u);
+        ((device half*)Yv)[orow + out] = half(glu_mul(val, u));
       }
     } else if (nloc + c < p.Ne) {
       device float* y = (device float*)Yv + orow + nloc + c;

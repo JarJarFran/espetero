@@ -24,6 +24,28 @@
 namespace espetero {
 
 namespace {
+// LingSante's image placeholder gets the "\n" its processor appends (outside the request's plain ranges,
+// which shift past each insertion).
+void ling_image_newlines(std::string& text, Tokenizer::Ranges& plain) {
+  static const std::string wrap = "<|vision_start|><|image_pad|><|vision_end|>";
+  for (size_t pos = text.find(wrap); pos != std::string::npos; pos = text.find(wrap, pos)) {
+    const size_t at = pos + wrap.size();
+    bool in_plain = false;
+    for (const auto& [b, e] : plain)
+      if (pos < e && at > b) in_plain = true;
+    if (!in_plain) {
+      text.insert(at, 1, '\n');
+      for (auto& [b, e] : plain) {
+        if (b >= at) ++b;
+        if (e > at) ++e;
+      }
+    }
+    pos = at;
+  }
+}
+}  // namespace
+
+namespace {
 
 [[noreturn]] void invalid(const std::string& msg) { throw RequestError(422, msg); }
 
@@ -547,6 +569,9 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // Structured output (response_format json_object / json_schema): a
   // grammar constrains the reply, after the reasoning when the prompt opens it.
   apply_response_format(engine, body, job, text, true);
+  // LingSante: its processor (processing_bailingmm2's _expand_image_tokens) writes "\n" after every
+  // <|vision_start|><|image_pad|><|vision_end|> the template renders, before tokenizing.
+  if (engine.info().vision && engine.info().family == "bailing_moe_v3_vl") ling_image_newlines(text, plain);
   // Rendering is cheap (tens of ms for 32 MB); tokenizing is not (seconds and
   // 1.2 GB for 32 MB, BPE on several threads). The rendered prompt is what
   // must fit: history the template drops (earlier turns' reasoning) does not
