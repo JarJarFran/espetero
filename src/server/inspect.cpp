@@ -283,9 +283,13 @@ std::string text(const Report& r) {
   line("bits/weight", fixed(r.bpw(), 2));
   line("MTP head", r.mtp ? "yes" : "no");
   line("vision", r.vision ? "yes" : "no");
-  if (r.eq_version)
+  if (r.eq_version) {
+    // a custom preset names a rule per matrix: the count here, every rule in --json
+    std::string rules = r.eq_rules;
+    if (rules.size() > 160) rules = std::to_string(std::count(rules.begin(), rules.end(), ';') + 1) + " rules (--json lists them)";
     line("EQ", "version " + std::to_string(r.eq_version) + (r.eq_preset.empty() ? "" : ", preset " + r.eq_preset) +
-                   (r.eq_rules.empty() ? "" : ", rules " + r.eq_rules));
+                   (rules.empty() ? "" : ", rules " + rules));
+  }
   line("files", std::to_string(r.files) + ", " + models::size_text(r.file_bytes));
   o += "\n";
   char b[256];
