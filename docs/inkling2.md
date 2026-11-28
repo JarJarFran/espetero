@@ -1,6 +1,6 @@
 # Inkling 2 (inkling2_loop)
 
-Status: research option, branch `arch/inkling2-loop`. Text only (no vision tower, no MTP head).
+Status: research option (in 0.3.0). Text only (no vision tower, no MTP head).
 Checkpoints: thinkingmachines' TML-d24-varloop-research (a variable loop) and Inkling 2 Mini (the same
 architecture, a fixed loop of 3 passes), read from the release's safetensors as they are.
 
