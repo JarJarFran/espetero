@@ -445,7 +445,7 @@ class Server {
 
 // ---- JSON building and reading
 
-inline Value obj(std::initializer_list<std::pair<const char*, Value>> kv) {
+inline Value obj(std::initializer_list<std::pair<std::string, Value>> kv) {
   Value o = Value::object();
   for (const auto& [k, v] : kv) o.set(k, v);
   return o;
