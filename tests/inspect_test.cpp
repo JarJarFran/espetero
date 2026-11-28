@@ -183,6 +183,46 @@ int main() {
     CHECK(r.rows.size() == 1 && r.rows[0].format == "EQ 4-bit");
   }
 
+  // ---- a supported family's directory without a token embedding (one layer of a checkpoint): not served
+  {
+    const std::string d4 = dir + "/part";
+    std::filesystem::create_directory(d4);
+    std::ofstream(d4 + "/config.json") << R"({"model_type":"qwen3_5"})";
+    write_safetensors(d4 + "/model.safetensors", {{"model.layers.2.mlp.up_proj.weight", "BF16", {8, 8}, 128},
+                                                  {"model.layers.2.mlp.down_proj.weight", "BF16", {8, 8}, 128}});
+    inspect::Report r = inspect::inspect_path(d4);
+    CHECK(r.arch == "qwen3_5");
+    CHECK(!r.supported);
+    CHECK(r.why.find("no token embedding") != std::string::npos);
+    CHECK(r.params == 128);
+  }
+
+  // ---- a shard the index lists, missing from the directory: not served, the file named
+  {
+    const std::string d5 = dir + "/shards";
+    std::filesystem::create_directory(d5);
+    std::ofstream(d5 + "/config.json") << R"({"model_type":"qwen3_5"})";
+    std::ofstream(d5 + "/model.safetensors.index.json")
+        << R"({"weight_map":{"model.embed_tokens.weight":"model-00001-of-00002.safetensors",)"
+           R"("model.layers.0.mlp.up_proj.weight":"model-00002-of-00002.safetensors"}})";
+    write_safetensors(d5 + "/model-00002-of-00002.safetensors", {{"model.layers.0.mlp.up_proj.weight", "BF16", {8, 8}, 128}});
+    inspect::Report r = inspect::inspect_path(d5);
+    CHECK(!r.supported);
+    CHECK(r.why.find("model-00001-of-00002.safetensors, listed in model.safetensors.index.json") != std::string::npos);
+  }
+
+  // ---- an MTP head on its own: a drafter, not a model
+  {
+    const std::string d6 = dir + "/mtp";
+    std::filesystem::create_directory(d6);
+    std::ofstream(d6 + "/config.json") << R"({"model_type":"qwen3_5"})";
+    write_safetensors(d6 + "/model.safetensors", {{"mtp.fc.weight", "BF16", {8, 8}, 128}});
+    inspect::Report r = inspect::inspect_path(d6);
+    CHECK(!r.supported);
+    CHECK(r.mtp);
+    CHECK(r.why.find("an MTP head only") != std::string::npos);
+  }
+
   // ---- GGUF: v3 header, one string key, a Q4_K and an F16 tensor
   {
     std::string g = "GGUF";
