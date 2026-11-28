@@ -975,9 +975,10 @@ int cmd_quantize(int argc, char** argv) {
     if (hub::parse_source(model, sr) && out.empty() && !a.has("calib-out") && !a.has("calib"))
       fail("quantize: --calib-only with a repo id needs --calib-out FILE (the default is next to the model, in the hub cache)");
   }
-  model = source_dir(model, "--model");
   const std::string pname = a.get("preset", "eq4");
   if (!a.has("fmt") && !known_preset(pname)) fail("unknown preset " + pname);
+  if (a.has("fmt")) parse_rules(a.get("fmt"));  // a mistyped rule before a repo id's download
+  model = source_dir(model, "--model");
   const std::string rules_spec = a.has("fmt")              ? a.get("fmt")
                                  : is_dense_preset(pname) ? dense_preset(pname, text_layers(model))
                                                           : preset(pname);
