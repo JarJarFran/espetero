@@ -221,6 +221,10 @@ $(BUILD)/lora_mlx_test: tests/lora_mlx_test.mm $(BUILD)/json.o
 $(BUILD)/sampling_test: tests/sampling_test.cpp $(BUILD)/obj/engine/sampling.o
 	$(CXX) $(CXXFLAGS) $^ -framework Accelerate -o $@
 
+# The scheduler's pass-time model on synthetic passes.
+$(BUILD)/pass_cost_test: tests/pass_cost_test.cpp $(BUILD)/obj/engine/pass_cost.o
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 # Structured output: schema compiler, automaton, masks (on the cached
 # Qwen3.5 tokenizer when there is one; skipped otherwise).
 $(BUILD)/grammar_test: tests/grammar_test.cpp $(BUILD)/obj/engine/grammar.o $(BUILD)/obj/engine/json_schema.o \
@@ -305,7 +309,8 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/continue_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
-      $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test $(BUILD)/quant_lora_test $(BUILD)/lora_mlx_test
+      $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test $(BUILD)/quant_lora_test $(BUILD)/lora_mlx_test \
+      $(BUILD)/pass_cost_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -333,6 +338,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
 	  python3 tests/ref/calib_mix_check.py $(BUILD)/calib_mix
 	$(BUILD)/quant_lora_test
 	$(BUILD)/lora_mlx_test
+	$(BUILD)/pass_cost_test
 
 # espetero quantize --plan on a tiny synthetic BF16 checkpoint in a temporary directory (CPU only).
 .PHONY: quantize-plan-test

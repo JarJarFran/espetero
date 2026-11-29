@@ -214,7 +214,16 @@ One scheduler thread owns the GPU. Each step:
    crosses over at ~10 rows: 16 sequences run its GEMMs at 6.3 TFLOPS);
 3. builds the forest: decode steps first, then decision requests, then
    prefill chunks in the remaining row budget (a prefill never splits an
-   image, and a later chunk ends exactly at the checkpoint boundary);
+   image, and a later chunk ends exactly at the checkpoint boundary); while
+   sequences decode, a chunk is about `--prefill-slice-ms` (1000) of pass at
+   the measured prefill rate (rows per ms of passes that carried a chunk,
+   between 64 rows and `--prefill-chunk`), and each chunk first waits up to
+   `--prefill-wait-ms` for the decoders. Opt-in instead (`--prefill-tbt-ms
+   MS`, for A/B runs): a chunk takes the rows that keep the whole pass, decode
+   rows included, within MS by the pass-time model of `pass_cost.h` (a curve
+   of 1-64-row passes timed at load and corrected by every pass, a
+   least-squares line per band of larger passes), at most twice the previous
+   chunk; only the first chunk waits, later ones run in every pass;
 4. runs it, then samples / verifies drafts per sequence in parallel on the CPU
    and streams tokens to the waiting request threads.
 

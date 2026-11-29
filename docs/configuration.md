@@ -1370,6 +1370,30 @@ layer's experts and start reading the missing ones a layer early
 `ESPETERO_MOE_CHECK=1` is a diagnostic: it reads the MoE tile table of long
 passes back and checks it against the routing.
 
+### Opt-in scheduler rules (for A/B runs)
+
+Two scheduler rules from an earlier branch (`perf/sched-budget`) are kept
+beside the default ones so they can be compared on the same build. Unset,
+the scheduler is the default one, decision for decision, and nothing is
+timed at load for them.
+
+- **`--prefill-tbt-ms MS`** (default 0: off). By default a prompt chunk
+  beside decoding requests is about `--prefill-slice-ms` (1000) of pass at
+  the measured prefill rate, and each chunk first waits up to
+  `--prefill-wait-ms` for the decoders. With `--prefill-tbt-ms MS` a chunk
+  takes the rows that keep the whole pass, the decoders' rows included,
+  within MS by a pass-time model (`src/engine/pass_cost.h`: a curve of
+  1-64-row passes timed at load, about 2.5 s on Qwen3.8-27B, corrected by
+  every pass, and a least-squares line per band of larger passes with the
+  attention work over the context); a chunk is at most twice the previous
+  one (from 64 rows), only the first chunk waits, later ones run in every
+  pass, `--prefill-batch-rows` does not apply, and chunks still end at images
+  and checkpoints. With nobody decoding, or on a model whose prompts are not
+  cut into chunks (DeepSeek-V4.1) or that streams its experts (no curve is
+  timed), prompts run as by default. `prefill_tbt_chunks` in `/v1/stats`
+  counts the chunks it sized; `ESPETERO_TRACE=1` prints the predicted and
+  measured time of each pass that carried one.
+
 ### Finding the first NaN (ESPETERO_CHECK_FINITE)
 
 A debugging aid for numerical divergences (a new kernel, a quantization, a

@@ -33,6 +33,7 @@
 #include "../model/api.h"
 #include "../util/json.h"
 #include "model_meta.h"
+#include "pass_cost.h"
 #include "sampling.h"
 
 namespace espetero {
@@ -94,6 +95,10 @@ struct EngineOptions {
   int prefill_batch_rows = 512;    // ... prompt rows per pass beyond which no further prompt joins
   int prefill_slice_ms = 1000;     // ... a prompt chunk beside decoding sequences is sized to about this long a pass
                                    //      from the measured prefill rate, up to prefill_chunk (0: always prefill_chunk)
+  int prefill_tbt_ms = 0;          // opt-in (0: off, prefill_slice_ms as above): while sequences decode, each prompt
+                                   //      chunk is as long as keeps the whole pass (their next token) within this
+                                   //      many ms by the pass-time model of pass_cost.h, timed at load; later chunks
+                                   //      run every pass, at most twice the previous one
   int draft_tokens = -1;           // MTP drafts per decode pass (0: plain decoding; -1: the model's default,
                                    // else 5; Qwen4-Exp 3)
   int sibling_drafts = 0;          // the MTP head's runner-ups as extra leaves (1: depth 1, 2: depths 1-2; greedy/exact only)
@@ -486,6 +491,9 @@ class Engine {
   double pass_cost(int rows) const;
   void learn_pass_cost(int rows, double ms);
   int prefill_chunk_rows() const;  // prompt rows per pass beside decoding sequences
+  // The pass-time curve at load (pcost_), only when an opt-in that reads it is set
+  // (--prefill-tbt-ms); false when it did not run.
+  bool calibrate_passes();
   void step();
   int choose_depth(const Seq& s, int budget) const;
   // A token's raw log-probability and top alternatives at a readout of the last pass.
@@ -681,6 +689,15 @@ class Engine {
     double prefill_rate = 0;
     int n_prefill_rate = 0;
   } dcost_;
+  // Pass wall time by rows and attention work (pass_cost.h), the model of the
+  // opt-in scheduler (--prefill-tbt-ms): the curve timed at load by
+  // calibrate_passes, kept current by every pass without images. With the
+  // opt-in off it is never seeded (ready() false) and nothing reads it; the
+  // default scheduler keeps its own tables in dcost_ (pass_cost(),
+  // prefill_rate).
+  PassCost pcost_;
+  int tbt_chunk_ = 0;  // the last prompt chunk sized by --prefill-tbt-ms (the next one is at most twice as long)
+  std::atomic<uint64_t> tbt_chunks_{0};  // prompt chunks sized by --prefill-tbt-ms (/v1/stats while it is on)
 };
 
 }  // namespace espetero

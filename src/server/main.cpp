@@ -240,6 +240,9 @@ void usage_all() {
                "  --prefill-chunk N     most prefill rows per pass while others decode (default 2048)\n"
                "  --prefill-slice-ms N  a prompt chunk beside decoding sequences is sized to about N ms of pass from the\n"
                "                        measured prefill rate, up to --prefill-chunk (default 1000; 0: always the chunk)\n"
+               "  --prefill-tbt-ms N    opt-in instead of --prefill-slice-ms (default 0: off): while others decode, each prompt\n"
+               "                        chunk keeps the whole pass (their next token) within about N ms by a pass-time model\n"
+               "                        timed at load (~2.5 s on a 27B); a prompt waits only before its first chunk\n"
                "  --no-image-checkpoint no chat checkpoint after the last image (default: questions about one image share it)\n"
                "  --no-instr-checkpoint no chat checkpoint after the user's instructions before the first image (default:\n"
                "                        photos under the same instructions share them)\n"
@@ -519,6 +522,7 @@ json::Value effective_json(const EngineOptions& o, const std::string& repo = "")
   e.set("chain", int64_t(o.chain_steps));
   e.set("prefill-chunk", int64_t(o.prefill_chunk));
   e.set("prefill-slice-ms", int64_t(o.prefill_slice_ms));
+  e.set("prefill-tbt-ms", int64_t(o.prefill_tbt_ms));
   e.set("memo", int64_t(o.memo));
   e.set("share-prefix", o.share_prefix);
   e.set("prefix-dir", o.prefix_dir.empty() ? json::Value("off") : json::Value(o.prefix_dir));
@@ -613,6 +617,8 @@ EngineOptions engine_options(const Args& a) {
   o.prefill_wait_ms = a.i("prefill-wait-ms", 2500);
   o.prefill_batch_rows = a.i("prefill-batch-rows", 512);
   o.prefill_slice_ms = a.i("prefill-slice-ms", 1000);
+  o.prefill_tbt_ms = a.i("prefill-tbt-ms", 0);
+  if (o.prefill_tbt_ms < 0) config_error("--prefill-tbt-ms: 0 (off) or a number of milliseconds");
   o.image_max_pixels = a.i("image-pixels", 131072);
   o.allow_image_detail_max = a.has("allow-image-detail-max");
   o.image_urls = a.has("image-urls");

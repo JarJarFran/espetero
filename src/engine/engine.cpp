@@ -525,6 +525,7 @@ Engine::Engine(const EngineOptions& options) : opt_(options) {
   trace.mark("warm-up");
   calibrate_drafts();
   trace.mark("draft costs");
+  if (calibrate_passes()) trace.mark("pass costs");
   publish_counters();
   worker_ = std::thread([this] { loop(); });
 }
@@ -660,6 +661,56 @@ void Engine::calibrate_drafts() {
   }
   std::fprintf(stderr, "[espetero] draft costs (ms, verify + draft by drafts; plain step %.1f): %s (%.1f s)\n", plain,
                line.c_str(), ms_since(t0) / 1e3);
+}
+
+// The pass-time curve at load (PassCost, the opt-in scheduler's model): one-tree
+// passes of 1 to 64 rows continuing a primed 64-token context, the best of 2
+// wall times up to 16 rows (decode passes, where a few ms decide), one pass
+// above. About 2.5 s on Qwen3.8-27B 4-bit on an M1 Max, 0.4 s on
+// Qwen3.6-35B-A3B. Only when an opt-in reads the curve (--prefill-tbt-ms on a
+// model whose prompts go in chunks): with the opt-ins off the load is 0.3.0's.
+// Skipped for models that stream experts (their pass times follow the expert
+// cache); the opt-ins then keep the default scheduler.
+bool Engine::calibrate_passes() {
+  const ModelInfo& I = model_->info();
+  if (!(opt_.prefill_tbt_ms > 0 && I.chunk_prefill)) return false;
+  if (clef_ || kev_ || d1_ || !generates()) return false;
+  if (model_->bench_json("xcache").find("\"slots\": 0,") == std::string::npos) return false;
+  const auto t0 = Clock::now();
+  std::vector<int32_t> ctx(64 + 64);
+  for (size_t i = 0; i < ctx.size(); ++i) ctx[i] = int32_t(1000 + 37 * i);
+  int32_t arg = 0;
+  const int base = model_->slot_alloc();
+  if (base < 0) return false;
+  {
+    TreeSpec t;
+    t.root = ctx.data();
+    t.root_len = 64;
+    t.save = base;
+    t.score_root = true;
+    t.out_argmax = &arg;
+    model_->run({t});
+  }
+  std::vector<std::pair<int, double>> pts;
+  for (int r : {1, 4, 8, 12, 16, 24, 32, 64}) {
+    double best = 1e30;
+    for (int rep = 0; rep < (r <= 16 ? 2 : 1); ++rep) {
+      TreeSpec t;
+      t.parent = base;
+      t.root = ctx.data() + 64;
+      t.root_len = r;
+      t.score_root = true;
+      t.out_argmax = &arg;
+      PassStats ps;
+      model_->run({t}, &ps);
+      best = std::min(best, ps.wall_ms);
+    }
+    pts.push_back({r, best});
+  }
+  model_->slot_free(base);
+  pcost_.seed(pts);
+  std::fprintf(stderr, "[espetero] pass costs (ms by rows): %s (%.1f s)\n", pcost_.describe().c_str(), ms_since(t0) / 1e3);
+  return true;
 }
 
 // One throwaway pass shaped like real traffic (prefill + decision leaves with
@@ -3406,9 +3457,14 @@ void Engine::step() {
   // token or the length limit are computed and discarded.
   // Prompts that decode-first holds back this step do not block a
   // chain: its K steps cost the waiting prompt at most one chain's time.
+  // With a time budget (--prefill-tbt-ms, opt-in) a prompt waits only before
+  // its first chunk: its later chunks are short enough to run in every pass.
+  // (Off, or before the curve is timed: 0.3.0's prefill slices below.)
+  const bool tbt = opt_.prefill_tbt_ms > 0 && I.chunk_prefill && pcost_.ready() && !decoding.empty();
   bool prompts_due = false;
   for (Seq* s : prefilling)
-    prompts_due = prompts_due || !opt_.decode_first || decoding.empty() || ms_since(s->t_wait) >= double(opt_.prefill_wait_ms);
+    prompts_due = prompts_due || !opt_.decode_first || decoding.empty() || ms_since(s->t_wait) >= double(opt_.prefill_wait_ms) ||
+                  (tbt && s->passes > 0);
   if (opt_.chain_steps > 1 && jobs.empty() && !prompts_due && !decoding.empty()) {
     bool ok = true;
     int K = 1;
@@ -3547,6 +3603,10 @@ void Engine::step() {
   std::vector<TreeSpec> trees;
   std::vector<std::pair<char, void*>> owners;  // 'd' decision job, 's' sequence
   int rows = 0, readouts = 0;
+  // The pass's rows as the model computes them (a chain of draft leaves
+  // shares its rows) and its attention work, for the time budget of prompt
+  // chunks (--prefill-tbt-ms; counted only then).
+  double p_rows = 0, p_attn = 0;
   auto use_header_for = [&](const DecisionJob& j) {
     const DecisionPlan& p = j.plan;
     bool use = !j.req.has_salt && !header_.empty() && p.prefix.size() >= header_.size() &&
@@ -3650,6 +3710,11 @@ void Engine::step() {
     owners.push_back({'s', s});
     rows += int(s->root.size() + s->leaf_tok.size());
     readouts += nr;
+    if (tbt) {
+      const int ur = int(s->root.size() + s->drafts.size()) + (s->sib >= 1 ? 1 : 0) + (s->sib >= 2 ? 2 : 0);
+      p_rows += ur;
+      p_attn += PassCost::attn_of(ur, model_->slot_len(s->work));
+    }
   }
   // Decisions.
   // A job joins the pass only if its tree fits the rows and readouts the
@@ -3790,6 +3855,10 @@ void Engine::step() {
     owners.push_back({'d', j.get()});
     rows += j->rows;
     readouts += t.n_leaves;
+    if (tbt) {
+      p_rows += j->rows;
+      p_attn += PassCost::attn_of(j->rows, parent >= 0 ? model_->slot_len(parent) : 0);
+    }
   }
   // Prefill chunks (FIFO) in the remaining row budget. Decode-first:
   // a pass that runs a big prompt chunk takes seconds on the 27B (~14 s for
@@ -3820,13 +3889,28 @@ void Engine::step() {
         return true;
     return false;
   };
+  // With --prefill-tbt-ms (opt-in, perf/sched-budget's rule; by default the
+  // chunk is prefill_chunk_rows(): the measured prefill rate times
+  // --prefill-slice-ms), while sequences decode each chunk takes the rows the
+  // pass-time model (PassCost) says keep the whole pass, decode rows included,
+  // within that many ms, so a decoding sequence waits at most about that long
+  // for its next token; the chunk still ends at image runs, checkpoint
+  // boundaries and a resumed sequence's limits as below. The first chunk
+  // keeps decode-first's wait; prefill_batch_rows does not apply (the budget
+  // bounds the prompt rows of the pass). A pass the decoding sequences already
+  // fill gets kMinTbtChunk rows of its first prompt, so prompts always move.
+  // A chunk is at most twice the previous one (from kMinTbtChunk): the model
+  // learns a size it has not seen from the chunks before it (prompt passes
+  // with nobody decoding are cheaper per row than a short chunk).
+  constexpr int kMinTbtChunk = 64;
   for (Seq* s : prefilling) {
     if (opt_.decode_first) {
       // (A wait between a prompt's chunks proportional to the previous chunk's pass, instead of this fixed one,
       // measured no difference with 500 ms slices on the 27B: the slices shift GPU time from the prompt to the
-      // decoders, they do not lose it.)
-      if (!decoding.empty() && ms_since(s->t_wait) < double(opt_.prefill_wait_ms)) continue;
-      if (prefill_rows >= opt_.prefill_batch_rows) break;
+      // decoders, they do not lose it.) With --prefill-tbt-ms only the first chunk waits, and prefill_batch_rows
+      // does not apply: the time budget bounds the pass.
+      if (!decoding.empty() && !(tbt && s->passes > 0) && ms_since(s->t_wait) < double(opt_.prefill_wait_ms)) continue;
+      if (!tbt && prefill_rows >= opt_.prefill_batch_rows) break;
     }
     if (s->done == s->cached && s->passes == 0) {
       // Late parent upgrade: a longer checkpoint appeared after this
@@ -3857,7 +3941,18 @@ void Engine::step() {
     const std::vector<int32_t>& toks = s->tokens();  // a resumed sequence: prompt + emitted tokens
     const int total = int(toks.size());
     int budget = max_rows - rows;
-    if (!decoding.empty() || !jobs.empty()) budget = std::min(budget, prefill_chunk_rows());
+    if (tbt) {
+      const int cap = std::min(budget, std::max(kMinTbtChunk, 2 * tbt_chunk_));
+      const int fit = pcost_.fit_rows(double(opt_.prefill_tbt_ms), p_rows, p_attn, s->done, cap);
+      if (fit < kMinTbtChunk) {
+        if (prefill_rows > 0) break;
+        budget = std::min(budget, kMinTbtChunk);
+      } else {
+        budget = fit;
+      }
+    } else if (!decoding.empty() || !jobs.empty()) {
+      budget = std::min(budget, prefill_chunk_rows());
+    }
     if (budget <= 0 || readouts + 1 > max_readouts) break;
     int end = std::min(total, s->done + budget);
     if (!s->resume.empty()) {
@@ -3900,6 +3995,12 @@ void Engine::step() {
     if (end <= s->done) continue;
     if (opt_.single_flight && first) add_computing(s);  // later prompts in this pass wait for its prefixes
     prefill_rows += end - s->done;
+    if (tbt) {
+      tbt_chunk_ = end - s->done;
+      ++tbt_chunks_;
+      p_rows += end - s->done;
+      p_attn += PassCost::attn_of(end - s->done, s->done);
+    }
     s->root.assign(toks.begin() + s->done, toks.begin() + end);
     s->final_chunk = end == total;
     s->chunk_end = end;
@@ -4325,6 +4426,17 @@ void Engine::step() {
   }
 
   // ---- run
+  // The pass's attention work for the pass-time model (leaves as one row
+  // each past the root), which passes with images do not train (their vision
+  // tower runs in them). Only while an opt-in seeded the model.
+  double run_attn = 0;
+  bool run_images = false;
+  if (pcost_.ready())
+    for (const TreeSpec& t : trees) {
+      const int ctx = t.parent >= 0 ? model_->slot_len(t.parent) : 0;
+      run_attn += PassCost::attn_of(t.root_len, ctx) + double(t.n_leaves) * double(ctx + t.root_len) / 1024.0;
+      run_images = run_images || t.n_images > 0;
+    }
   PassStats st;
   try {
     model_->run(trees, &st);
@@ -4405,6 +4517,13 @@ void Engine::step() {
   // The pass's cost by rows (decode passes) and the prefill rate (passes with a prompt chunk).
   if (prefill_rows == 0 && jobs.empty() && st.rows > 0) learn_pass_cost(st.rows, st.wall_ms);
   else if (prefill_rows >= 64 && st.wall_ms > 0) ewma(dcost_.prefill_rate, dcost_.n_prefill_rate, double(prefill_rows) / st.wall_ms);
+  // The opt-in's pass-time model (pcost_, seeded only by an opt-in): every pass without images.
+  if (pcost_.ready() && !run_images) {
+    if (trace && tbt && !prefilling.empty())
+      std::fprintf(stderr, "[trace] tbt pass rows=%d predicted %.1f ms wall %.1f ms\n", st.rows, pcost_.predict(st.rows, run_attn),
+                   st.wall_ms);
+    pcost_.observe(st.rows, run_attn, st.wall_ms);
+  }
   for (const std::string& k : reserved_keys) {
     auto it = cache_.find(k);
     if (it != cache_.end()) pinned_.erase(std::remove(pinned_.begin(), pinned_.end(), it->second.slot), pinned_.end());
@@ -4884,6 +5003,8 @@ json::Value Engine::stats() const {
   o.set("kv_skipped_checkpoints", int64_t(kv_skipped_.load()));
   o.set("reply_checkpoints", int64_t(reply_saved_.load()));
   o.set("reply_snapshots", int64_t(reply_forks_.load()));
+  // Opt-in scheduler rules: their counters only while they are on (the default output is 0.3.0's).
+  if (opt_.prefill_tbt_ms > 0) o.set("prefill_tbt_chunks", int64_t(tbt_chunks_.load()));
   std::string x;
   {
     std::lock_guard<std::mutex> lk(xsnap_mu_);
