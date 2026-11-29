@@ -183,6 +183,12 @@ struct TreeSpec {
   uint64_t seed = 0;
   int64_t draw_pos0 = 0;
   float top_p = 1.0f, min_p = 0.0f;
+  // Routing trace (ESPETERO_ROUTE_TRACE, research): the request this tree's
+  // rows belong to (-1: engine-internal) and what they are (0 other, 1 prompt
+  // chunk, 2 decode step, 3 decode step with prompt-lookup drafts, 4
+  // decision). Read only by the trace; no effect on the pass.
+  int64_t trace_seq = -1;
+  int trace_kind = 0;
 };
 
 // GPU top-k candidates of one readout (valid until the next run): ids and

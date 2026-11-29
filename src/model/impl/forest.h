@@ -2105,6 +2105,129 @@ inline void xpool_rollback(Model& m) {
   m.xpass.clear();
 }
 
+// ---------------------------------------------------------------- routing trace
+// ESPETERO_ROUTE_TRACE=<path> (research switch, off by default): every forest
+// pass appends what it asked of each layer's expert cache (models that stream
+// experts: the q4 expert-cache hook), for CPU cache simulators
+// (tools/route_trace_read.py). Unset: one static lookup per pass and a null
+// test per layer call, nothing else runs (no allocation, sync or dispatch).
+// It only reads host-visible buffers after the router's flush (or the event
+// handshake) and the pool's slot map (no LRU touch, no reordering): numerics,
+// scheduling and the cache's state are unchanged. Buffered in memory; written
+// (fwrite + fflush, no fsync) at the end of every pass and at exit.
+// Little-endian:
+//   header   "URT1", u32 version = 1, u32 L, u32 k, u32 E, u32 S (layer 0's pool slots)   24 bytes
+//   pass     u8 'P', u64 pass (Model::pass_seq), u32 rows, rows x {u32 seq, i32 pos, u8 kind}
+//   layer    u8 'L', u64 pass, u16 layer, u32 rows, u16 ids[rows][k] (the router's top-k,
+//            rows in the pass's row order), u8 hit[ceil(rows * k / 8)] (bit i, LSB first,
+//            of entry i = row * k + j: that expert was resident in the layer's pool when
+//            the host served the ids, before this call's loads)
+// A pass record precedes its layer records (passes with no expert-cache call
+// write none). seq: Engine's per-request id (generations and decisions, in
+// arrival order; 0xFFFFFFFF: warmup, calibration, Clef and other
+// engine-internal trees). pos: the row's index in its sequence's context (the
+// parent slot's length + its index in the root; leaf rows: + the root length +
+// its index in the leaf). kind: RouteKind. The MTP draft passes (run_draft_q4)
+// use resident 8-bit experts and the forest pass runs only the MTP layer's
+// attention (its K/V): no expert-cache calls. MTP drafts appear as the
+// kRouteVerifyMtp leaf rows of the verify pass that checks them.
+enum RouteKind : uint8_t {
+  kRouteOtherRoot = 0,     // warmup, calibration, other untagged trees: root rows
+  kRouteOtherLeaf = 1,     // untagged trees: leaf rows
+  kRoutePrompt = 2,        // prompt chunk rows
+  kRouteDecode = 3,        // decode-step root rows (the pending tokens)
+  kRouteVerifyMtp = 4,     // decode-step leaf rows: MTP drafts being verified (and sibling leaves)
+  kRouteVerifyLookup = 5,  // decode-step leaf rows: prompt-lookup drafts
+  kRouteDecisionRoot = 6,  // decision prefix / stem rows
+  kRouteDecisionLeaf = 7,  // decision leaf rows
+};
+
+struct RouteTrace {
+  FILE* f = nullptr;
+  std::vector<uint8_t> buf;
+  bool header = false;
+  std::vector<uint8_t> rowbuf;  // this pass's row records (written before its first layer record)
+  uint64_t pass = 0;
+  int rows = 0;
+  bool pass_written = false;
+
+  static RouteTrace* get() {
+    static RouteTrace* rt = []() -> RouteTrace* {
+      const char* p = std::getenv("ESPETERO_ROUTE_TRACE");
+      if (!p || !*p) return nullptr;
+      RouteTrace* t = new RouteTrace;
+      t->f = std::fopen(p, "ab");
+      if (!t->f) fail(std::string("ESPETERO_ROUTE_TRACE: cannot open ") + p);
+      std::fseek(t->f, 0, SEEK_END);
+      t->header = std::ftell(t->f) > 0;  // appending to an existing trace: its header stands
+      std::atexit([] { get()->flush(); });
+      return t;
+    }();
+    return rt;
+  }
+  template <class T>
+  void put(const T& v) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&v);
+    buf.insert(buf.end(), b, b + sizeof(T));
+  }
+  void begin_pass(uint64_t p, int n) {
+    pass = p;
+    rows = n;
+    pass_written = false;
+    rowbuf.clear();
+    rowbuf.reserve(size_t(n) * 9);
+  }
+  void row(uint32_t seq, int32_t pos, uint8_t kind) {
+    const uint8_t* a = reinterpret_cast<const uint8_t*>(&seq);
+    rowbuf.insert(rowbuf.end(), a, a + 4);
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&pos);
+    rowbuf.insert(rowbuf.end(), b, b + 4);
+    rowbuf.push_back(kind);
+  }
+  // Read-only on the pool: slot_of alone (no last_use, no stamps).
+  void layer(const Config& c, const ExpertPool& P, int li, int n_rows, const int32_t* ids) {
+    if (!header) {
+      header = true;
+      const char mg[4] = {'U', 'R', 'T', '1'};
+      buf.insert(buf.end(), mg, mg + 4);
+      put(uint32_t(1));
+      put(uint32_t(c.L));
+      put(uint32_t(c.k));
+      put(uint32_t(c.E));
+      put(uint32_t(P.S));
+    }
+    if (!pass_written) {
+      pass_written = true;
+      buf.push_back('P');
+      put(uint64_t(pass));
+      put(uint32_t(rows));
+      buf.insert(buf.end(), rowbuf.begin(), rowbuf.end());
+    }
+    buf.push_back('L');
+    put(uint64_t(pass));
+    put(uint16_t(li));
+    put(uint32_t(n_rows));
+    const int n = n_rows * c.k;
+    const size_t o = buf.size();
+    buf.resize(o + size_t(n) * 2 + size_t(n + 7) / 8, 0);
+    uint8_t* d = buf.data() + o;
+    uint8_t* h = d + size_t(n) * 2;
+    for (int i = 0; i < n; ++i) {
+      const int e = ids[i];
+      const uint16_t v = uint16_t(e);
+      std::memcpy(d + size_t(i) * 2, &v, 2);
+      if (e >= 0 && e < c.E && P.slot_of[size_t(e)] >= 0) h[i >> 3] |= uint8_t(1u << (i & 7));
+    }
+  }
+  void flush() {
+    if (!buf.empty()) {
+      std::fwrite(buf.data(), 1, buf.size(), f);
+      buf.clear();
+    }
+    std::fflush(f);
+  }
+};
+
 }  // namespace espetero::native
 
 #include "gemma.h"
@@ -2458,6 +2581,39 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
         cown[T.cand_base + k] = T.readout_base + i;
       }
     }
+  }
+  // Routing trace (ESPETERO_ROUTE_TRACE): every row's request, context index and kind.
+  RouteTrace* const rtrace = c.q4 ? RouteTrace::get() : nullptr;
+  if (rtrace) {
+    rtrace->begin_pass(pass_id, M);
+    std::vector<uint32_t> rseq(size_t(M), 0xFFFFFFFFu);
+    std::vector<int32_t> rpos(size_t(M), -1);
+    std::vector<uint8_t> rkind(size_t(M), kRouteOtherRoot);
+    for (const TreePlan& T : trees) {
+      const TreeSpec& b = *T.spec;
+      const uint32_t sq = b.trace_seq >= 0 ? uint32_t(b.trace_seq) : 0xFFFFFFFFu;
+      uint8_t kr = kRouteOtherRoot, kl = kRouteOtherLeaf;
+      switch (b.trace_kind) {
+        case 1: kr = kRoutePrompt; break;
+        case 2: kr = kRouteDecode, kl = kRouteVerifyMtp; break;
+        case 3: kr = kRouteDecode, kl = kRouteVerifyLookup; break;
+        case 4: kr = kRouteDecisionRoot, kl = kRouteDecisionLeaf; break;
+        default: break;
+      }
+      for (int j = 0; j < T.Tr; ++j) {
+        const size_t r = size_t(T.base + j);
+        rseq[r] = sq, rpos[r] = T.P + j, rkind[r] = kr;
+      }
+      for (int i = 0; i < T.NL; ++i) {
+        if (T.host[size_t(i)] != i) continue;  // read from its host leaf's rows
+        const int len = b.leaf_offsets[i + 1] - b.leaf_offsets[i];
+        for (int j = 0; j < len; ++j) {
+          const size_t r = size_t(T.base + T.Tr + T.off[size_t(i)] + j);
+          rseq[r] = sq, rpos[r] = T.P + T.Tr + j, rkind[r] = kl;
+        }
+      }
+    }
+    for (int r = 0; r < M; ++r) rtrace->row(rseq[size_t(r)], rpos[size_t(r)], rkind[size_t(r)]);
   }
 
   // ---- KV block tables. Reads use the parents' lists as they are before the
@@ -3429,6 +3585,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     }
     const int32_t* ids = static_cast<const int32_t*>([m.mz.ids contents]);
     const int n = rows * c.k;
+    if (rtrace) rtrace->layer(c, P, li, rows, ids);  // before this call's loads change the pool
     std::vector<int>& need = m.xneed;
     std::vector<int>& cnt = m.xcnt;  // all zero between handshakes (reset below through `need`)
     need.clear();
@@ -4726,6 +4883,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
         const ExpertPool& P = m.xpool[size_t(p.li)];
         const int32_t* ids = static_cast<const int32_t*>([m.mz.ids contents]);
         const int n = p.rows * c.k;
+        if (rtrace) rtrace->layer(c, P, p.li, p.rows, ids);
         std::vector<int> need;
         std::vector<char> seen(size_t(c.E), 0);
         for (int i = 0; i < n; ++i) {
@@ -4836,6 +4994,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       if (to == T.work || T.save_len == T.Tr) to->n_lh = T.n_lh;
     }
   }
+  if (rtrace) rtrace->flush();
   if (m.chain_active) {  // outputs are read by run_chain once the chain completes
     if (stats) {
       stats->encode_ms = enc_ms;

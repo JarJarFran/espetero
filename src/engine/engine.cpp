@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -146,8 +147,12 @@ struct Engine::DecisionPrompts {
   std::unique_ptr<DecisionPromptBuilder> builder;
 };
 
+// Routing trace (ESPETERO_ROUTE_TRACE): one id per generation / decision, in arrival order.
+static std::atomic<int64_t> g_trace_ids{0};
+
 struct Engine::DecisionJob {
   DecisionRequest req;
+  int64_t trace_id = g_trace_ids.fetch_add(1);
   DecisionPlan plan;
   std::vector<PreparedImage> images;
   std::vector<int32_t> positions;  // [prefix + stem][3] (images only)
@@ -198,6 +203,7 @@ struct Engine::ClefJob {
 
 struct Engine::Seq {
   GenRequest req;
+  int64_t trace_id = -1;  // set when generate() admits it (ESPETERO_ROUTE_TRACE)
   std::shared_ptr<GenStream> out;
   enum Phase { Prefill, Decode } phase = Prefill;
   int work = -1;          // generation state
@@ -2040,6 +2046,7 @@ void Engine::run_clef(ClefJob& j) {
 // ---------------------------------------------------------------- generation
 std::shared_ptr<GenStream> Engine::generate(GenRequest request) {
   auto seq = std::make_shared<Seq>();
+  seq->trace_id = g_trace_ids.fetch_add(1);
   seq->out = std::make_shared<GenStream>();
   seq->t_start = Clock::now();
   seq->t_wait = seq->t_start;
@@ -3472,6 +3479,8 @@ void Engine::step() {
         t.root = s->pending.data();
         t.root_len = 1;
         t.score_root = true;
+        t.trace_seq = s->trace_id;
+        t.trace_kind = 2;
         if (!s->req.sampling.greedy())  // drawn on the GPU; positions advance one a step inside run_chain
           set_gpu_sampling(t, opt_, s->req.sampling, s->seed, int64_t(s->req.prompt.size()) + int64_t(s->generated));
         ct.push_back(t);
@@ -3640,6 +3649,8 @@ void Engine::step() {
     // scoring) is committed in place after the pass instead of re-run as roots.
     s->commit_k = (I.commit && !s->drafts.empty() && s->sib == 0 && s->req.forced.empty()) ? int(s->drafts.size()) : 0;
     t.commit_chain = s->commit_k;
+    t.trace_seq = s->trace_id;
+    t.trace_kind = s->from_lookup && !s->drafts.empty() ? 3 : 2;
     t.out_argmax = s->arg.data();
     t.want_logits = !s->req.sampling.greedy() || !s->req.forced.empty();
     set_gpu_sampling(t, opt_, s->req.sampling, s->seed, int64_t(s->req.prompt.size()) + int64_t(s->generated));
@@ -3759,6 +3770,8 @@ void Engine::step() {
     t.cand_ids = j->cand_ids.data();
     t.out_cand_logits = j->cand_logits.data();
     t.out_lse = j->lse.data();
+    t.trace_seq = j->trace_id;
+    t.trace_kind = 4;
     if (!j->positions.empty() || !j->images.empty()) {
       // Explicit M-RoPE positions for the root (Qwen3-VL; Gemma 4 and DeepSeek
       // have none); images only when their rows are computed here (a
@@ -3920,6 +3933,8 @@ void Engine::step() {
     t.root = s->root.data();
     t.root_len = int(s->root.size());
     t.mtp = s->mtp;
+    t.trace_seq = s->trace_id;
+    t.trace_kind = 1;
     if (!s->req.positions.empty() || !s->req.images.empty()) {
       if (!s->req.positions.empty()) {  // M-RoPE (Qwen3-VL; Gemma 4's and DeepSeek's images take plain positions)
         s->root_pos.assign(s->req.positions.begin() + long(size_t(s->done) * 3), s->req.positions.begin() + long(size_t(end) * 3));
