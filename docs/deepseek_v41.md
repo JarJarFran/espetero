@@ -303,13 +303,17 @@ M4 Max (128 GB, 97 GB expert cache, internal SSD at ~6–7 GB/s):
   now, the routing's buffer and the shared expert's): the next buffer is
   committed while the shared expert runs, so its launch, the host's wake-up
   and the lookups leave the GPU's path on layers without misses. On 0.3.0 it
-  works with the fused hyper-connection dispatch (`ESPETERO_DS4_HCFUSE=1`: a
-  handoff layer ends with the same `hc_end` where the old path ends it); a pass
-  the GPU-driven decode takes (`ESPETERO_DS4_DRIVE=1`) runs without it, the
-  0.3.0 way, and so does every pass under `ESPETERO_DS4_ENQUEUE=1` (a held
-  buffer would keep its place on the queue, and one a failed pass leaves
-  uncommitted would stop the queue), as do the per-dispatch profile, the dumps,
-  draft passes and streaming passes.
+  also runs under the fused hyper-connection dispatch (`ESPETERO_DS4_HCFUSE=1`:
+  a handoff layer ends with the same `hc_end` where the old path ends it; not
+  yet run on the GPU); a pass the GPU-driven decode takes
+  (`ESPETERO_DS4_DRIVE=1`) runs without it, the 0.3.0 way, and so does every
+  pass under `ESPETERO_DS4_ENQUEUE=1` (a held buffer would keep its place on
+  the queue, and one a failed pass leaves uncommitted would stop the queue), as
+  do the per-dispatch profile, the dumps, draft passes and streaming passes.
+  The Engram rows' wait (gathered in a thread since the handoff was written) is
+  a host wait inside the encoding of the layer ahead: when the rows are not in
+  yet, the pending layer is settled first, so its lookups and reads overlap the
+  gather as on the old path.
 * **Predicting the next layer's experts** (to read them while the GPU works) does
   not pay here: `ESPETERO_DS4_DUMPX=dir` dumps each layer's MoE input and routes,
   `tools/dsv4_route_predict.py` measures predictors and `tools/dsv4_prefetch_sim.py`

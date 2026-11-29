@@ -2388,6 +2388,7 @@ class Dsv4Model final : public NativeModel {
       std::mutex m;
       std::condition_variable cv;
       uint64_t ready = 0;  // bit g: Engram layer g's rows are in ERAW_
+      bool done = false;   // the gather has ended (asked without waiting: eng_ready)
       std::exception_ptr err;
       ~Joiner() { join(); }
       void join() {
@@ -2412,6 +2413,12 @@ class Dsv4Model final : public NativeModel {
       }
     };
     auto eng_join = [&] { eng_wait(-1); };
+    // Engram layer g's rows are in ERAW_ (or the gather failed): eng_wait(g) would not wait
+    auto eng_ready = [&](int g) {
+      if (!eng_th.t.joinable()) return true;
+      std::lock_guard<std::mutex> lk(eng_th.m);
+      return eng_th.done || bool(eng_th.err) || (eng_per_layer && ((eng_th.ready >> g) & 1));
+    };
     // the chunked prompt's next pass (run_segments): its rows read ahead once this pass's are in
     std::vector<EngPf> pf_next;
     if (!draft) {
@@ -2445,6 +2452,10 @@ class Dsv4Model final : public NativeModel {
           } catch (...) {
             std::lock_guard<std::mutex> lk(eng_th.m);
             eng_th.err = std::current_exception();
+          }
+          {
+            std::lock_guard<std::mutex> lk(eng_th.m);
+            eng_th.done = true;
           }
           eng_th.cv.notify_all();
         });
@@ -2709,6 +2720,9 @@ class Dsv4Model final : public NativeModel {
         Blk& bk = fb[ci];
         const int r0 = bk.r0, M = bk.M;
         if (w.eg >= 0) {
+          // The handoff settles the pending layer first if the rows are not in yet: the GPU runs that layer's routed
+          // experts while the host waits, and its lookups and reads overlap the gather, as without the handoff.
+          if (hand && !eng_ready(w.eg)) settle();
           if (!drive) eng_wait(w.eg);  // its rows must be in ERAW_ before this command buffer is committed (drive: before its signal)
           const int ncol = (c.eng_max_n - 1) * c.eng_heads, Ke = w.e_wkv.K;
           struct {
