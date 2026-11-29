@@ -270,6 +270,46 @@ M4 Max (128 GB, 97 GB expert cache, internal SSD at ~6–7 GB/s):
   the Engram tables are read from the SSD (not resident) and the KV of 6 slots
   is ~1 GB, so neither frees a slot's worth: the misses move only with memory
   the machine does not have, or with a smaller expert (lossy).
+* **Routing handoff** (decode passes up to 16 rows; `ESPETERO_DS4_HANDOFF=0`: off).
+  From perf/dsv4-handoff (5074c4d), ported to 0.3.0. The numbers in this item
+  were measured on 21 Oct 2026 on that branch's base (577b069, before the
+  anatomy above and main's later decode changes); they are being re-measured
+  on 0.3.0.
+  The host needs each layer's routes to look its experts up, and it used to
+  drain the GPU after every routing: 40 waits, commits and launches per token,
+  ~0.13 ms of GPU idle per layer even when every expert was cached (about half
+  the layers). Now the host encodes a layer ahead: the routing's command
+  buffer is committed without waiting, followed by that layer's shared expert;
+  the host watches the routing's buffer, looks the experts up (same LRU accesses
+  in the same order, so the same misses), reads the misses, fills the routed
+  experts' tables and commits the next buffer (this layer's routed experts and
+  the next layer's attention and routing, encoded meanwhile), which joins the
+  queue before the shared expert (~0.1 ms) is done. A fence orders the buffers.
+  Measured with `ESPETERO_DS4_GAPS=1` (1.2 K-token prompt, 128 decoded tokens,
+  default cache, two runs each): GPU idle per layer without misses 0.134 →
+  0.004 ms, beyond the reads on layers with misses 0.33 → 0.23 ms; time per
+  token outside the expert reads 54.8 → 49.0 ms, GPU time unchanged (~44 ms).
+  At ~20 misses per token that is ~9.1 → ~9.5 tok/s; the runs' miss counts
+  (20–27 per token) move tok/s more than this does. Logits bit-identical (§9),
+  DSpark chains give the same tokens. What did not work: making the GPU wait for
+  the host on a shared event (a buffer waiting through a 3–8 ms expert read
+  resumed 0.5–2.7 ms late), and signalling a shared event from the routing's
+  buffer (buffers running the indexer then started 1.6 ms late); a GPU-side
+  event wait between consecutive buffers costs ~90 µs, a fence nothing. A
+  GPU-only path for layers without misses (a slot table and a speculative
+  run ahead) would save at most the 0.23 ms per miss layer that is left, and
+  needs a rollback of the residual stream when a layer misses.
+  The handoff does not remove the command-buffer boundaries (a layer has two
+  now, the routing's buffer and the shared expert's): the next buffer is
+  committed while the shared expert runs, so its launch, the host's wake-up
+  and the lookups leave the GPU's path on layers without misses. On 0.3.0 it
+  works with the fused hyper-connection dispatch (`ESPETERO_DS4_HCFUSE=1`: a
+  handoff layer ends with the same `hc_end` where the old path ends it); a pass
+  the GPU-driven decode takes (`ESPETERO_DS4_DRIVE=1`) runs without it, the
+  0.3.0 way, and so does every pass under `ESPETERO_DS4_ENQUEUE=1` (a held
+  buffer would keep its place on the queue, and one a failed pass leaves
+  uncommitted would stop the queue), as do the per-dispatch profile, the dumps,
+  draft passes and streaming passes.
 * **Predicting the next layer's experts** (to read them while the GPU works) does
   not pay here: `ESPETERO_DS4_DUMPX=dir` dumps each layer's MoE input and routes,
   `tools/dsv4_route_predict.py` measures predictors and `tools/dsv4_prefetch_sim.py`
@@ -329,7 +369,9 @@ Development switches: `ESPETERO_DS4_LAYERS=n` (first n layers, no head),
 `ESPETERO_DS4_SUB`, `ESPETERO_DS4_ROWS`, `ESPETERO_DS4_PREFETCH=0`,
 `ESPETERO_DS4_WARM=0`, `ESPETERO_DS4_TRACE=file`, `ESPETERO_DS4_CED=0`, `ESPETERO_DS4_STREAM=0`,
 `ESPETERO_DS4_PIPE=0`, `ESPETERO_DS4_ATTN1=1`, `ESPETERO_DS4_GEMV1=1`, `ESPETERO_DS4_DUMPX=dir`,
-`ESPETERO_DS4_HCFUSE=0`, `ESPETERO_DS4_ENGRAM_BG=0`, `ESPETERO_DS4_ENGRAM_NC=1` (Engram rows through F_NOCACHE, benchmarks), `ESPETERO_DS4_DRIVE=0`, `ESPETERO_EXPERT_CACHE_GB`,
+`ESPETERO_DS4_HCFUSE=0`, `ESPETERO_DS4_ENGRAM_BG=0`, `ESPETERO_DS4_ENGRAM_NC=1` (Engram rows through F_NOCACHE, benchmarks), `ESPETERO_DS4_DRIVE=0`,
+`ESPETERO_DS4_HANDOFF=0`, `ESPETERO_DS4_GAPS=1` (decode: GPU idle after each layer's routing, in `profile_json`),
+`ESPETERO_EXPERT_CACHE_GB`,
 `ESPETERO_DS4_ENGRAM_PREFETCH=1` (off by default, measured in benchmark B, section 5: each Engram layer waits only for its
 own rows, so layer 14's are read while the GPU runs layers 1-13; the DSpark verify pass's first row is read
 into the page cache during the draft pass, a chunked prompt's next pass during the current one;
@@ -343,5 +385,7 @@ were cached, and the activation roundings amplify that last bit into ~0.5 on
 the logits. Exact comparisons (e.g. a change that must not alter results) run
 `build/dsv4_run` with `ESPETERO_DS4_PREFETCH=0 ESPETERO_DS4_PIPE=0
 ESPETERO_DS4_GEMM_MIN=1000000`: CED, streaming, chunked prompts and two
-sequences per pass all give bit-identical logits that way. (`make` builds only
+sequences per pass all give bit-identical logits that way; `build/dsv4_run` with
+`DS4_RUN_LOGITS=file` writes every decode step's logits and `DS4_RUN_SUM=1` one
+profile over all steps. (`make` builds only
 `build/espetero`; `make build/dsv4_run` for the driver.)
