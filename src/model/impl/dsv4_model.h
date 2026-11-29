@@ -1123,6 +1123,14 @@ class Dsv4Model final : public NativeModel {
     double gpu_ms = 0;
     int flushes = 0;
     explicit Enc2(Runtime& r) : rt(r) { begin(); }
+    // A pass that throws leaves no GPU work behind: the buffers it committed without waiting (the decode handoff's,
+    // the pipelined MoE's, the GPU-driven decode's, which its catch has released) finish here, before the next pass
+    // (the buffers are untracked and its first one is not ordered after them) and before FiniteGuard resets the
+    // check records they may still write. A pass that ends normally has waited for them already.
+    ~Enc2() {
+      for (id<MTLCommandBuffer> c : chained) [c waitUntilCompleted];
+      if (async) [async waitUntilCompleted];
+    }
     // ESPETERO_DS4_CONC=1: concurrent dispatch with a buffer barrier before every dispatch (experiment).
     bool conc = env_on("ESPETERO_DS4_CONC");
     // ESPETERO_DS4_ENQUEUE=1: reserve the command buffer's place on the queue as soon as it is created (measured:
