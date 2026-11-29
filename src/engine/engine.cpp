@@ -258,6 +258,10 @@ struct Engine::Seq {
   // head for the request and let chains run.
   double acc_look = 0;
   int n_look = 0, skip_mtp = 0, skip_look = 0, lost_mtp = 0, mtp_backoff = 8, mtp_lost_run = 0;
+  // Global draft plan: passes in a row it gave this sequence's MTP head no
+  // draft; kGlobalIdle of them stop the head for the request (decode chains,
+  // which leave its state behind, may then run).
+  int global_idle = 0;
   NgramIndex ngram;
   Clock::time_point t_start, t_first, t_decode;
   Clock::time_point t_wait;  // decode-first: since when the prompt's next chunk has been waiting
@@ -668,12 +672,15 @@ void Engine::calibrate_drafts() {
 // wall times up to 16 rows (decode passes, where a few ms decide), one pass
 // above. About 2.5 s on Qwen3.8-27B 4-bit on an M1 Max, 0.4 s on
 // Qwen3.6-35B-A3B. Only when an opt-in reads the curve (--prefill-tbt-ms on a
-// model whose prompts go in chunks): with the opt-ins off the load is 0.3.0's.
-// Skipped for models that stream experts (their pass times follow the expert
-// cache); the opt-ins then keep the default scheduler.
+// model whose prompts go in chunks, --spec-global on a model that drafts):
+// with the opt-ins off the load is 0.3.0's. Skipped for models that stream
+// experts (their pass times follow the expert cache); the opt-ins then keep
+// the default scheduler.
 bool Engine::calibrate_passes() {
   const ModelInfo& I = model_->info();
-  if (!(opt_.prefill_tbt_ms > 0 && I.chunk_prefill)) return false;
+  const bool tbt = opt_.prefill_tbt_ms > 0 && I.chunk_prefill;
+  const bool global = opt_.spec_global && opt_.draft_tokens > 0 && (I.mtp || opt_.prompt_lookup);
+  if (!tbt && !global) return false;
   if (clef_ || kev_ || d1_ || !generates()) return false;
   if (model_->bench_json("xcache").find("\"slots\": 0,") == std::string::npos) return false;
   const auto t0 = Clock::now();
@@ -2620,6 +2627,41 @@ double Engine::mtp_expect(const Seq& s, int k) const {
   return tokens;
 }
 
+// Prompt lookup's acceptance at depth d (the global draft plan, --spec-global):
+// the request's own counts under the engine's running means by depth (a prior
+// of weight 4 once 20 drafts reached the depth, else 0.5 falling by 0.9 a
+// depth at weight 2).
+double Engine::look_accept(const Seq& s, int d) const {
+  double prior = 0.5 * std::pow(0.9, double(d)), w = 2.0;
+  for (int dd = d; dd >= 0; --dd)
+    if (dcost_.n_look_depth[dd] >= 20) {
+      prior = dcost_.look_depth[dd] * std::pow(0.95, double(d - dd));
+      w = 4.0;
+      break;
+    }
+  return (double(s.dep_acc[1][d]) + w * prior) / (double(s.dep_reach[1][d]) + w);
+}
+
+// An MTP draft pass of depth k for n sequences (the global draft plan): the
+// single-sequence cost of depth k (calibrate_drafts' timing, else the running
+// mean nearest k, scaled by depth) times the measured ratio for n sequences
+// (1 until one is measured).
+double Engine::draft_pass_ms(int k, int n) const {
+  if (k <= 0) return 0;
+  k = std::min(k, 8);
+  double one = 0;
+  if (dcost_.calibrated && dcost_.cal_draft[k] > 0 && dcost_.cal_draft[k] < 1e29) {
+    one = dcost_.cal_draft[k];
+  } else {
+    for (int dk = 0; dk < 8 && one <= 0; ++dk)
+      for (int kk : {k - dk, k + dk})
+        if (kk >= 1 && kk <= 8 && dcost_.n_draftk[kk] >= 1 && one <= 0) one = dcost_.draftk[kk] * double(k) / double(kk);
+    if (one <= 0 && dcost_.n_draft) one = dcost_.draft;
+  }
+  const int nb = std::clamp(n, 1, 16);
+  return one * (nb > 1 && dcost_.n_dratio[nb] ? dcost_.dratio[nb] : 1.0);
+}
+
 int Engine::choose_depth(const Seq& s, int budget) const {
   const int kmax = std::min({budget, opt_.draft_max, 7});
   const int k0 = std::max(1, std::min(opt_.draft_tokens, kmax));
@@ -2688,6 +2730,9 @@ int Engine::prefill_chunk_rows() const {
 
 // Consecutive losses after which the MTP head stops for the request.
 constexpr int kMtpGiveUp = 4;
+// Passes in a row the global draft plan leaves a request's MTP head out
+// after which the head stops for it (as kMtpGiveUp losses do).
+constexpr int kGlobalIdle = 48;
 // Passes a decision job waits for the rows decoding sequences leave
 // before the next pass reserves them for it.
 constexpr int kDecisionAging = 4;
@@ -3285,7 +3330,13 @@ void Engine::step() {
   // ---- drafts for decoding sequences
   std::vector<Seq*> decoding, prefilling;
   for (auto& s : active_) (s->phase == Seq::Decode ? decoding : prefilling).push_back(s.get());
-  const bool speculate = opt_.draft_tokens > 0 && int(decoding.size()) <= opt_.spec_max_seqs;
+  // Two or more decoding sequences with --spec-global (opt-in, once the
+  // pass-time curve is timed): one plan over all of them (plan_drafts) decides
+  // each one's draft depth, with no limit on their number; otherwise 0.3.0's
+  // rule: drafts only while at most --spec-max-seqs decode, each one taken
+  // only if it pays at the pass's size (below).
+  const bool global = opt_.spec_global && opt_.draft_tokens > 0 && pcost_.ready() && decoding.size() >= 2;
+  const bool speculate = opt_.draft_tokens > 0 && (global || int(decoding.size()) <= opt_.spec_max_seqs);
   {
     std::vector<DraftRequest> reqs;
     std::vector<Seq*> who;
@@ -3313,6 +3364,15 @@ void Engine::step() {
       rows_pass += k, tok_pass += e;
       first_drafter = false;
     };
+    // With --spec-global (opt-in, perf/sched-budget's rule) the gate above gives
+    // way, for two or more decoding sequences, to one plan over all of them
+    // (plan_drafts after this loop). Its candidates: a prompt-lookup copy when
+    // there is one (as without the plan), else the MTP head up to the depth
+    // whose costs calibrate_drafts timed.
+    std::vector<DraftCandidate> gcand;
+    std::vector<Seq*> gseq;
+    std::vector<std::vector<int32_t>> glook;
+    const int gmax = std::min(7, std::max(opt_.draft_tokens, opt_.draft_auto ? opt_.draft_max : 0));
     const size_t rot = multi ? size_t(passes_ % uint64_t(decoding.size())) : 0;
     for (size_t di = 0; di < decoding.size(); ++di) {
       Seq* s = decoding[(di + rot) % decoding.size()];
@@ -3340,6 +3400,24 @@ void Engine::step() {
       const int room = std::min(s->req.max_tokens - s->generated - 1, ctx_room - 1);
       const int budget = std::min(room, 8 - int(s->pending.size()));
       if (budget <= 0) continue;
+      if (global) {
+        DraftCandidate c;
+        c.ctx = double(model_->slot_len(s->work) + int(s->pending.size()));
+        std::vector<int32_t> look;
+        if (opt_.prompt_lookup) look = s->ngram.lookup(budget, opt_.lookup_min);
+        if (!look.empty()) {
+          for (int d = 0; d < int(look.size()) && d < 8; ++d) c.accept.push_back(look_accept(*s, d));
+        } else if (s->mtp && model_->slot_mtp(s->work) && s->mtp_lost_run < kMtpGiveUp) {
+          c.mtp = true;
+          for (int d = 0; d < std::min(budget, gmax); ++d) c.accept.push_back(mtp_accept(*s, d));
+        } else {
+          continue;
+        }
+        gcand.push_back(std::move(c));
+        gseq.push_back(s);
+        glook.push_back(std::move(look));
+        continue;
+      }
       const double c0 = multi ? pass_cost(rows_pass) : 0.0;  // this pass's cost without the draft (0: not measured)
       if (opt_.prompt_lookup && !(adapt && s->skip_look > 0)) {
         std::vector<int32_t> look = s->ngram.lookup(budget, opt_.lookup_min);
@@ -3386,6 +3464,41 @@ void Engine::step() {
         outs2.emplace_back(size_t(k));
       }
     }
+    if (!gcand.empty()) {
+      double base_rows = 0, base_attn = 0;
+      for (const Seq* s : decoding) {
+        base_rows += double(s->pending.size()) + double(s->drafts.size());  // (teacher-forced drafts are rows too)
+        base_attn += PassCost::attn_of(double(s->pending.size() + s->drafts.size()), model_->slot_len(s->work));
+      }
+      const double commit = I.commit && dcost_.n_commit ? dcost_.commit : 0.0;
+      const DraftPlan plan = plan_drafts(gcand, pcost_, base_rows, base_attn, int(decoding.size()),
+                                         [&](int k, int n) { return draft_pass_ms(k, n); }, commit, 0.02);
+      ++global_plans_;
+      for (int k : plan.depth) global_drafts_ += uint64_t(k);
+      std::string line;
+      for (size_t i = 0; i < gcand.size(); ++i) {
+        Seq* s = gseq[i];
+        const int k = plan.depth[i];
+        if (trace) line += (i ? " " : "") + std::to_string(k) + (gcand[i].mtp ? "m" : "l");
+        if (gcand[i].mtp) {
+          if (k == 0) {
+            if (++s->global_idle >= kGlobalIdle) s->mtp_lost_run = kMtpGiveUp;
+            continue;
+          }
+          s->global_idle = 0;
+          who.push_back(s);
+          outs.emplace_back(size_t(k));
+          outs2.emplace_back(size_t(k));
+        } else if (k > 0) {
+          s->drafts.assign(glook[i].begin(), glook[i].begin() + k);
+          s->from_lookup = true;
+          ++s->lookups;
+        }
+      }
+      if (trace)
+        std::fprintf(stderr, "[trace] draft plan seqs=%zu depths [%s] expect %.2f in %.1f ms (plain %.0f in %.1f ms)\n",
+                     decoding.size(), line.c_str(), plan.expect, plan.ms, plan.plain_expect, plan.plain_ms);
+    }
     for (size_t i = 0; i < who.size(); ++i) {
       DraftRequest q;
       q.slot = who[i]->work;
@@ -3418,6 +3531,13 @@ void Engine::step() {
         if (adapt) {
           ewma(dcost_.draft, dcost_.n_draft, ds.wall_ms);
           if (who.size() == 1 && outs[0].size() <= 8) ewma(dcost_.draftk[outs[0].size()], dcost_.n_draftk[outs[0].size()], ds.wall_ms);
+        }
+        if (global && who.size() >= 2) {  // the plan's draft cost for several sequences
+          int kd = 0;
+          for (const auto& o : outs) kd = std::max(kd, int(o.size()));
+          const double one = draft_pass_ms(kd, 1);
+          const int nb = std::min<int>(16, int(who.size()));
+          if (one > 0) ewma(dcost_.dratio[nb], dcost_.n_dratio[nb], ds.wall_ms / one);
         }
         if (trace) std::fprintf(stderr, "[trace] draft seqs=%zu wall %.1f ms\n", reqs.size(), ds.wall_ms);
         for (size_t i = 0; i < who.size(); ++i) {
@@ -4850,6 +4970,16 @@ void Engine::step() {
           dcost_.acc_depth[d] += ((d < a ? 1.0 : 0.0) - dcost_.acc_depth[d]) / double(std::min(n + 1, 500));
           ++n;
         }
+      } else if (opt_.spec_global && !s->drafts.empty() && s->req.forced.empty()) {
+        // Prompt lookup's, the same way (the global draft plan's prior; only with --spec-global).
+        const int k = int(s->drafts.size());
+        int a = 0;
+        while (a < k && a < int(produced[i].size()) && produced[i][size_t(a)] == s->drafts[size_t(a)]) ++a;
+        for (int d = 0; d <= std::min({a, k - 1, 7}); ++d) {
+          int& n = dcost_.n_look_depth[d];
+          dcost_.look_depth[d] += ((d < a ? 1.0 : 0.0) - dcost_.look_depth[d]) / double(std::min(n + 1, 500));
+          ++n;
+        }
       }
       s->drafted += int(s->drafts.size());
       s->accepted += std::max(0, int(produced[i].size()) - 1);
@@ -5005,6 +5135,10 @@ json::Value Engine::stats() const {
   o.set("reply_snapshots", int64_t(reply_forks_.load()));
   // Opt-in scheduler rules: their counters only while they are on (the default output is 0.3.0's).
   if (opt_.prefill_tbt_ms > 0) o.set("prefill_tbt_chunks", int64_t(tbt_chunks_.load()));
+  if (opt_.spec_global) {
+    o.set("spec_global_plans", int64_t(global_plans_.load()));
+    o.set("spec_global_drafts", int64_t(global_drafts_.load()));
+  }
   std::string x;
   {
     std::lock_guard<std::mutex> lk(xsnap_mu_);

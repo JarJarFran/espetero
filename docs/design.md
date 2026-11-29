@@ -208,10 +208,18 @@ One scheduler thread owns the GPU. Each step:
    slot and KV room are free, looking up the longest cached chat checkpoint
    that prefixes the prompt;
 2. drafts for decoding sequences (prompt lookup from an incremental n-gram
-   index, else the model's MTP head, batched across sequences) — only while
-   few sequences decode (`--spec-max-seqs`, default 2): verification rows are
-   free while a pass is memory-bound, not once it is compute-bound (the 27B
-   crosses over at ~10 rows: 16 sequences run its GEMMs at 6.3 TFLOPS);
+   index, else the model's MTP head, batched across sequences) — verification
+   rows are free while a pass is memory-bound, not once it is compute-bound
+   (the 27B crosses over at ~10 rows: 16 sequences run its GEMMs at 6.3
+   TFLOPS). One decoding sequence drafts while drafting beats plain decoding
+   by its own costs timed at load; with two to `--spec-max-seqs` (4) decoding,
+   each sequence in turn takes a draft only if the pass's expected tokens per
+   ms improve by 5 % at the pass's size (decode-pass time by rows, measured);
+   beyond that, none drafts. Opt-in instead (`--spec-global`, for A/B runs):
+   with two or more decoding, whatever their number, one plan (`plan_drafts`
+   in `pass_cost.h`) ranks every (sequence, depth) by cumulative acceptance
+   and keeps the prefix with the most expected tokens per ms of the pass by
+   the pass-time curve;
 3. builds the forest: decode steps first, then decision requests, then
    prefill chunks in the remaining row budget (a prefill never splits an
    image, and a later chunk ends exactly at the checkpoint boundary); while

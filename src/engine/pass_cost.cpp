@@ -160,4 +160,55 @@ std::string PassCost::describe() const {
   return s;
 }
 
+DraftPlan plan_drafts(const std::vector<DraftCandidate>& cands, const PassCost& pc, double base_rows, double base_attn,
+                      int decoding, const std::function<double(int, int)>& draft_ms, double commit_ms, double margin) {
+  DraftPlan plan;
+  plan.depth.assign(cands.size(), 0);
+  plan.plain_expect = plan.expect = double(decoding);
+  plan.plain_ms = plan.ms = pc.predict(base_rows, base_attn);
+  struct Item {
+    double cum;
+    int c, d;
+  };
+  std::vector<Item> items;
+  for (size_t c = 0; c < cands.size(); ++c) {
+    double cum = 1;
+    for (size_t d = 0; d < cands[c].accept.size(); ++d) {
+      cum *= std::clamp(cands[c].accept[d], 0.0, 1.0);
+      if (cum <= 1e-4) break;
+      items.push_back({cum, int(c), int(d)});
+    }
+  }
+  if (items.empty() || !(plan.plain_ms > 0)) return plan;
+  std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+    return a.cum > b.cum || (a.cum == b.cum && a.d < b.d);
+  });
+  std::vector<int> depth(cands.size(), 0);
+  double expect = double(decoding), rows = base_rows, attn = base_attn;
+  int kmax = 0, n_mtp = 0;
+  double best = plan.plain_expect / plan.plain_ms * (1 + margin);
+  size_t best_len = 0;
+  double best_e = plan.expect, best_t = plan.ms;
+  for (size_t i = 0; i < items.size(); ++i) {
+    const Item& it = items[i];
+    const DraftCandidate& c = cands[size_t(it.c)];
+    // A depth past this sequence's current one cannot come before it (ranks fall with depth).
+    if (it.d != depth[size_t(it.c)]) break;
+    if (c.mtp) {
+      if (depth[size_t(it.c)] == 0) ++n_mtp;
+      kmax = std::max(kmax, it.d + 1);
+    }
+    ++depth[size_t(it.c)];
+    expect += it.cum;
+    rows += 1;
+    attn += (c.ctx + 1) / 1024.0;
+    const double t = pc.predict(rows, attn) + (kmax > 0 ? draft_ms(kmax, n_mtp) : 0.0) + commit_ms;
+    if (t > 0 && expect / t > best) best = expect / t, best_len = i + 1, best_e = expect, best_t = t;
+  }
+  for (size_t i = 0; i < best_len; ++i) ++plan.depth[size_t(items[i].c)];
+  plan.expect = best_e;
+  plan.ms = best_t;
+  return plan;
+}
+
 }  // namespace espetero

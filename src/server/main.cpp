@@ -228,6 +228,9 @@ void usage_all() {
                "  --no-mtp-q8           keep a bf16 MTP layer in bf16 (default: 8-bit copies; drafts only, verification unchanged)\n"
                "  --spec-max-seqs N     speculate only up to N decoding sequences (default 4; beyond one, a draft must pay for\n"
                "                        its verify rows at the pass's size)\n"
+               "  --spec-global         opt-in instead of that gate (default: off): with 2+ decoding sequences, whatever their\n"
+               "                        number, one plan over all of them picks each one's draft depth from its measured\n"
+               "                        acceptance and a pass-time curve timed at load (~2.5 s on a 27B)\n"
                "  --no-lookup           disable prompt-lookup drafts\n"
                "  --lookup-min N        a prompt-lookup copy needs N matching tokens (default 8; 3: any 3-gram)\n"
                "  --no-adaptive-drafts  draft on every step (default: only while drafting beats plain decoding)\n"
@@ -523,6 +526,7 @@ json::Value effective_json(const EngineOptions& o, const std::string& repo = "")
   e.set("prefill-chunk", int64_t(o.prefill_chunk));
   e.set("prefill-slice-ms", int64_t(o.prefill_slice_ms));
   e.set("prefill-tbt-ms", int64_t(o.prefill_tbt_ms));
+  e.set("spec-global", o.spec_global);
   e.set("memo", int64_t(o.memo));
   e.set("share-prefix", o.share_prefix);
   e.set("prefix-dir", o.prefix_dir.empty() ? json::Value("off") : json::Value(o.prefix_dir));
@@ -593,6 +597,7 @@ EngineOptions engine_options(const Args& a) {
   o.draft_auto = a.has("draft-auto");
   o.draft_max = a.i("draft-max", 7);
   o.spec_max_seqs = a.i("spec-max-seqs", 4);
+  o.spec_global = a.has("spec-global");
   o.prompt_lookup = !a.has("no-lookup");
   o.lookup_min = a.i("lookup-min", 8);
   o.adaptive_drafts = !a.has("no-adaptive-drafts");

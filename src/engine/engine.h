@@ -107,6 +107,9 @@ struct EngineOptions {
   int draft_max = 7;
   int spec_max_seqs = 4;           // speculate only while at most this many sequences decode (beyond one, a draft
                                    //      must pay for its verify rows at the pass's size: pass_cost; measured: never at 8)
+  bool spec_global = false;        // opt-in instead of spec_max_seqs' gate: with two or more decoding sequences, their
+                                   //      draft depths from one plan over all of them (pass_cost.h plan_drafts),
+                                   //      whatever their number
   bool prompt_lookup = true;       // n-gram drafts from the context
   int lookup_min = 8;              // ... only copies backed by this many matching tokens
   bool adaptive_drafts = true;     // draft only while it beats plain decoding (single decoding sequence)
@@ -492,7 +495,7 @@ class Engine {
   void learn_pass_cost(int rows, double ms);
   int prefill_chunk_rows() const;  // prompt rows per pass beside decoding sequences
   // The pass-time curve at load (pcost_), only when an opt-in that reads it is set
-  // (--prefill-tbt-ms); false when it did not run.
+  // (--prefill-tbt-ms, --spec-global); false when it did not run.
   bool calibrate_passes();
   void step();
   int choose_depth(const Seq& s, int budget) const;
@@ -506,6 +509,8 @@ class Engine {
                   std::vector<std::vector<TokenLogprob>>& produced_lp);
   double mtp_accept(const Seq& s, int d) const;      // acceptance at depth d (Beta prior)
   double mtp_expect(const Seq& s, int k) const;      // expected tokens of a pass with k MTP drafts
+  double look_accept(const Seq& s, int d) const;     // prompt-lookup acceptance at depth d (Beta prior)
+  double draft_pass_ms(int k, int n) const;          // an MTP draft pass of depth k for n sequences
   // Slots: a free model slot, evicting unpinned cache entries (LRU) if needed.
   int acquire_slot(const std::vector<int>& avoid);
   // Reply checkpoints (EngineOptions::reply_checkpoint): a fork of a decoding
@@ -688,16 +693,27 @@ class Engine {
     // Prefill rate (rows per ms) of passes carrying prompt chunks, for the adaptive chunk.
     double prefill_rate = 0;
     int n_prefill_rate = 0;
+    // Opt-in global draft plan (--spec-global) only, learned while it is on:
+    // prompt-lookup drafts' conditional acceptance by depth over all requests
+    // (as acc_depth for the MTP head), the plan's prior for them; MTP draft
+    // passes of n sequences over the single-sequence cost of their depth (EWMA
+    // by n, 2..16).
+    double look_depth[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int n_look_depth[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    double dratio[17] = {};
+    int n_dratio[17] = {};
   } dcost_;
   // Pass wall time by rows and attention work (pass_cost.h), the model of the
-  // opt-in scheduler (--prefill-tbt-ms): the curve timed at load by
-  // calibrate_passes, kept current by every pass without images. With the
-  // opt-in off it is never seeded (ready() false) and nothing reads it; the
-  // default scheduler keeps its own tables in dcost_ (pass_cost(),
+  // opt-in scheduler rules (--prefill-tbt-ms, --spec-global): the curve timed
+  // at load by calibrate_passes, kept current by every pass without images.
+  // With the opt-ins off it is never seeded (ready() false) and nothing reads
+  // it; the default scheduler keeps its own tables in dcost_ (pass_cost(),
   // prefill_rate).
   PassCost pcost_;
   int tbt_chunk_ = 0;  // the last prompt chunk sized by --prefill-tbt-ms (the next one is at most twice as long)
   std::atomic<uint64_t> tbt_chunks_{0};  // prompt chunks sized by --prefill-tbt-ms (/v1/stats while it is on)
+  // Passes whose drafts the global plan chose, and the draft tokens it gave (/v1/stats with --spec-global).
+  std::atomic<uint64_t> global_plans_{0}, global_drafts_{0};
 };
 
 }  // namespace espetero

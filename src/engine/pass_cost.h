@@ -25,12 +25,14 @@
 // nearest band's line. c in the curve's region is the smallest band's.
 // The engine keeps one per loaded model (its own scheduler); it touches no
 // GPU and holds no lock (scheduler thread only). It serves the opt-in
-// scheduler rules only (--prefill-tbt-ms): the default scheduler sizes its
-// prompt chunks by its own measured prefill rate and prices drafts with its
-// table of decode passes by rows (Engine::pass_cost), and with the opt-ins
-// off this model is never seeded.
+// scheduler rules only (--prefill-tbt-ms, and plan_drafts below for
+// --spec-global): the default scheduler sizes its prompt chunks by its own
+// measured prefill rate and prices drafts with its table of decode passes by
+// rows (Engine::pass_cost), and with the opt-ins off this model is never
+// seeded.
 #pragma once
 
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -75,5 +77,36 @@ class PassCost {
   double prior_[3] = {0, 0, 0};
   int n_obs_ = 0;
 };
+
+// Draft depths for one pass of several decoding sequences (the global draft
+// optimizer, after DeepInfer's mtp_varlen): every (sequence, depth) whose
+// draft could join the pass, ranked by its cumulative acceptance estimate
+// (the chance that it and every draft before it are accepted, i.e. the
+// tokens it adds in expectation), and the prefix of that ranking that
+// maximizes expected tokens per ms of the pass:
+//
+//   (decoding sequences + sum of the prefix's cumulative estimates)
+//     / (pass(rows + prefix length) + draft pass(deepest MTP draft, MTP sequences) + commit)
+//
+// The ranking keeps each sequence's drafts in depth order (its estimates
+// only fall with depth), so the prefix is a depth per sequence. A pass
+// without drafts is the prefix of length 0; the plan drafts only when it
+// beats that by `margin` (noise in the costs should not flip a pass).
+struct DraftCandidate {
+  std::vector<double> accept;  // conditional acceptance of the draft at each depth it may draft (given the earlier ones)
+  bool mtp = false;            // drafted by the MTP head (pays the draft pass); else prompt lookup (no draft pass)
+  double ctx = 0;              // the context its draft rows attend over
+};
+struct DraftPlan {
+  std::vector<int> depth;        // drafts per candidate
+  double expect = 0, ms = 0;     // tokens of the pass and its predicted time
+  double plain_expect = 0, plain_ms = 0;
+};
+// base_rows / base_attn: the pass without drafts (every decoding sequence's
+// pending rows); decoding: its sequences (one token each without drafts);
+// draft_ms(k, n): an MTP draft pass of depth k for n sequences;
+// commit_ms: the commit after a pass with drafts (0 without verify-commit).
+DraftPlan plan_drafts(const std::vector<DraftCandidate>& cands, const PassCost& pc, double base_rows, double base_attn,
+                      int decoding, const std::function<double(int, int)>& draft_ms, double commit_ms, double margin);
 
 }  // namespace espetero

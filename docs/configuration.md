@@ -1393,6 +1393,25 @@ timed at load for them.
   timed), prompts run as by default. `prefill_tbt_chunks` in `/v1/stats`
   counts the chunks it sized; `ESPETERO_TRACE=1` prints the predicted and
   measured time of each pass that carried one.
+- **`--spec-global`** (default off). By default, with two to
+  `--spec-max-seqs` (4) requests decoding, each one in turn takes a draft
+  only if the pass's expected tokens per ms improve by 5 % at the pass's size
+  (the engine's measured decode-pass time by rows), and with more none
+  drafts. With `--spec-global`, whenever two or more decode, whatever their
+  number, one plan per pass ranks every possible MTP or prompt-lookup draft
+  by its chance of being accepted with all those before it (the request's
+  per-depth acceptance under the engine's running means) and keeps the
+  prefix of that ranking with the most expected tokens per ms of the pass
+  (the pass-time curve above, the measured MTP draft pass by depth and by
+  number of requests, the commit), drafting once at each request's own
+  depth; a request the plan leaves out for 48 passes in a row stops its MTP
+  head (decode chains may then run). One request decoding: as by default.
+  `spec_global_plans` and `spec_global_drafts` in `/v1/stats` count the
+  passes it planned and the drafts it chose; `ESPETERO_TRACE=1` prints each
+  plan.
+- Both time the pass-time curve when the server loads (about 2.5 s on
+  Qwen3.8-27B, 0.4 s on Qwen3.6-35B-A3B; `[espetero] pass costs` in the
+  log); `/v1/config` shows `prefill-tbt-ms` and `spec-global`.
 
 ### Finding the first NaN (ESPETERO_CHECK_FINITE)
 

@@ -5,7 +5,10 @@
 // passes: a load-time curve that is off by up to 2x is corrected by the
 // passes the scheduler runs, prompt chunks sized to a budget converge on the
 // rows that fill it (with a context that grows chunk by chunk), and the
-// curve's few-row points follow decode passes.
+// curve's few-row points follow decode passes; the global draft plan
+// drafts where the few-row kernels leave rows free, stops where a pass
+// would cross into the matrix tiles for too little, and never drafts what
+// is not accepted.
 //   build/pass_cost_test
 #include <cmath>
 #include <cstdio>
@@ -89,6 +92,46 @@ int main() {
     check(worst2 < 1.1 * budget, "after a prompt alone: worst chunk pass (ms)", worst2, budget);
     check(chunk >= 120, "after a prompt alone: 10th chunk rows", chunk, 133);
     std::printf("%s\n", q.describe().c_str());
+  }
+  // The draft plan, on a curve with the few-row kernels' plateau (1-8 rows
+  // about the same) and matrix tiles above (16 rows twice as long).
+  {
+    PassCost q;
+    q.seed({{1, 50}, {4, 60}, {8, 62}, {12, 95}, {16, 120}, {32, 230}, {64, 450}});
+    auto draft = [](int k, int n) { return 4.0 * k * (1 + 0.05 * (n - 1)); };
+    auto cand = [](bool mtp, double p, int k) {
+      DraftCandidate c;
+      c.mtp = mtp;
+      c.ctx = 1000;
+      for (int d = 0; d < k; ++d) c.accept.push_back(p * std::pow(0.95, d));
+      return c;
+    };
+    // One sequence, good acceptance: drafts deep (rows stay on the plateau).
+    DraftPlan p1 = plan_drafts({cand(true, 0.8, 7)}, q, 1, 1, 1, draft, 0, 0.02);
+    check(p1.depth[0] >= 4, "1 sequence at 0.8: MTP depth", p1.depth[0], 5);
+    // Four sequences at 0.8: up to 8 rows (one draft each) is nearly free.
+    std::vector<DraftCandidate> four(4, cand(true, 0.8, 7));
+    DraftPlan p4 = plan_drafts(four, q, 4, 4, 4, draft, 0, 0.02);
+    int tot = 0;
+    for (int k : p4.depth) tot += k;
+    check(tot >= 4, "4 sequences at 0.8: drafts in the pass", tot, 4);
+    check(p4.expect / p4.ms > p4.plain_expect / p4.plain_ms, "4 sequences: plan beats plain (tok/ms x1000)",
+          1000 * p4.expect / p4.ms, 1000 * p4.plain_expect / p4.plain_ms);
+    // Eight sequences at 0.3: the pass is at the plateau's edge, drafts would double it.
+    std::vector<DraftCandidate> eight(8, cand(true, 0.3, 7));
+    DraftPlan p8 = plan_drafts(eight, q, 8, 8, 8, draft, 0, 0.02);
+    tot = 0;
+    for (int k : p8.depth) tot += k;
+    check(tot == 0, "8 sequences at 0.3: no drafts", tot, 0);
+    // Prompt lookup pays no draft pass: a sure copy is taken where MTP at 0.3 is not.
+    // (four sequences: their pending rows and the copy stay on the plateau)
+    std::vector<DraftCandidate> mix(3, cand(true, 0.2, 7));
+    mix.push_back(cand(false, 0.98, 8));
+    DraftPlan pm = plan_drafts(mix, q, 4, 4, 4, draft, 0, 0.02);
+    check(pm.depth[3] >= 4 && pm.depth[0] == 0, "lookup at 0.98 beside MTP at 0.2: lookup depth", pm.depth[3], 4);
+    // Nothing accepted: nothing drafted.
+    DraftPlan pz = plan_drafts({cand(true, 0.0, 7), cand(false, 0.0, 8)}, q, 2, 2, 2, draft, 0, 0.02);
+    check(pz.depth[0] == 0 && pz.depth[1] == 0, "acceptance 0: drafts", pz.depth[0] + pz.depth[1], 0);
   }
   if (failures) std::printf("%d failure(s)\n", failures);
   return failures ? 1 : 0;
