@@ -2872,10 +2872,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     // use (518 rows: 185 ms). Above 16M row-keys the tiles go in groups, each
     // committed on its own: same tiles, same order (bit-identical).
     // ESPETERO_ATTN_SPLIT=M (million row-keys per command buffer; 0 = one dispatch).
-    static const size_t split_rk = [] {
-      const char* e = std::getenv("ESPETERO_ATTN_SPLIT");
-      return size_t(e && *e ? std::atoi(e) : 16) << 20;
-    }();
+    const size_t split_rk = size_t(m.attn_split_rk) << 20;  // ESPETERO_ATTN_SPLIT / set_option("attn_split_rk")
     std::vector<size_t> cut{0};
     // Prompt passes only (64 rows or more): decode-sized qwen4 passes may keep
     // their routing handshakes as GPU events inside one command buffer, served

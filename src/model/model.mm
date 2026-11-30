@@ -322,6 +322,7 @@ class MetalModel final : public NativeModel {
     if (const char* v = std::getenv("ESPETERO_ROUTE_FIN1")) m.route_fin1 = *v == '1';
     if (const char* v = std::getenv("ESPETERO_ATTN_VEC")) m.attn_vec = *v == '1';
     if (const char* v = std::getenv("ESPETERO_ATTN_GQA")) m.attn_gqa = *v == '1';
+    if (const char* v = std::getenv("ESPETERO_ATTN_SPLIT"); v && *v) m.attn_split_rk = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("ESPETERO_G4_BIDI"))
       m.g4_bidi = std::string(v) == "all" ? 2 : std::string(v) == "none" ? 0 : 1;
     if (const char* v = std::getenv("ESPETERO_QSA")) m.qsa = *v == '1';
@@ -946,6 +947,7 @@ class MetalModel final : public NativeModel {
     else if (name == "route_fin1") m_.route_fin1 = value != 0;
     else if (name == "attn_vec") m_.attn_vec = value != 0;
     else if (name == "attn_gqa") m_.attn_gqa = value != 0;
+    else if (name == "attn_split_rk") m_.attn_split_rk = std::max(0, value);
     else if (name == "g4_bidi") m_.g4_bidi = std::max(0, std::min(2, value));
     else if (name == "attn_dec") m_.attn_vec = value == 1, m_.attn_gqa = value == 2;  // single-row attention: 0 MMA tiles, 1 vec, 2 gqa
     else if (name == "route_in_gemv") m_.route_in_gemv = value != 0;

@@ -494,10 +494,11 @@ int main(int argc, char** argv) {
     // Long prompts as the server runs a lone one: P random tokens (the same
     // for every rep and variant) in passes of max_rows rows, each pass
     // continuing the previous one's state; the last row is scored. Per P:
-    // the GPU ms of each pass (median over reps), the total, and with
-    // --plong-ab the variants alternating and the last row's logits compared
-    // (first rep of each). --profile: the last pass once more, every dispatch
-    // timed on its own (per variant).
+    // the wall time of the whole prefill (median, min, max over reps; the
+    // scored last pass waits for the GPU; PassStats::gpu_ms does not add up
+    // over chained passes), and with --plong-ab the variants alternating and
+    // the last row's logits compared (first rep of each). --profile: the last
+    // pass once more, every dispatch timed on its own (per variant).
     std::printf("\n## long prefill (one sequence, passes of %d rows)\n", I.max_rows);
     std::vector<int> vals = plab ? std::vector<int>{plab_a, plab_b} : std::vector<int>{INT32_MIN};
     for (int P : plongs) {
@@ -506,9 +507,10 @@ int main(int argc, char** argv) {
       for (auto& t : r) t = int32_t(rngp() % 100000u);
       std::vector<int> starts;
       for (int at = 0; at < P; at += I.max_rows) starts.push_back(at);
-      // passes [0, upto): returns the slot; per-pass GPU ms into ms (if given)
+      // passes [0, upto): returns the slot; the wall ms of all of them into ms (if given)
       auto run_passes = [&](size_t upto, std::vector<double>* ms, std::vector<float>* keep, int32_t* arg) {
         const int s = m->slot_alloc();
+        const auto t0 = Clock::now();
         for (size_t k = 0; k < upto; ++k) {
           const int at = starts[k], n = std::min(I.max_rows, P - at);
           TreeSpec t;
@@ -520,14 +522,13 @@ int main(int argc, char** argv) {
           t.score_root = last;
           t.want_logits = last && keep != nullptr;
           t.out_argmax = last ? arg : nullptr;
-          PassStats st;
-          m->run({t}, &st);
-          if (ms) ms->push_back(st.gpu_ms);
+          m->run({t});
           if (last && keep) {
             const float* L = m->logits(0, 0);
             keep->assign(L, L + I.vocab);
           }
         }
+        if (ms) ms->push_back(ms_since(t0));
         return s;
       };
       {  // warm-up (clock, pipelines)
@@ -548,19 +549,11 @@ int main(int argc, char** argv) {
         }
       for (size_t v = 0; v < vals.size(); ++v) {
         std::vector<double> tot;
-        for (auto& ms : per[v]) tot.push_back(std::accumulate(ms.begin(), ms.end(), 0.0));
-        std::vector<double> sorted = tot;
-        std::sort(sorted.begin(), sorted.end());
-        std::printf("P %6d %s=%d: total gpu %.1f ms (min %.1f max %.1f, %d reps) = %.0f tok/s; passes (median ms):", P,
-                    plab ? plab : "-", vals[v] == INT32_MIN ? 0 : vals[v], sorted[sorted.size() / 2], sorted.front(),
-                    sorted.back(), plong_reps, 1000.0 * P / sorted[sorted.size() / 2]);
-        for (size_t k = 0; k < starts.size(); ++k) {
-          std::vector<double> x;
-          for (auto& ms : per[v]) x.push_back(ms[k]);
-          std::sort(x.begin(), x.end());
-          std::printf(" %.1f", x[x.size() / 2]);
-        }
-        std::printf("\n");
+        for (auto& ms : per[v]) tot.push_back(ms.empty() ? 0.0 : ms[0]);
+        std::sort(tot.begin(), tot.end());
+        std::printf("P %6d %s=%d: prefill %.1f ms (min %.1f max %.1f, %d reps) = %.1f tok/s, %zu passes\n", P,
+                    plab ? plab : "-", vals[v] == INT32_MIN ? 0 : vals[v], tot[tot.size() / 2], tot.front(), tot.back(),
+                    plong_reps, 1000.0 * P / tot[tot.size() / 2], starts.size());
       }
       if (plab) {
         double md = 0;
