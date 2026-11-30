@@ -381,7 +381,7 @@ Development switches: `ESPETERO_DS4_LAYERS=n` (first n layers, no head),
 `ESPETERO_DS4_SUB`, `ESPETERO_DS4_ROWS`, `ESPETERO_DS4_PREFETCH=0`,
 `ESPETERO_DS4_WARM=0`, `ESPETERO_DS4_TRACE=file`, `ESPETERO_DS4_CED=0`, `ESPETERO_DS4_STREAM=0`,
 `ESPETERO_DS4_PIPE=0`, `ESPETERO_DS4_ATTN1=1`, `ESPETERO_DS4_GEMV1=1`, `ESPETERO_DS4_DUMPX=dir`,
-`ESPETERO_DS4_HCFUSE=0`, `ESPETERO_DS4_ENGRAM_BG=0`, `ESPETERO_DS4_ENGRAM_NC=1` (Engram rows through F_NOCACHE, benchmarks), `ESPETERO_DS4_DRIVE=0`,
+`ESPETERO_DS4_HCFUSE=1`, `ESPETERO_DS4_ENGRAM_BG=0`, `ESPETERO_DS4_ENGRAM_NC=1` (Engram rows through F_NOCACHE, benchmarks), `ESPETERO_DS4_DRIVE=1`,
 `ESPETERO_DS4_HANDOFF=0`, `ESPETERO_DS4_GAPS=1` (decode: GPU idle after each layer's routing, in `profile_json`),
 `ESPETERO_EXPERT_CACHE_GB`,
 `ESPETERO_DS4_ENGRAM_PREFETCH=1` (off by default, measured in benchmark B, section 5: each Engram layer waits only for its
