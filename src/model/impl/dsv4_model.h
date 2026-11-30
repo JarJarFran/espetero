@@ -1567,9 +1567,10 @@ class Dsv4Model final : public NativeModel {
 
   // The end of layer l for rows [r0, r0 + M): hc_post with `fmix` (the FFN's post / comb), and with the fused
   // kernel also the next layer's input mix (its hca block -> mixA_, indexed by pass row) and, when the next
-  // layer runs over the same rows (same_rows: X_ is indexed from each block's first row), its attention input
-  // X_; not past an Engram layer (it changes H first) or the last layer. mix_done / pre_done tell the next
-  // layer what was done.
+  // layer runs over the same rows in one block (same_rows: X_ is indexed from each block's first row and holds
+  // one block, so in a pass of several blocks each block's end would overwrite the rows the first block left
+  // for the next layer), its attention input X_; not past an Engram layer (it changes H first) or the last
+  // layer. mix_done / pre_done tell the next layer what was done.
   void hc_end(Enc2& E, int l, int r0, int M, id<MTLBuffer> Ys, size_t yso, id<MTLBuffer> fmix, const std::vector<LayerW>& LW,
               bool same_rows, bool& mix_done, bool& pre_done) {
     if (!hc_fuse()) {
@@ -2700,7 +2701,8 @@ class Dsv4Model final : public NativeModel {
       }
       std::vector<Blk>& fb = dec0 >= 0 && l >= dec0 ? fsub : blks;
       const int Tf = full_rows(l);
-      const bool same_rows = l + 1 < int(LW.size()) && full_rows(l + 1) == Tf;  // the next layer's blocks are these
+      // the next layer's one block is this layer's one block (hc_end: X_ holds one block's rows)
+      const bool same_rows = fb.size() == 1 && l + 1 < int(LW.size()) && full_rows(l + 1) == Tf;
       const bool more = pf_on_ && !draft && l + 1 < int(LW.size()) && !dense[size_t(std::min(l + 1, int(LW.size()) - 1))];
       const bool predict = more && pred_on && T <= kPredRows;
       // the draft head's view of this layer's input: the mean of the hc copies
