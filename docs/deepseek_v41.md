@@ -251,7 +251,15 @@ M4 Max (128 GB, 97 GB expert cache, internal SSD at ~6–7 GB/s):
   (`ds4_hc_fused`, opt-in `ESPETERO_DS4_HCFUSE=1`: it **lost**, GPU time
   40.1 → 44.2 ms per token in 3 of 3 pairs against main; one threadgroup per
   row serializes the 24 × 20480 mix that `ds4_hc_part` spreads over 20, and at
-  1 row the 240 dispatches it saves cost nothing on the M4 Max).
+  1 row the 240 dispatches it saves cost nothing on the M4 Max). The
+  48-token check was one sub-chunk: on prompts over 1024 tokens the fused end of each
+  1024-row sub-chunk also wrote the next layer's attention input into a
+  buffer that holds one sub-chunk, so the last sub-chunk overwrote the first
+  one's rows (a 1200-token prompt: prefill argmax 373 instead of 294, 127 of
+  128 greedy tokens different). Since 0.3.0 the fused end writes that input
+  only when the pass is a single sub-chunk, and the 1200-token prompt's
+  prefill and 128 greedy steps are bit-identical to `HCFUSE=0` (logits
+  hashes and every step's logits, M4 Max).
 * **The 41 command buffers per token** cost 5.6 ms: ~85 µs from commit to the
   GPU's start and ~51 µs from the GPU's end to the host noticing (spinning),
   per buffer. Fewer buffers need either a GPU-side wait on the host (above:
