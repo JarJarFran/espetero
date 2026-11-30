@@ -2891,7 +2891,9 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     cut.push_back(plan.tiles.size());
     for (size_t g = 0; g + 1 < cut.size(); ++g) {
       if (g > 0) E.flush();
-      const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : (qsa ? "flash_attention_qsa_g" : "flash_attention_g")) +
+      const bool pf = m.attn_pf && !gqa && !vec && !qsa && hsplit == 1 && (Gk == 4 || Gk == 6 || Gk == 8);
+      const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : qsa ? "flash_attention_qsa_g"
+                                 : pf ? "flash_attention_pf_g" : "flash_attention_g") +
                                 std::to_string(Gk) + (hsplit > 1 ? "s" + std::to_string(hsplit) : "");
       if (qsa && [m.kernel(kname) maxTotalThreadsPerThreadgroup] < size_t(64 * Gk)) fail(kname + ": threadgroup too small");
       E.pipe(kname);

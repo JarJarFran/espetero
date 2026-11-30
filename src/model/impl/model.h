@@ -711,6 +711,8 @@ struct Model : Runtime {
   int attn_min_chunk = 32;   // ... and at least this many per tile (a short context then runs unsplit, no combine). "attn_min_chunk"
   int attn_split_rk = 16;    // prompt-pass attention: million row-keys per command buffer (0: one dispatch).
                              // ESPETERO_ATTN_SPLIT, "attn_split_rk"
+  bool attn_pf = false;      // MMA attention tiles (G 4, 6, 8): next K/V block prefetched into registers
+                             // (flash_attention_pf, bit-identical). ESPETERO_ATTN_PF, "attn_pf"
   bool qsa = true;           // Qwen4-Exp: sparse attention past 2051 visible tokens (false: dense, the approximation before)
   int n_q3 = 0, n_q4 = 0, n_q5 = 0, n_q6 = 0, n_q8 = 0, n_dense = 0;
   int n_dense_mtp = 0;       // dense matrices that never take a fused-norm link (the MTP layer's, MoE routers and shared gates)
