@@ -221,14 +221,26 @@ harness, with the address the server listens on. The default is `deepseek`
 (deepseek-harness: `DEEPSEEK_BASE_URL=http://host:port/v1`, or its
 `llm-deepseek` `baseURL`, which gets `/chat/completions` and `/files` added;
 `/chat/completions`, `/models` and `/files` answer without `/v1` too);
-`claude-code` (`ANTHROPIC_BASE_URL`), `codex` (`wire_api = "responses"`) and
-`opencode` (`baseURL` with `/v1`) are the other choices, and `none` prints
-nothing. It only prints: the harness's own config is still written by hand.
+`pi` (the pi coding agent, which works with any model: the command line
+below, with Espetero's provider extension), `claude-code`
+(`ANTHROPIC_BASE_URL`), `codex` (`wire_api = "responses"`) and `opencode`
+(`baseURL` with `/v1`) are the other choices, and `none` prints nothing. It
+only prints: the harness's own config is still written by hand.
 `espetero harness --model ORG/NAME` runs the harness too: the same server,
 then, once the model is ready, deepseek-harness's `dsh web` with
 `DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY` set (`--harness claude-code`:
 `claude` with `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`
-and `ANTHROPIC_DEFAULT_HAIKU_MODEL`). `-- CMD ARGS...` after the options
+and `ANTHROPIC_DEFAULT_HAIKU_MODEL`; `--harness pi`: `pi -e
+~/.cache/espetero/pi/espetero.ts --provider espetero` with
+`ESPETERO_BASE_URL`, and `ESPETERO_API_KEY` when the server has a key).
+Pi's provider extension is written there at start (rewritten only when it
+changed; nothing in `~/.pi` is touched): it reads the served model from
+`/v1/models`, its context and whether it takes images, and speaks chat
+completions with system turns, `max_completion_tokens` and DeepSeek's
+`thinking` field, so Pi's thinking levels turn the model's thinking on and
+off. With `-- pi ARGS...` the extension still comes first, and `--provider
+espetero` too unless ARGS pick a provider or a model; a wrapper (`npx`, a
+script) passes `-e` itself. `-- CMD ARGS...` after the options
 replaces the command line, e.g. `-- dsh --profile tui` or, from a checkout,
 `-- pnpm -C ~/deepseek-harness dsh web`; a command that is not on `PATH` is
 refused before the model loads. The harness gets the terminal: Ctrl-C reaches
