@@ -175,7 +175,12 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
+    // DS4_RUN_LOGITS=file: every step's logits (fp32) appended; DS4_RUN_SUM=1: one profile over all steps
+    FILE* lf = std::getenv("DS4_RUN_LOGITS") ? std::fopen(std::getenv("DS4_RUN_LOGITS"), "wb") : nullptr;
+    const bool sum = std::getenv("DS4_RUN_SUM") && std::atoi(std::getenv("DS4_RUN_SUM")) != 0;
     std::vector<int32_t> out;
+    if (sum) m->set_option("expert_stats_reset", 1);
+    auto t5 = std::chrono::steady_clock::now();
     for (int i = 0; i < gen; ++i) {
       TreeSpec d;
       d.parent = s;
@@ -183,15 +188,20 @@ int main(int argc, char** argv) {
       d.root = &arg;
       d.root_len = 1;
       d.score_root = true;
+      d.want_logits = lf != nullptr;
       d.out_argmax = &arg;
-      m->set_option("expert_stats_reset", 1);
+      if (!sum) m->set_option("expert_stats_reset", 1);
       auto t2 = std::chrono::steady_clock::now();
       const int32_t tok = arg;
       m->run({d});
-      std::printf("step %d: token %d -> %d  %.0f ms %s %s\n", i, tok, arg, ms(t2), hash().c_str(), m->profile_json().c_str());
+      if (lf) std::fwrite(m->logits(0, 0), 4, size_t(m->info().vocab), lf);
+      if (sum) std::printf("step %d: token %d -> %d  %.0f ms%s\n", i, tok, arg, ms(t2), hash().c_str());
+      else std::printf("step %d: token %d -> %d  %.0f ms %s %s\n", i, tok, arg, ms(t2), hash().c_str(), m->profile_json().c_str());
       std::fflush(stdout);
       out.push_back(arg);
     }
+    if (lf) std::fclose(lf);
+    if (sum) std::printf("decode %d tokens: %.2f tok/s\n%s\n", gen, gen / (ms(t5) / 1e3), m->profile_json().c_str());
     std::printf("generated:");
     for (int32_t x : out) std::printf(" %d", x);
     std::printf("\n");
