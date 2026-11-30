@@ -343,5 +343,7 @@ were cached, and the activation roundings amplify that last bit into ~0.5 on
 the logits. Exact comparisons (e.g. a change that must not alter results) run
 `build/dsv4_run` with `ESPETERO_DS4_PREFETCH=0 ESPETERO_DS4_PIPE=0
 ESPETERO_DS4_GEMM_MIN=1000000`: CED, streaming, chunked prompts and two
-sequences per pass all give bit-identical logits that way. (`make` builds only
+sequences per pass all give bit-identical logits that way; `build/dsv4_run` with
+`DS4_RUN_LOGITS=file` writes every decode step's logits and `DS4_RUN_SUM=1` one
+profile over all steps. (`make` builds only
 `build/espetero`; `make build/dsv4_run` for the driver.)
