@@ -49,6 +49,7 @@
 #include "inspect.h"
 #include "llama_compat.h"
 #include "models.h"
+#include "pi_extension.h"
 #include "service.h"
 #include "version.h"
 #include "../util/gguf_split.h"
@@ -123,8 +124,9 @@ void usage() {
                "                                            that cannot fit this Mac is refused before its download\n"
                "  then open http://127.0.0.1:8080 in a browser for the built-in chat (--no-webui turns it off)\n"
                "  espetero harness --model ORG/NAME         the same server, then deepseek-harness (dsh web) pointed at it;\n"
-               "                                            --harness claude-code runs claude, -- CMD ARGS... another\n"
-               "                                            command line (the server stops when it exits)\n\n"
+               "                                            --harness pi runs pi (the pi coding agent), --harness\n"
+               "                                            claude-code runs claude, -- CMD ARGS... another command line\n"
+               "                                            (the server stops when it exits)\n\n"
                "models:\n"
                "  espetero recommend                        the models that fit this Mac, best first, and the --model to pass\n"
                "  espetero pull ORG/NAME[:QUANT]            download one into the Hugging Face cache\n"
@@ -286,8 +288,9 @@ void usage_all() {
                "                        only answers requests addressed to localhost, 127.0.0.1, [::1] or --host, and\n"
                "                        refuses requests from web pages of other origins (DNS rebinding, cross-site requests)\n"
                "  --harness NAME        print the client setup for an agent harness at start: deepseek (deepseek-harness,\n"
-               "                        the default: chat completions and Files), claude-code, codex, opencode, or none\n"
-               "                        (espetero harness: deepseek or claude-code, the one it runs once the model is\n"
+               "                        the default: chat completions and Files), pi (the pi coding agent, through\n"
+               "                        Espetero's provider extension), claude-code, codex, opencode, or none\n"
+               "                        (espetero harness: deepseek, pi or claude-code, the one it runs once the model is\n"
                "                        ready; -- CMD ARGS... replaces its command line, --harness-log FILE takes the\n"
                "                        server's log meanwhile, default ~/Library/Logs/espetero-harness.log)\n"
                "  --cors                allow cross-origin requests (web pages of any origin)\n"
@@ -878,6 +881,34 @@ struct Listener {
   }
 };
 
+// Pi reaches this server through Espetero's provider extension (pi_extension.h), kept at
+// ~/.cache/espetero/pi/espetero.ts and rewritten only when its text changed (atomically: another
+// start may be reading it). Returns its path, or throws.
+std::string write_pi_extension() {
+  const std::string dir = paths::user_cache_dir() + "/pi", file = dir + "/espetero.ts";
+  const std::string text = pi_extension_source();
+  ::mkdir(paths::user_cache_dir().c_str(), 0755);
+  ::mkdir(dir.c_str(), 0755);
+  {
+    std::ifstream in(file, std::ios::binary);
+    std::stringstream had;
+    if (in) had << in.rdbuf();
+    if (in && had.str() == text) return file;
+  }
+  const std::string tmp = file + ".tmp" + std::to_string(::getpid());
+  {
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    out << text;
+    if (!out.flush()) throw std::runtime_error("cannot write " + tmp + " (Pi's provider extension)");
+  }
+  if (std::rename(tmp.c_str(), file.c_str()) != 0) {
+    const int e = errno;
+    std::remove(tmp.c_str());
+    throw std::runtime_error("cannot write " + file + " (Pi's provider extension): " + std::strerror(e));
+  }
+  return file;
+}
+
 // The client setup a harness needs to reach this server (--harness), printed
 // with the address the server listens on. The harness's own config keeps the
 // key; without --api-key any value does.
@@ -891,6 +922,21 @@ void print_harness(const std::string& harness, const std::string& base, bool key
                  "[espetero]   DEEPSEEK_BASE_URL=%s/v1   DEEPSEEK_API_KEY=%s\n"
                  "[espetero]   the model id in its requests is not checked; this server answers with its own name\n",
                  base.c_str(), key.c_str());
+  } else if (harness == "pi") {
+    std::string ext;
+    try {
+      ext = write_pi_extension();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[espetero] harness pi: %s\n", e.what());
+      return;
+    }
+    // ESPETERO_API_KEY is also the variable this server takes its key from
+    std::fprintf(stderr,
+                 "[espetero] harness pi (the pi coding agent, with Espetero's provider extension):\n"
+                 "[espetero]   ESPETERO_BASE_URL=%s/v1 pi -e %s --provider espetero\n"
+                 "[espetero]   %s\n",
+                 base.c_str(), ext.c_str(),
+                 keyed ? "with ESPETERO_API_KEY set to the --api-key value" : "(no --api-key is set: no key needed)");
   } else if (harness == "claude-code") {
     std::fprintf(stderr,
                  "[espetero] harness claude-code:\n"
@@ -914,8 +960,8 @@ void print_harness(const std::string& harness, const std::string& base, bool key
 // terminal (Ctrl-C reaches it, not the server) and the server's log goes to a
 // file meanwhile; the server stops when the harness exits, with its exit code.
 struct HarnessRun {
-  std::string name;               // deepseek or claude-code
-  std::vector<std::string> argv;  // its command line (default: dsh web, claude)
+  std::string name;               // deepseek, pi or claude-code
+  std::vector<std::string> argv;  // its command line (default: dsh web, pi -e EXT --provider espetero, claude)
   std::string log;                // the server's stderr while it runs
 };
 
@@ -933,16 +979,33 @@ bool on_path(const std::string& cmd) {
 HarnessRun harness_run(const Args& a, std::vector<std::string> argv) {
   HarnessRun h;
   h.name = a.get("harness", "deepseek");
-  if (h.name != "deepseek" && h.name != "claude-code")
-    config_error("espetero harness runs deepseek (deepseek-harness) or claude-code; codex and opencode take their "
+  if (h.name != "deepseek" && h.name != "claude-code" && h.name != "pi")
+    config_error("espetero harness runs deepseek (deepseek-harness), pi or claude-code; codex and opencode take their "
                  "setup in their own config files: use espetero serve --harness " + h.name);
-  if (argv.empty()) argv = h.name == "deepseek" ? std::vector<std::string>{"dsh", "web"} : std::vector<std::string>{"claude"};
+  if (argv.empty())
+    argv = h.name == "deepseek" ? std::vector<std::string>{"dsh", "web"}
+           : h.name == "pi"     ? std::vector<std::string>{"pi"}
+                                : std::vector<std::string>{"claude"};
   if (!on_path(argv[0])) {
     if (h.name == "deepseek" && argv[0] == "dsh")
       config_error("dsh (deepseek-harness) is not on PATH: npm install -g @deepseek-ai/dsh, or give its command line "
                    "after --, e.g. espetero harness --model ORG/NAME -- pnpm -C ~/deepseek-harness dsh web");
     config_error(argv[0] + " is not on PATH" +
-                 (argv[0] == "claude" ? std::string(" (Claude Code: npm install -g @anthropic-ai/claude-code)") : ""));
+                 (argv[0] == "claude" ? std::string(" (Claude Code: npm install -g @anthropic-ai/claude-code)")
+                  : argv[0] == "pi"   ? std::string(" (Pi: npm install -g @earendil-works/pi-coding-agent)")
+                                      : std::string()));
+  }
+  // Pi: Espetero's provider extension right after the command (written before the model loads, so a
+  // cache that cannot be written fails now), and --provider espetero unless the command line picks its
+  // own provider or model. A wrapper (npx, a script) gets none of this: it passes -e itself.
+  if (h.name == "pi" && argv[0].substr(argv[0].find_last_of('/') + 1) == "pi") {
+    std::vector<std::string> add{"-e", write_pi_extension()};
+    bool picks = false;
+    for (size_t i = 1; i < argv.size() && argv[i] != "--"; ++i)
+      for (const char* o : {"--provider", "--model"})
+        picks |= argv[i] == o || argv[i].rfind(std::string(o) + "=", 0) == 0;
+    if (!picks) add.insert(add.end(), {"--provider", "espetero"});
+    argv.insert(argv.begin() + 1, add.begin(), add.end());
   }
   h.argv = std::move(argv);
   h.log = a.get("harness-log", paths::home() + "/Library/Logs/espetero-harness.log");
@@ -954,6 +1017,12 @@ std::vector<std::pair<std::string, std::string>> harness_env(const std::string& 
                                                              const std::string& api_key) {
   const std::string key = api_key.empty() ? "espetero" : api_key;  // without --api-key any value does
   if (name == "deepseek") return {{"DEEPSEEK_BASE_URL", base + "/v1"}, {"DEEPSEEK_API_KEY", key}};
+  // Pi's extension reads both; without a key ESPETERO_API_KEY stays unset, since an espetero serve run
+  // from inside the harness would take it as its own key
+  if (name == "pi") {
+    if (api_key.empty()) return {{"ESPETERO_BASE_URL", base + "/v1"}};
+    return {{"ESPETERO_BASE_URL", base + "/v1"}, {"ESPETERO_API_KEY", api_key}};
+  }
   return {{"ANTHROPIC_BASE_URL", base}, {"ANTHROPIC_AUTH_TOKEN", key}, {"ANTHROPIC_MODEL", "local"},
           {"ANTHROPIC_DEFAULT_HAIKU_MODEL", "local"}};
 }
@@ -1047,8 +1116,9 @@ void open_port(Listener& L, const Args& a) {
   ho.cors = a.has("cors");
   ho.log_requests = a.has("verbose");
   const std::string harness = a.get("harness", "deepseek");
-  if (harness != "none" && harness != "deepseek" && harness != "claude-code" && harness != "codex" && harness != "opencode")
-    config_error("--harness: deepseek, claude-code, codex, opencode or none");
+  if (harness != "none" && harness != "deepseek" && harness != "pi" && harness != "claude-code" && harness != "codex" &&
+      harness != "opencode")
+    config_error("--harness: deepseek, pi, claude-code, codex, opencode or none");
   try {
     L.server = std::make_unique<http::Server>(ho);
   } catch (const http::ListenError& e) {
