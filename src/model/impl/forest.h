@@ -2869,10 +2869,15 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     // Long prompt passes at long contexts: a dense attention layer over
     // 4096 rows at about 40K keys (Qwen3.8-Flash-Next) is ~1.5 s
     // of GPU in one command buffer, which macOS aborts while the display is in
-    // use (518 rows: 185 ms). Above 16M row-keys the tiles go in groups, each
+    // use (518 rows: 185 ms). Above the budget the tiles go in groups, each
     // committed on its own: same tiles, same order (bit-identical).
-    // ESPETERO_ATTN_SPLIT=M (million row-keys per command buffer; 0 = one dispatch).
-    const size_t split_rk = size_t(m.attn_split_rk) << 20;  // ESPETERO_ATTN_SPLIT / set_option("attn_split_rk")
+    // ESPETERO_ATTN_SPLIT=M (million row-keys per command buffer at 16 query
+    // heads, scaled by 16 / H; 0 = one dispatch). The budget was 16M flat: on
+    // Qwen3.6-35B-A3B at 32K that cut each layer into 8 groups of ~128
+    // threadgroups (3.2 waves on 40 cores, the last mostly idle) and its 32K
+    // prefill took 24.8 s; one dispatch took 22.9 s (M4 Max). 64M at 16 heads
+    // keeps ~0.15 s per command buffer there (~0.4 s on Flash-Next, 42M).
+    const size_t split_rk = (size_t(m.attn_split_rk) << 20) * 16 / size_t(std::max(1, c.H));
     std::vector<size_t> cut{0};
     // Prompt passes only (64 rows or more): decode-sized qwen4 passes may keep
     // their routing handshakes as GPU events inside one command buffer, served

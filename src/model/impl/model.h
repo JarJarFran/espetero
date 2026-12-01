@@ -709,8 +709,8 @@ struct Model : Runtime {
   bool all_quant = true;     // every decoder matrix quantized (fusion needs the GEMV kernels)
   int attn_split = 512;      // cached keys per split-K tile (0: never split)
   int attn_min_chunk = 32;   // ... and at least this many per tile (a short context then runs unsplit, no combine). "attn_min_chunk"
-  int attn_split_rk = 16;    // prompt-pass attention: million row-keys per command buffer (0: one dispatch).
-                             // ESPETERO_ATTN_SPLIT, "attn_split_rk"
+  int attn_split_rk = 64;    // prompt-pass attention: million row-keys per command buffer at 16 query heads
+                             // (scaled by 16 / H; 0: one dispatch). ESPETERO_ATTN_SPLIT, "attn_split_rk"
   bool attn_pf = false;      // MMA attention tiles (G 4, 6, 8): next K/V block prefetched into registers
                              // (flash_attention_pf, bit-identical). ESPETERO_ATTN_PF, "attn_pf"
   bool qsa = true;           // Qwen4-Exp: sparse attention past 2051 visible tokens (false: dense, the approximation before)
