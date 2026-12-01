@@ -2896,10 +2896,11 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     cut.push_back(plan.tiles.size());
     // attn_split_async: the groups' command buffers are committed without
     // waiting, so they may overlap on the GPU (the next group fills the cores
-    // the last threadgroups of this one leave idle). Event values, reserved
-    // per layer: pre (Q/K/V and everything before are done; each later group
-    // waits for it), then one per committed group, each signalled after the
-    // previous one's (so reaching it means every earlier group is done); the
+    // the last threadgroups of this one leave idle). Each group gets its own
+    // command buffer; event values, reserved per layer: pre (signalled by the
+    // command buffer of everything before: Q/K/V; every group's command buffer
+    // waits for it first), then one per group, each signalled after the
+    // previous group's (so reaching it means every earlier group is done); the
     // layer's work after its last group waits for the last of them.
     const size_t ngroups = cut.size() - 1;
     const bool async = ngroups > 1 && m.attn_split_async && !m.profile && !E.before_commit;
@@ -2907,15 +2908,14 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     if (async) {
       if (!m.split_ev) m.split_ev = [m.dev newSharedEvent];
       v_pre = m.split_evv + 1;
-      v_end = m.split_evv += uint64_t(ngroups);  // pre + ngroups - 1 groups committed
-      E.signal(m.split_ev, v_pre);
+      v_end = m.split_evv += uint64_t(ngroups) + 1;
+      E.submit_signal(m.split_ev, 0, v_pre, v_end, v_pre);
     }
     for (size_t g = 0; g < ngroups; ++g) {
-      if (g > 0 && async) {
+      if (g > 0 && async) {  // commit group g - 1
         const uint64_t v = v_pre + uint64_t(g);
-        E.submit_signal(m.split_ev, v_prev, v, v_end);
+        E.submit_signal(m.split_ev, v_prev, v, v_end, v_pre);
         v_prev = v;
-        E.wait(m.split_ev, v_pre);
       } else if (g > 0)
         E.flush();
       const bool pf = m.attn_pf && !gqa && !vec && !qsa && hsplit == 1 && (Gk == 4 || Gk == 6 || Gk == 8);
@@ -2945,7 +2945,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       if (plan.parts) E.wr(meta.parts.buf, meta.parts.bytes);
       E.groups(MTLSizeMake(size_t(c.Hkv * hsplit), cut[g + 1] - cut[g], 1), MTLSizeMake(size_t(vec || gqa ? 32 * nsg : 64 * Gk), 1, 1));
     }
-    if (async) E.wait(m.split_ev, v_prev);  // every earlier group (the last one: the encoder order)
+    if (async) E.submit_signal(m.split_ev, v_prev, v_end, v_end, v_end);  // the last group; the rest waits for all
     if (!plan.combine.empty()) {
       E.pipe("attention_combine");
       E.set(0, meta.parts.buf);
