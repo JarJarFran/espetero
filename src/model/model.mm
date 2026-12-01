@@ -116,13 +116,8 @@ class MetalModel final : public NativeModel {
       a = b + 1;
     }
     std::string src = kernel_source();
-    const auto tk = Clock::now();
-    m.init(src);
-    // The first start of a newly installed binary compiles the kernels (~5 s on
-    // an M1 Max); later starts take them from the system's shader cache (<0.1 s).
-    if (const double s = std::chrono::duration<double>(Clock::now() - tk).count(); s > 1.5)
-      std::fprintf(stderr, "[espetero] GPU kernels compiled in %.1f s (first start of this build; later starts reuse them)\n", s);
-    mark("kernels (compile)");
+    m.init(src);  // starts the kernel compile; the weights load meanwhile
+    mark("kernels (start)");
     {  // checkpoint files are valid for this build only (kernels + host code)
       uint64_t h = 1469598103934665603ull;
       for (unsigned char ch : src + "|" __DATE__ " " __TIME__) h = (h ^ ch) * 1099511628211ull;
@@ -149,6 +144,17 @@ class MetalModel final : public NativeModel {
     load_qwen35(m, path, o.vision, o.mmproj, o.mtp);
     m.weight_bytes = m.arena->total() + (m.tiles ? m.tiles->bytes : 0);
     mark("weights");
+    {
+      // The first start of a newly installed binary compiles the kernels (~5 s on an M1 Max, ~8 s on an
+      // M4 Max); later starts take them from the system's shader cache (<0.1 s) unless it was evicted.
+      const auto tw = Clock::now();
+      m.wait_lib();
+      const double waited = std::chrono::duration<double>(Clock::now() - tw).count();
+      if (m.compile_s > 1.5)
+        std::fprintf(stderr, "[espetero] GPU kernels compiled in %.1f s, %.1f s of it while the weights loaded "
+                             "(first start of this build; later starts reuse them)\n", m.compile_s, m.compile_s - waited);
+      mark("kernels (wait)");
+    }
 
     const Config& c = m.cfg;
     // ---- Qwen4-Exp expert cache, sized before the slot/KV pools:

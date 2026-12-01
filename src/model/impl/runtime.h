@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <exception>
+#include <condition_variable>
 #include <mutex>
 #include <sys/mman.h>
 #include <thread>
@@ -308,6 +309,14 @@ struct Runtime {
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> lib = nil;
+  // The kernel library compiles while the model loads (Metal's compiler service works in its own
+  // process; a cold compile takes ~8 s on an M4 Max): function() waits for it. compile_s: how long
+  // the compile took, set when it is done.
+  std::mutex lib_mu;
+  std::condition_variable lib_cv;
+  bool lib_started = false, lib_done = false;
+  std::string lib_error;
+  double compile_s = 0;
   std::unique_ptr<Arena> arena;
   std::mutex pso_mu;
   std::unordered_map<std::string, id<MTLComputePipelineState>> pso;
@@ -355,18 +364,38 @@ struct Runtime {
     gemm_var_kernels = gv && *gv >= '1' && *gv <= '3';
     opts.preprocessorMacros = @{@"ESPETERO_PF" : @(pf && *pf == '1' ? 1 : 0), @"ESPETERO_DIAG" : @(dg && *dg == '1' ? 1 : 0),
                                 @"ESPETERO_FMA34" : @(fma34 ? 1 : 0), @"ESPETERO_GEMM_VAR" : @(gemm_var_kernels ? 1 : 0)};
-    NSError* error = nil;
-    lib = [dev newLibraryWithSource:src options:opts error:&error];
-    if (!lib) fail(std::string("kernel compile failed: ") + [[error localizedDescription] UTF8String]);
+    const auto t_lib = std::chrono::steady_clock::now();
+    lib_started = true;
+    [dev newLibraryWithSource:src
+                      options:opts
+            completionHandler:^(id<MTLLibrary> l, NSError* error) {
+              std::lock_guard<std::mutex> lk(lib_mu);
+              lib = l;
+              if (!l) lib_error = error ? [[error localizedDescription] UTF8String] : "unknown error";
+              compile_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lib).count();
+              lib_done = true;
+              lib_cv.notify_all();
+            }];
     // ESPETERO_WEIGHTS_LOCK=1: the weights in memory locked with mlock, so an idle GPU's weights are not compressed
     // (measured on Flash-Next: the first pass after 90 s of idle; a default would change every model's footprint).
     arena = std::make_unique<Arena>(dev, size_t(1) << 30, true, env_on("ESPETERO_WEIGHTS_LOCK") ? Arena::Mem::Locked : Arena::Mem::Shared);
     fcheck.init(dev);
   }
 
+  ~Runtime() { wait_lib(false); }  // the compile's handler writes to this object
+
+  // Waits until the kernel library is compiled (fails if it did not compile, when `check`).
+  void wait_lib(bool check = true) {
+    std::unique_lock<std::mutex> lk(lib_mu);
+    if (!lib_started) return;  // init() did not get to the compile
+    lib_cv.wait(lk, [&] { return lib_done; });
+    if (check && !lib) fail("kernel compile failed: " + lib_error);
+  }
+
   static std::string key_of(const std::string& name, int fc) { return fc ? name + "#" + std::to_string(fc) : name; }
 
   id<MTLFunction> function(const std::string& name, int fc) {
+    wait_lib();
     NSString* fname = [NSString stringWithUTF8String:name.c_str()];
     NSError* error = nil;
     id<MTLFunction> fn = nil;
