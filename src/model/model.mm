@@ -324,7 +324,7 @@ class MetalModel final : public NativeModel {
     if (const char* v = std::getenv("ESPETERO_ATTN_GQA")) m.attn_gqa = *v == '1';
     if (const char* v = std::getenv("ESPETERO_ATTN_SPLIT"); v && *v) m.attn_split_rk = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("ESPETERO_ATTN_PF"); v && *v) m.attn_pf = std::max(0, std::min(2, std::atoi(v)));
-    if (const char* v = std::getenv("ESPETERO_ATTN_ASYNC")) m.attn_split_async = *v == '1';
+    if (const char* v = std::getenv("ESPETERO_ATTN_ASYNC"); v && *v) m.attn_split_async = *v != '0';
     if (const char* v = std::getenv("ESPETERO_G4_BIDI"))
       m.g4_bidi = std::string(v) == "all" ? 2 : std::string(v) == "none" ? 0 : 1;
     if (const char* v = std::getenv("ESPETERO_QSA")) m.qsa = *v == '1';

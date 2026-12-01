@@ -714,9 +714,11 @@ struct Model : Runtime {
   int attn_pf = 1;           // MMA attention tiles: next K/V block prefetched into registers (flash_attention_pf,
                              // bit-identical). 0 off, 1 G 8 only, 2 G 4/6/8. M4 Max at 32K: Qwen3.6-35B-A3B (G 8)
                              // 23.34 -> 21.65 s; Qwen3.8-27B (G 6) 127.5 -> 129.4 s. ESPETERO_ATTN_PF, "attn_pf"
-  bool attn_split_async = false;  // ... the command buffers of a split go without waiting for each other: the
+  bool attn_split_async = true;  // ... the command buffers of a split go without waiting for each other: the
                              // GPU starts the next tile group while the last threadgroups of this one finish
-                             // (an event orders the layer's later work). ESPETERO_ATTN_ASYNC, "attn_split_async"
+                             // (events at command-buffer edges order the layer's work; bit-identical). M4 Max at
+                             // 32K: Qwen3.6-35B-A3B 23.33 -> 23.12 s, Qwen3.8-27B 127.5 -> 126.8 s.
+                             // ESPETERO_ATTN_ASYNC (0 off), "attn_split_async"
   id<MTLSharedEvent> split_ev = nil;  // ... that event, and its last value handed out
   uint64_t split_evv = 0;
   bool qsa = true;           // Qwen4-Exp: sparse attention past 2051 visible tokens (false: dense, the approximation before)
