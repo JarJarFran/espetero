@@ -208,13 +208,30 @@ One scheduler thread owns the GPU. Each step:
    slot and KV room are free, looking up the longest cached chat checkpoint
    that prefixes the prompt;
 2. drafts for decoding sequences (prompt lookup from an incremental n-gram
-   index, else the model's MTP head, batched across sequences) — only while
-   few sequences decode (`--spec-max-seqs`, default 2): verification rows are
-   free while a pass is memory-bound, not once it is compute-bound (the 27B
-   crosses over at ~10 rows: 16 sequences run its GEMMs at 6.3 TFLOPS);
+   index, else the model's MTP head, batched across sequences) — verification
+   rows are free while a pass is memory-bound, not once it is compute-bound
+   (the 27B crosses over at ~10 rows: 16 sequences run its GEMMs at 6.3
+   TFLOPS). One decoding sequence drafts while drafting beats plain decoding
+   by its own costs timed at load; with two to `--spec-max-seqs` (4) decoding,
+   each sequence in turn takes a draft only if the pass's expected tokens per
+   ms improve by 5 % at the pass's size (decode-pass time by rows, measured);
+   beyond that, none drafts. Opt-in instead (`--spec-global`, for A/B runs):
+   with two or more decoding, whatever their number, one plan (`plan_drafts`
+   in `pass_cost.h`) ranks every (sequence, depth) by cumulative acceptance
+   and keeps the prefix with the most expected tokens per ms of the pass by
+   the pass-time curve;
 3. builds the forest: decode steps first, then decision requests, then
    prefill chunks in the remaining row budget (a prefill never splits an
-   image, and a later chunk ends exactly at the checkpoint boundary);
+   image, and a later chunk ends exactly at the checkpoint boundary); while
+   sequences decode, a chunk is about `--prefill-slice-ms` (1000) of pass at
+   the measured prefill rate (rows per ms of passes that carried a chunk,
+   between 64 rows and `--prefill-chunk`), and each chunk first waits up to
+   `--prefill-wait-ms` for the decoders. Opt-in instead (`--prefill-tbt-ms
+   MS`, for A/B runs): a chunk takes the rows that keep the whole pass, decode
+   rows included, within MS by the pass-time model of `pass_cost.h` (a curve
+   of 1-64-row passes timed at load and corrected by every pass, a
+   least-squares line per band of larger passes), at most twice the previous
+   chunk; only the first chunk waits, later ones run in every pass;
 4. runs it, then samples / verifies drafts per sequence in parallel on the CPU
    and streams tokens to the waiting request threads.
 

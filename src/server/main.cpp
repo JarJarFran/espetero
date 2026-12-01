@@ -230,6 +230,9 @@ void usage_all() {
                "  --no-mtp-q8           keep a bf16 MTP layer in bf16 (default: 8-bit copies; drafts only, verification unchanged)\n"
                "  --spec-max-seqs N     speculate only up to N decoding sequences (default 4; beyond one, a draft must pay for\n"
                "                        its verify rows at the pass's size)\n"
+               "  --spec-global         opt-in instead of that gate (default: off): with 2+ decoding sequences, whatever their\n"
+               "                        number, one plan over all of them picks each one's draft depth from its measured\n"
+               "                        acceptance and a pass-time curve timed at load (~2.5 s on a 27B)\n"
                "  --no-lookup           disable prompt-lookup drafts\n"
                "  --lookup-min N        a prompt-lookup copy needs N matching tokens (default 8; 3: any 3-gram)\n"
                "  --no-adaptive-drafts  draft on every step (default: only while drafting beats plain decoding)\n"
@@ -242,6 +245,9 @@ void usage_all() {
                "  --prefill-chunk N     most prefill rows per pass while others decode (default 2048)\n"
                "  --prefill-slice-ms N  a prompt chunk beside decoding sequences is sized to about N ms of pass from the\n"
                "                        measured prefill rate, up to --prefill-chunk (default 1000; 0: always the chunk)\n"
+               "  --prefill-tbt-ms N    opt-in instead of --prefill-slice-ms (default 0: off): while others decode, each prompt\n"
+               "                        chunk keeps the whole pass (their next token) within about N ms by a pass-time model\n"
+               "                        timed at load (~2.5 s on a 27B); a prompt waits only before its first chunk\n"
                "  --no-image-checkpoint no chat checkpoint after the last image (default: questions about one image share it)\n"
                "  --no-instr-checkpoint no chat checkpoint after the user's instructions before the first image (default:\n"
                "                        photos under the same instructions share them)\n"
@@ -522,6 +528,8 @@ json::Value effective_json(const EngineOptions& o, const std::string& repo = "")
   e.set("chain", int64_t(o.chain_steps));
   e.set("prefill-chunk", int64_t(o.prefill_chunk));
   e.set("prefill-slice-ms", int64_t(o.prefill_slice_ms));
+  e.set("prefill-tbt-ms", int64_t(o.prefill_tbt_ms));
+  e.set("spec-global", o.spec_global);
   e.set("memo", int64_t(o.memo));
   e.set("share-prefix", o.share_prefix);
   e.set("prefix-dir", o.prefix_dir.empty() ? json::Value("off") : json::Value(o.prefix_dir));
@@ -592,6 +600,7 @@ EngineOptions engine_options(const Args& a) {
   o.draft_auto = a.has("draft-auto");
   o.draft_max = a.i("draft-max", 7);
   o.spec_max_seqs = a.i("spec-max-seqs", 4);
+  o.spec_global = a.has("spec-global");
   o.prompt_lookup = !a.has("no-lookup");
   o.lookup_min = a.i("lookup-min", 8);
   o.adaptive_drafts = !a.has("no-adaptive-drafts");
@@ -616,6 +625,8 @@ EngineOptions engine_options(const Args& a) {
   o.prefill_wait_ms = a.i("prefill-wait-ms", 2500);
   o.prefill_batch_rows = a.i("prefill-batch-rows", 512);
   o.prefill_slice_ms = a.i("prefill-slice-ms", 1000);
+  o.prefill_tbt_ms = a.i("prefill-tbt-ms", 0);
+  if (o.prefill_tbt_ms < 0) config_error("--prefill-tbt-ms: 0 (off) or a number of milliseconds");
   o.image_max_pixels = a.i("image-pixels", 131072);
   o.allow_image_detail_max = a.has("allow-image-detail-max");
   o.image_urls = a.has("image-urls");
