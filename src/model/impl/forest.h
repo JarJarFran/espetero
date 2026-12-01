@@ -2878,27 +2878,6 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     // prefill took 24.8 s; one dispatch took 22.9 s (M4 Max). 64M at 16 heads
     // keeps ~0.15 s per command buffer there (~0.4 s on Flash-Next, 42M).
     const size_t split_rk = (size_t(m.attn_split_rk) << 20) * 16 / size_t(std::max(1, c.H));
-    // Tiles two at a time (flash_attention_r16): every even-indexed tile and
-    // the next one belong to one tree, share the cached-key range and write
-    // no split record (a plain prompt pass); otherwise the 8-row kernels.
-    bool r16 = m.attn_r16 && !gqa && !vec && !qsa && hsplit == 1 && (Gk == 4 || Gk == 6 || Gk == 8) &&
-               plan.tiles.size() >= 8;
-    for (size_t i = 0; r16 && i + 1 < plan.tiles.size(); i += 2) {
-      const AttnTileRec &a = plan.tiles[i], &b = plan.tiles[i + 1];
-      r16 = a.tree == b.tree && a.part < 0 && b.part < 0 && a.k0 == b.k0 && a.k1 == b.k1 && a.last == b.last &&
-            a.pad0 == 0 && b.pad0 == 0;
-    }
-    if (r16 && plan.tiles.size() > 0 && plan.tiles.back().part >= 0) r16 = false;
-    if (r16) {
-      static const bool fits = [&] {
-        bool ok = true;
-        for (int g : {4, 6, 8})
-          ok = ok && [m.kernel("flash_attention_r16_g" + std::to_string(g)) maxTotalThreadsPerThreadgroup] >= size_t(64 * g);
-        if (!ok) std::fprintf(stderr, "[espetero] flash_attention_r16: threadgroup too small on this GPU, 8-row tiles kept\n");
-        return ok;
-      }();
-      r16 = fits;
-    }
     std::vector<size_t> cut{0};
     // Prompt passes only (64 rows or more): decode-sized qwen4 passes may keep
     // their routing handshakes as GPU events inside one command buffer, served
@@ -2910,7 +2889,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
         const AttnTileRec& tr = plan.tiles[i];
         const size_t span = tr.pad0 ? size_t(4) * size_t(std::min(tr.k1 - tr.k0, kQsaLmax)) : size_t(tr.k1 - tr.k0);
         const size_t w = size_t(8) * (span + size_t(plan.trees[size_t(tr.tree)].M));
-        if (acc > 0 && acc + w > split_rk && (!r16 || i % 2 == 0)) cut.push_back(i), acc = 0;
+        if (acc > 0 && acc + w > split_rk) cut.push_back(i), acc = 0;
         acc += w;
       }
     }
@@ -2941,7 +2920,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
         E.flush();
       const bool pf = m.attn_pf && !gqa && !vec && !qsa && hsplit == 1 && (Gk == 4 || Gk == 6 || Gk == 8);
       const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : qsa ? "flash_attention_qsa_g"
-                                 : r16 ? "flash_attention_r16_g" : pf ? "flash_attention_pf_g" : "flash_attention_g") +
+                                 : pf ? "flash_attention_pf_g" : "flash_attention_g") +
                                 std::to_string(Gk) + (hsplit > 1 ? "s" + std::to_string(hsplit) : "");
       if (qsa && [m.kernel(kname) maxTotalThreadsPerThreadgroup] < size_t(64 * Gk)) fail(kname + ": threadgroup too small");
       E.pipe(kname);
@@ -2964,12 +2943,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       E.rd(s.proj);
       E.wr(s.O);
       if (plan.parts) E.wr(meta.parts.buf, meta.parts.bytes);
-      const size_t nt = cut[g + 1] - cut[g];
-      if (r16) {
-        const int32_t n = int32_t(nt);
-        E.bytes(12, n);
-      }
-      E.groups(MTLSizeMake(size_t(c.Hkv * hsplit), r16 ? (nt + 1) / 2 : nt, 1), MTLSizeMake(size_t(vec || gqa ? 32 * nsg : 64 * Gk), 1, 1));
+      E.groups(MTLSizeMake(size_t(c.Hkv * hsplit), cut[g + 1] - cut[g], 1), MTLSizeMake(size_t(vec || gqa ? 32 * nsg : 64 * Gk), 1, 1));
     }
     if (async) E.wait(m.split_ev, v_prev);  // every earlier group (the last one: the encoder order)
     if (!plan.combine.empty()) {

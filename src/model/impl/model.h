@@ -713,8 +713,6 @@ struct Model : Runtime {
                              // (scaled by 16 / H; 0: one dispatch). ESPETERO_ATTN_SPLIT, "attn_split_rk"
   bool attn_pf = false;      // MMA attention tiles (G 4, 6, 8): next K/V block prefetched into registers
                              // (flash_attention_pf, bit-identical). ESPETERO_ATTN_PF, "attn_pf"
-  bool attn_r16 = false;     // ... prompt passes whose tiles pair up: 16 rows per threadgroup, all 256 dims per
-                             // simdgroup (flash_attention_r16, bit-identical). ESPETERO_ATTN_R16, "attn_r16"
   bool attn_split_async = false;  // ... the command buffers of a split go without waiting for each other: the
                              // GPU starts the next tile group while the last threadgroups of this one finish
                              // (an event orders the layer's later work). ESPETERO_ATTN_ASYNC, "attn_split_async"
