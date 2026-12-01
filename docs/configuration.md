@@ -227,23 +227,27 @@ below, with Espetero's provider extension), `claude-code`
 (`baseURL` with `/v1`) are the other choices, and `none` prints nothing. It
 only prints: the harness's own config is still written by hand.
 `espetero harness --model ORG/NAME` runs the harness too: the same server,
-then, once the model is ready, deepseek-harness's `dsh web` with
-`DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY` set (`--harness claude-code`:
-`claude` with `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`
-and `ANTHROPIC_DEFAULT_HAIKU_MODEL`; `--harness pi`: `pi -e
+then, once the model is ready, Pi by default (`pi -e
 ~/.cache/espetero/pi/espetero.ts --provider espetero` with
-`ESPETERO_BASE_URL`, and `ESPETERO_API_KEY` when the server has a key).
+`ESPETERO_BASE_URL`, and `ESPETERO_API_KEY` when the server has a key; the
+setup `serve` prints still defaults to `deepseek`), deepseek-harness's
+`dsh web` with `DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY` set with
+`--harness deepseek`, or `claude` with `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL`
+with `--harness claude-code`.
 Pi's provider extension is written there at start (rewritten only when it
-changed; nothing in `~/.pi` is touched): it reads the served model from
-`/v1/models`, its context and whether it takes images, and speaks chat
+changed; Espetero writes nothing to `~/.pi`, where Pi keeps its own
+settings, sessions and keys): it reads the served model from `/v1/models`,
+its context and whether it takes images, and sets Pi to speak chat
 completions with system turns, `max_completion_tokens` and DeepSeek's
 `thinking` field, so Pi's thinking levels turn the model's thinking on and
 off. With `-- pi ARGS...` the extension still comes first, and `--provider
 espetero` too unless ARGS pick a provider or a model; a wrapper (`npx`, a
 script) passes `-e` itself. `-- CMD ARGS...` after the options
-replaces the command line, e.g. `-- dsh --profile tui` or, from a checkout,
-`-- pnpm -C ~/deepseek-harness dsh web`; a command that is not on `PATH` is
-refused before the model loads. The harness gets the terminal: Ctrl-C reaches
+replaces the command line, e.g. `--harness deepseek -- dsh --profile tui`
+or, from a checkout, `--harness deepseek -- pnpm -C ~/deepseek-harness dsh
+web`; a command that is not on `PATH` is refused before the model loads.
+The harness gets the terminal: Ctrl-C reaches
 it and not the server, the server's log goes to `--harness-log FILE`
 (default `~/Library/Logs/espetero-harness.log`) while it runs, and the server
 stops when it exits, with its exit code (a SIGTERM to Espetero stops both).
@@ -1424,6 +1428,18 @@ timed at load for them.
 - Both time the pass-time curve when the server loads (about 2.5 s on
   Qwen3.8-27B, 0.4 s on Qwen3.6-35B-A3B; `[espetero] pass costs` in the
   log); `/v1/config` shows `prefill-tbt-ms` and `spec-global`.
+- Measured against the defaults (Qwen3.8-27B 4-bit with its MTP head and
+  Qwen3.6-35B-A3B 4-bit):
+  - `--spec-global`, total tokens per second: on the M1 Max +11 / +20 / +17 %
+    with 2 / 4 / 8 users decoding on the 27B, but -2.9 % with one, where it
+    makes no plan; on the M4 Max +8 % at 4 users on the 27B and +12 / +6 % at
+    4 / 8 users on the 35B-A3B's copy-heavy prompts, no loss.
+  - `--prefill-tbt-ms 1000` against `--prefill-slice-ms 1000`, one user
+    decoding while a ~7.9K-token prompt arrives, on the M4 Max: the
+    decoder's longest gap 1.08 -> 1.02 s on the 27B and unchanged on the
+    35B-A3B, the prompt's first token 19 % and 14 % sooner, but the decoder
+    emits 71 % and 37 % fewer tokens per second while the prompt runs. No
+    clean measurement on the M1 Max yet.
 
 ### Finding the first NaN (ESPETERO_CHECK_FINITE)
 

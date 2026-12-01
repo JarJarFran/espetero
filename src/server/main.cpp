@@ -123,8 +123,8 @@ void usage() {
                "                                            quantization: unsloth/Qwen3.8-27B-GGUF:UD-Q6_K; a model\n"
                "                                            that cannot fit this Mac is refused before its download\n"
                "  then open http://127.0.0.1:8080 in a browser for the built-in chat (--no-webui turns it off)\n"
-               "  espetero harness --model ORG/NAME         the same server, then deepseek-harness (dsh web) pointed at it;\n"
-               "                                            --harness pi runs pi (the pi coding agent), --harness\n"
+               "  espetero harness --model ORG/NAME         the same server, then Pi (the pi coding agent) pointed at it;\n"
+               "                                            --harness deepseek runs deepseek-harness (dsh web), --harness\n"
                "                                            claude-code runs claude, -- CMD ARGS... another command line\n"
                "                                            (the server stops when it exits)\n\n"
                "models:\n"
@@ -296,9 +296,9 @@ void usage_all() {
                "  --harness NAME        print the client setup for an agent harness at start: deepseek (deepseek-harness,\n"
                "                        the default: chat completions and Files), pi (the pi coding agent, through\n"
                "                        Espetero's provider extension), claude-code, codex, opencode, or none\n"
-               "                        (espetero harness: deepseek, pi or claude-code, the one it runs once the model is\n"
-               "                        ready; -- CMD ARGS... replaces its command line, --harness-log FILE takes the\n"
-               "                        server's log meanwhile, default ~/Library/Logs/espetero-harness.log)\n"
+               "                        (espetero harness: pi, its default, deepseek or claude-code, the one it runs once\n"
+               "                        the model is ready; -- CMD ARGS... replaces its command line, --harness-log FILE\n"
+               "                        takes the server's log meanwhile, default ~/Library/Logs/espetero-harness.log)\n"
                "  --cors                allow cross-origin requests (web pages of any origin)\n"
                "  --no-webui            no chat page at / and /chat (GET / answers a line of text instead)\n"
                "  --data-dir DIR        Batch API storage (default ~/.cache/espetero/batches)\n"
@@ -971,8 +971,8 @@ void print_harness(const std::string& harness, const std::string& base, bool key
 // terminal (Ctrl-C reaches it, not the server) and the server's log goes to a
 // file meanwhile; the server stops when the harness exits, with its exit code.
 struct HarnessRun {
-  std::string name;               // deepseek, pi or claude-code
-  std::vector<std::string> argv;  // its command line (default: dsh web, pi -e EXT --provider espetero, claude)
+  std::string name;               // pi (the default), deepseek or claude-code
+  std::vector<std::string> argv;  // its command line (default: pi -e EXT --provider espetero, dsh web, claude)
   std::string log;                // the server's stderr while it runs
 };
 
@@ -989,10 +989,10 @@ bool on_path(const std::string& cmd) {
 // load of minutes.
 HarnessRun harness_run(const Args& a, std::vector<std::string> argv) {
   HarnessRun h;
-  h.name = a.get("harness", "deepseek");
+  h.name = a.get("harness", "pi");
   if (h.name != "deepseek" && h.name != "claude-code" && h.name != "pi")
-    config_error("espetero harness runs deepseek (deepseek-harness), pi or claude-code; codex and opencode take their "
-                 "setup in their own config files: use espetero serve --harness " + h.name);
+    config_error("espetero harness runs pi (the default), deepseek (deepseek-harness) or claude-code; codex and "
+                 "opencode take their setup in their own config files: use espetero serve --harness " + h.name);
   if (argv.empty())
     argv = h.name == "deepseek" ? std::vector<std::string>{"dsh", "web"}
            : h.name == "pi"     ? std::vector<std::string>{"pi"}
@@ -1000,7 +1000,8 @@ HarnessRun harness_run(const Args& a, std::vector<std::string> argv) {
   if (!on_path(argv[0])) {
     if (h.name == "deepseek" && argv[0] == "dsh")
       config_error("dsh (deepseek-harness) is not on PATH: npm install -g @deepseek-ai/dsh, or give its command line "
-                   "after --, e.g. espetero harness --model ORG/NAME -- pnpm -C ~/deepseek-harness dsh web");
+                   "after --, e.g. espetero harness --harness deepseek --model ORG/NAME -- pnpm -C ~/deepseek-harness "
+                   "dsh web");
     config_error(argv[0] + " is not on PATH" +
                  (argv[0] == "claude" ? std::string(" (Claude Code: npm install -g @anthropic-ai/claude-code)")
                   : argv[0] == "pi"   ? std::string(" (Pi: npm install -g @earendil-works/pi-coding-agent)")
