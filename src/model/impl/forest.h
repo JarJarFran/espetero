@@ -2918,7 +2918,8 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
         v_prev = v;
       } else if (g > 0)
         E.flush();
-      const bool pf = m.attn_pf && !gqa && !vec && !qsa && hsplit == 1 && (Gk == 4 || Gk == 6 || Gk == 8);
+      const bool pf = !gqa && !vec && !qsa && hsplit == 1 &&
+                      (m.attn_pf == 2 ? (Gk == 4 || Gk == 6 || Gk == 8) : m.attn_pf == 1 && Gk == 8);
       const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : qsa ? "flash_attention_qsa_g"
                                  : pf ? "flash_attention_pf_g" : "flash_attention_g") +
                                 std::to_string(Gk) + (hsplit > 1 ? "s" + std::to_string(hsplit) : "");

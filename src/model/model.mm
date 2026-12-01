@@ -323,7 +323,7 @@ class MetalModel final : public NativeModel {
     if (const char* v = std::getenv("ESPETERO_ATTN_VEC")) m.attn_vec = *v == '1';
     if (const char* v = std::getenv("ESPETERO_ATTN_GQA")) m.attn_gqa = *v == '1';
     if (const char* v = std::getenv("ESPETERO_ATTN_SPLIT"); v && *v) m.attn_split_rk = std::max(0, std::atoi(v));
-    if (const char* v = std::getenv("ESPETERO_ATTN_PF")) m.attn_pf = *v == '1';
+    if (const char* v = std::getenv("ESPETERO_ATTN_PF"); v && *v) m.attn_pf = std::max(0, std::min(2, std::atoi(v)));
     if (const char* v = std::getenv("ESPETERO_ATTN_ASYNC")) m.attn_split_async = *v == '1';
     if (const char* v = std::getenv("ESPETERO_G4_BIDI"))
       m.g4_bidi = std::string(v) == "all" ? 2 : std::string(v) == "none" ? 0 : 1;
@@ -950,7 +950,7 @@ class MetalModel final : public NativeModel {
     else if (name == "attn_vec") m_.attn_vec = value != 0;
     else if (name == "attn_gqa") m_.attn_gqa = value != 0;
     else if (name == "attn_split_rk") m_.attn_split_rk = std::max(0, value);
-    else if (name == "attn_pf") m_.attn_pf = value != 0;
+    else if (name == "attn_pf") m_.attn_pf = std::max(0, std::min(2, value));
     else if (name == "attn_split_async") m_.attn_split_async = value != 0;
     else if (name == "g4_bidi") m_.g4_bidi = std::max(0, std::min(2, value));
     else if (name == "attn_dec") m_.attn_vec = value == 1, m_.attn_gqa = value == 2;  // single-row attention: 0 MMA tiles, 1 vec, 2 gqa

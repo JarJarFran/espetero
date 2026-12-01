@@ -711,8 +711,9 @@ struct Model : Runtime {
   int attn_min_chunk = 32;   // ... and at least this many per tile (a short context then runs unsplit, no combine). "attn_min_chunk"
   int attn_split_rk = 64;    // prompt-pass attention: million row-keys per command buffer at 16 query heads
                              // (scaled by 16 / H; 0: one dispatch). ESPETERO_ATTN_SPLIT, "attn_split_rk"
-  bool attn_pf = false;      // MMA attention tiles (G 4, 6, 8): next K/V block prefetched into registers
-                             // (flash_attention_pf, bit-identical). ESPETERO_ATTN_PF, "attn_pf"
+  int attn_pf = 1;           // MMA attention tiles: next K/V block prefetched into registers (flash_attention_pf,
+                             // bit-identical). 0 off, 1 G 8 only, 2 G 4/6/8. M4 Max at 32K: Qwen3.6-35B-A3B (G 8)
+                             // 23.34 -> 21.65 s; Qwen3.8-27B (G 6) 127.5 -> 129.4 s. ESPETERO_ATTN_PF, "attn_pf"
   bool attn_split_async = false;  // ... the command buffers of a split go without waiting for each other: the
                              // GPU starts the next tile group while the last threadgroups of this one finish
                              // (an event orders the layer's later work). ESPETERO_ATTN_ASYNC, "attn_split_async"
