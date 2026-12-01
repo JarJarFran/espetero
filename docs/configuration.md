@@ -412,7 +412,7 @@ Common options:
 | `--users N` | concurrent requests |
 | `--image-detail L` | `low` (512×512), `standard` (~1 MP), `high` (~4 MP), `max` (the model's own 16.8 MP ceiling, mlx-vlm's default; slow: a 12 MP photo is ~12K image tokens) |
 | `--speculation M` | `auto` (default), `on` (draft every step), `off` |
-| `--memory-gb X` | GPU memory for conversations |
+| `--memory-gb X` | GPU memory for conversations (default: about 55 % of the free GPU memory, at most twice the weights; the extra room keeps saved conversations as prefix cache. With both `--users` and `--context` given, on the command line or in the config file, only what they need if that is less: KV for users × context and users + 10 conversation states) |
 | `--host`, `--port`, `--api-key`, `--name` | server (the key can also come from the environment variable `ESPETERO_API_KEY`, which keeps it out of `ps`) |
 
 `serve` opens its port before it downloads or loads the model: a

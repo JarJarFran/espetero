@@ -62,6 +62,7 @@ struct Args {
   std::vector<std::pair<std::string, std::string>> kv;
   std::vector<std::string> positional;
   std::vector<std::string> bare;  // options given without a value (switches; "1" in kv)
+  bool workload_given = false;    // --users and --context (or --max-seqs and --max-ctx) from the command line or config file
   std::string get(const std::string& k, const std::string& def = "") const {
     for (auto& [a, b] : kv)
       if (a == k) return b;
@@ -199,7 +200,8 @@ void usage_all() {
                "  --max-ctx N           tokens per sequence (default 32768)\n"
                "  --slots N             state slots (default: automatic)\n"
                "  --kv-gb X             KV cache size (default: automatic)\n"
-               "  --memory-gb X         budget for slots + KV (default: ~55%% of free GPU memory)\n"
+               "  --memory-gb X         budget for slots + KV (default: ~55%% of free GPU memory, or users x context\n"
+               "                        of KV and users + 10 states when --users and --context are both given, if less)\n"
                "  --expert-cache-gb X   models whose experts stay on the SSD (Qwen3.8-Flash-Next): GB of experts kept in\n"
                "                        memory (default: automatic, at most 40; -1: none)\n"
                "  --expert-store DIR|none  expert records for those models: one read per expert instead of nine\n"
@@ -443,6 +445,12 @@ Resolved resolve_settings(const Args& cli) {
   Resolved r;
   r.args.cmd = cli.cmd;
   r.args.positional = cli.positional;
+  {  // a preset's values are not the user's: the memory default sizes to users x context only when both are given
+    int given = 0;
+    for (const auto& [k, v, src] : set)
+      if ((k == "max-ctx" || k == "max-seqs") && src.rfind("preset", 0) != 0) ++given;
+    r.args.workload_given = given == 2;
+  }
   json::Value settings = json::Value::object();
   for (const auto& [k, v, src] : set) {
     r.args.kv.push_back({k, v});
@@ -574,6 +582,7 @@ EngineOptions engine_options(const Args& a) {
   o.max_seqs = a.i("max-seqs", 64);
   if (o.max_seqs < 1) config_error("--max-seqs (--users): at least 1");  // 0 left every request waiting forever
   o.load.users = o.max_seqs;
+  o.load.size_to_users = a.workload_given;
   o.draft_tokens = a.i("draft", -1);  // -1: the model's default (5; Qwen4-Exp 3)
   o.sibling_drafts = a.i("siblings", 0);
   o.draft_auto = a.has("draft-auto");
