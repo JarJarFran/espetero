@@ -2915,8 +2915,30 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       }
     }
     cut.push_back(plan.tiles.size());
-    for (size_t g = 0; g + 1 < cut.size(); ++g) {
-      if (g > 0) E.flush();
+    // attn_split_async: the groups' command buffers are committed without
+    // waiting, so they may overlap on the GPU (the next group fills the cores
+    // the last threadgroups of this one leave idle). Event values, reserved
+    // per layer: pre (Q/K/V and everything before are done; each later group
+    // waits for it), then one per committed group, each signalled after the
+    // previous one's (so reaching it means every earlier group is done); the
+    // layer's work after its last group waits for the last of them.
+    const size_t ngroups = cut.size() - 1;
+    const bool async = ngroups > 1 && m.attn_split_async && !m.profile && !E.before_commit;
+    uint64_t v_pre = 0, v_prev = 0, v_end = 0;
+    if (async) {
+      if (!m.split_ev) m.split_ev = [m.dev newSharedEvent];
+      v_pre = m.split_evv + 1;
+      v_end = m.split_evv += uint64_t(ngroups);  // pre + ngroups - 1 groups committed
+      E.signal(m.split_ev, v_pre);
+    }
+    for (size_t g = 0; g < ngroups; ++g) {
+      if (g > 0 && async) {
+        const uint64_t v = v_pre + uint64_t(g);
+        E.submit_signal(m.split_ev, v_prev, v, v_end);
+        v_prev = v;
+        E.wait(m.split_ev, v_pre);
+      } else if (g > 0)
+        E.flush();
       const bool pf = m.attn_pf && !gqa && !vec && !qsa && hsplit == 1 && (Gk == 4 || Gk == 6 || Gk == 8);
       const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : qsa ? "flash_attention_qsa_g"
                                  : r16 ? "flash_attention_r16_g" : pf ? "flash_attention_pf_g" : "flash_attention_g") +
@@ -2949,6 +2971,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       }
       E.groups(MTLSizeMake(size_t(c.Hkv * hsplit), r16 ? (nt + 1) / 2 : nt, 1), MTLSizeMake(size_t(vec || gqa ? 32 * nsg : 64 * Gk), 1, 1));
     }
+    if (async) E.wait(m.split_ev, v_prev);  // every earlier group (the last one: the encoder order)
     if (!plan.combine.empty()) {
       E.pipe("attention_combine");
       E.set(0, meta.parts.buf);

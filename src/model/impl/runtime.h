@@ -628,6 +628,44 @@ class Enc {
     since_w_.clear();
     return sent;
   }
+  // Command buffers that may overlap on the GPU (the tile groups of one split
+  // attention layer: independent work, each command buffer short). signal():
+  // `ev` = v once everything encoded so far in this command buffer is done.
+  // wait(): the work encoded next waits until `ev` >= v. submit_signal():
+  // commit like submit() after waiting for `wait_v` (0: none) and signalling
+  // `sig_v`; if the GPU fails this command buffer, the host raises `ev` to
+  // `release` so the ones waiting for it end (the pass then fails at the
+  // next flush or check_submitted()).
+  void signal(id<MTLSharedEvent> ev, uint64_t v) {
+    [e endEncoding];
+    [cb encodeSignalEvent:ev value:v];
+    open();
+    since_r_.clear();
+    since_w_.clear();
+  }
+  void wait(id<MTLSharedEvent> ev, uint64_t v) {
+    [e endEncoding];
+    [cb encodeWaitForEvent:ev value:v];
+    open();
+    since_r_.clear();
+    since_w_.clear();
+  }
+  id<MTLCommandBuffer> submit_signal(id<MTLSharedEvent> ev, uint64_t wait_v, uint64_t sig_v, uint64_t release) {
+    [e endEncoding];
+    if (wait_v) [cb encodeWaitForEvent:ev value:wait_v];
+    [cb encodeSignalEvent:ev value:sig_v];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+      if ([b status] != MTLCommandBufferStatusCompleted && ev.signaledValue < release) ev.signaledValue = release;
+    }];
+    [cb commit];
+    id<MTLCommandBuffer> sent = cb;
+    submitted_.push_back(sent);
+    cb = [rt.queue commandBufferWithUnretainedReferences];
+    open();
+    since_r_.clear();
+    since_w_.clear();
+    return sent;
+  }
   // Fail like flush() if a submitted command buffer did not complete (call
   // after a later command buffer of the queue completed).
   void check_submitted() {

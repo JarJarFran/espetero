@@ -715,6 +715,11 @@ struct Model : Runtime {
                              // (flash_attention_pf, bit-identical). ESPETERO_ATTN_PF, "attn_pf"
   bool attn_r16 = false;     // ... prompt passes whose tiles pair up: 16 rows per threadgroup, all 256 dims per
                              // simdgroup (flash_attention_r16, bit-identical). ESPETERO_ATTN_R16, "attn_r16"
+  bool attn_split_async = false;  // ... the command buffers of a split go without waiting for each other: the
+                             // GPU starts the next tile group while the last threadgroups of this one finish
+                             // (an event orders the layer's later work). ESPETERO_ATTN_ASYNC, "attn_split_async"
+  id<MTLSharedEvent> split_ev = nil;  // ... that event, and its last value handed out
+  uint64_t split_evv = 0;
   bool qsa = true;           // Qwen4-Exp: sparse attention past 2051 visible tokens (false: dense, the approximation before)
   int n_q3 = 0, n_q4 = 0, n_q5 = 0, n_q6 = 0, n_q8 = 0, n_dense = 0;
   int n_dense_mtp = 0;       // dense matrices that never take a fused-norm link (the MTP layer's, MoE routers and shared gates)
