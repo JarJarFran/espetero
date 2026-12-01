@@ -70,6 +70,16 @@ std::string kernel_source_text() {
   return std::string(espetero_kernels_metal, espetero_kernels_metal_len);
 }
 
+// The load-time repack kernels alone (00_common + 08_repack), compiled before the full library.
+std::string kernel_load_source_text() {
+  if (const char* dir = std::getenv("ESPETERO_KERNELS")) {
+    const std::string d = dir;
+    if (::access((d + "/08_repack.metal").c_str(), R_OK) != 0) return std::string();
+    return read_file(d + "/00_common.metal") + "\n" + read_file(d + "/08_repack.metal") + "\n";
+  }
+  return std::string(espetero_kernels_load_metal, espetero_kernels_load_metal_len);
+}
+
 class MetalModel final : public NativeModel {
  public:
   MetalModel(const std::string& path, const LoadOptions& o) {
@@ -116,7 +126,7 @@ class MetalModel final : public NativeModel {
       a = b + 1;
     }
     std::string src = kernel_source();
-    m.init(src);  // starts the kernel compile; the weights load meanwhile
+    m.init(src, kernel_load_source_text());  // starts the kernel compile; the weights load meanwhile
     mark("kernels (start)");
     {  // checkpoint files are valid for this build only (kernels + host code)
       uint64_t h = 1469598103934665603ull;

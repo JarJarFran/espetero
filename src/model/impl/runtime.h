@@ -309,6 +309,7 @@ struct Runtime {
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> lib = nil;
+  id<MTLLibrary> lib_load = nil;  // the load-time repack kernels alone (kernels/08_repack.metal), compiled first
   // The kernel library compiles while the model loads (Metal's compiler service works in its own
   // process; a cold compile takes ~8 s on an M4 Max): function() waits for it. compile_s: how long
   // the compile took, set when it is done.
@@ -336,7 +337,9 @@ struct Runtime {
   std::string prof_tag;  // profiling: prefix of the labels of the dispatches encoded now (e.g. "mtp:")
   FiniteCheck fcheck;    // ESPETERO_CHECK_FINITE (off: nothing encoded)
 
-  void init(const std::string& kernel_source) {
+  // `load_source`: the load-time kernels alone (00_common + 08_repack; "" for none). They compile first, in a
+  // fraction of a second, and serve the weights' repacking while the full library compiles.
+  void init(const std::string& kernel_source, const std::string& load_source = std::string()) {
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) fail("no Metal device");
     queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
@@ -364,6 +367,11 @@ struct Runtime {
     gemm_var_kernels = gv && *gv >= '1' && *gv <= '3';
     opts.preprocessorMacros = @{@"ESPETERO_PF" : @(pf && *pf == '1' ? 1 : 0), @"ESPETERO_DIAG" : @(dg && *dg == '1' ? 1 : 0),
                                 @"ESPETERO_FMA34" : @(fma34 ? 1 : 0), @"ESPETERO_GEMM_VAR" : @(gemm_var_kernels ? 1 : 0)};
+    if (!load_source.empty()) {
+      NSString* ls = [[NSString alloc] initWithBytes:load_source.data() length:load_source.size() encoding:NSUTF8StringEncoding];
+      NSError* lerr = nil;
+      lib_load = [dev newLibraryWithSource:ls options:opts error:&lerr];  // nil: everything waits for the full library
+    }
     const auto t_lib = std::chrono::steady_clock::now();
     lib_started = true;
     [dev newLibraryWithSource:src
@@ -395,8 +403,17 @@ struct Runtime {
   static std::string key_of(const std::string& name, int fc) { return fc ? name + "#" + std::to_string(fc) : name; }
 
   id<MTLFunction> function(const std::string& name, int fc) {
-    wait_lib();
     NSString* fname = [NSString stringWithUTF8String:name.c_str()];
+    if (!fc && lib_load) {  // a load-time kernel while the full library compiles (same source: the same code)
+      bool done;
+      {
+        std::lock_guard<std::mutex> lk(lib_mu);
+        done = lib_done;
+      }
+      if (!done)
+        if (id<MTLFunction> f = [lib_load newFunctionWithName:fname]) return f;
+    }
+    wait_lib();
     NSError* error = nil;
     id<MTLFunction> fn = nil;
     if (fc) {
