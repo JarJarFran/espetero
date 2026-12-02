@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <exception>
+#include <condition_variable>
 #include <mutex>
 #include <sys/mman.h>
 #include <thread>
@@ -308,6 +309,15 @@ struct Runtime {
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> queue = nil;
   id<MTLLibrary> lib = nil;
+  id<MTLLibrary> lib_load = nil;  // the load-time repack kernels alone (kernels/08_repack.metal), compiled first
+  // The kernel library compiles while the model loads (Metal's compiler service works in its own
+  // process; a cold compile takes ~8 s on an M4 Max): function() waits for it. compile_s: how long
+  // the compile took, set when it is done.
+  std::mutex lib_mu;
+  std::condition_variable lib_cv;
+  bool lib_started = false, lib_done = false;
+  std::string lib_error;
+  double compile_s = 0;
   std::unique_ptr<Arena> arena;
   std::mutex pso_mu;
   std::unordered_map<std::string, id<MTLComputePipelineState>> pso;
@@ -327,7 +337,9 @@ struct Runtime {
   std::string prof_tag;  // profiling: prefix of the labels of the dispatches encoded now (e.g. "mtp:")
   FiniteCheck fcheck;    // ESPETERO_CHECK_FINITE (off: nothing encoded)
 
-  void init(const std::string& kernel_source) {
+  // `load_source`: the load-time kernels alone (00_common + 08_repack; "" for none). They compile first, in a
+  // fraction of a second, and serve the weights' repacking while the full library compiles.
+  void init(const std::string& kernel_source, const std::string& load_source = std::string()) {
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) fail("no Metal device");
     queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
@@ -355,19 +367,53 @@ struct Runtime {
     gemm_var_kernels = gv && *gv >= '1' && *gv <= '3';
     opts.preprocessorMacros = @{@"ESPETERO_PF" : @(pf && *pf == '1' ? 1 : 0), @"ESPETERO_DIAG" : @(dg && *dg == '1' ? 1 : 0),
                                 @"ESPETERO_FMA34" : @(fma34 ? 1 : 0), @"ESPETERO_GEMM_VAR" : @(gemm_var_kernels ? 1 : 0)};
-    NSError* error = nil;
-    lib = [dev newLibraryWithSource:src options:opts error:&error];
-    if (!lib) fail(std::string("kernel compile failed: ") + [[error localizedDescription] UTF8String]);
+    if (!load_source.empty()) {
+      NSString* ls = [[NSString alloc] initWithBytes:load_source.data() length:load_source.size() encoding:NSUTF8StringEncoding];
+      NSError* lerr = nil;
+      lib_load = [dev newLibraryWithSource:ls options:opts error:&lerr];  // nil: everything waits for the full library
+    }
+    const auto t_lib = std::chrono::steady_clock::now();
+    lib_started = true;
+    [dev newLibraryWithSource:src
+                      options:opts
+            completionHandler:^(id<MTLLibrary> l, NSError* error) {
+              std::lock_guard<std::mutex> lk(lib_mu);
+              lib = l;
+              if (!l) lib_error = error ? [[error localizedDescription] UTF8String] : "unknown error";
+              compile_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_lib).count();
+              lib_done = true;
+              lib_cv.notify_all();
+            }];
     // ESPETERO_WEIGHTS_LOCK=1: the weights in memory locked with mlock, so an idle GPU's weights are not compressed
     // (measured on Flash-Next: the first pass after 90 s of idle; a default would change every model's footprint).
     arena = std::make_unique<Arena>(dev, size_t(1) << 30, true, env_on("ESPETERO_WEIGHTS_LOCK") ? Arena::Mem::Locked : Arena::Mem::Shared);
     fcheck.init(dev);
   }
 
+  ~Runtime() { wait_lib(false); }  // the compile's handler writes to this object
+
+  // Waits until the kernel library is compiled (fails if it did not compile, when `check`).
+  void wait_lib(bool check = true) {
+    std::unique_lock<std::mutex> lk(lib_mu);
+    if (!lib_started) return;  // init() did not get to the compile
+    lib_cv.wait(lk, [&] { return lib_done; });
+    if (check && !lib) fail("kernel compile failed: " + lib_error);
+  }
+
   static std::string key_of(const std::string& name, int fc) { return fc ? name + "#" + std::to_string(fc) : name; }
 
   id<MTLFunction> function(const std::string& name, int fc) {
     NSString* fname = [NSString stringWithUTF8String:name.c_str()];
+    if (!fc && lib_load) {  // a load-time kernel while the full library compiles (same source: the same code)
+      bool done;
+      {
+        std::lock_guard<std::mutex> lk(lib_mu);
+        done = lib_done;
+      }
+      if (!done)
+        if (id<MTLFunction> f = [lib_load newFunctionWithName:fname]) return f;
+    }
+    wait_lib();
     NSError* error = nil;
     id<MTLFunction> fn = nil;
     if (fc) {
@@ -623,6 +669,33 @@ class Enc {
     id<MTLCommandBuffer> sent = cb;
     submitted_.push_back(sent);
     cb = [rt.queue commandBufferWithUnretainedReferences];
+    open();
+    since_r_.clear();
+    since_w_.clear();
+    return sent;
+  }
+  // Command buffers that may overlap on the GPU (the tile groups of one split
+  // attention layer: independent work, each command buffer short). Commit
+  // like submit(), after waiting for `wait_v` (0: none) and signalling `sig_v`
+  // (both after everything encoded so far); the next command buffer waits for
+  // `next_wait` before any of its work. Only these command-buffer edges order
+  // the work: the buffers are untracked and no fence orders two encoders of
+  // one command buffer. If the GPU fails this command buffer, the host raises
+  // `ev` to `release` so the ones waiting for it end (the pass then fails at
+  // the next flush or check_submitted()).
+  id<MTLCommandBuffer> submit_signal(id<MTLSharedEvent> ev, uint64_t wait_v, uint64_t sig_v, uint64_t release,
+                                     uint64_t next_wait) {
+    [e endEncoding];
+    if (wait_v) [cb encodeWaitForEvent:ev value:wait_v];
+    [cb encodeSignalEvent:ev value:sig_v];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+      if ([b status] != MTLCommandBufferStatusCompleted && ev.signaledValue < release) ev.signaledValue = release;
+    }];
+    [cb commit];
+    id<MTLCommandBuffer> sent = cb;
+    submitted_.push_back(sent);
+    cb = [rt.queue commandBufferWithUnretainedReferences];
+    [cb encodeWaitForEvent:ev value:next_wait];
     open();
     since_r_.clear();
     since_w_.clear();

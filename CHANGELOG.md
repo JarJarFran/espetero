@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Memory sized to `--users` and `--context`**: when both are given (command line or config file; a preset's values do not count), `serve` reserves KV for users × context and users + 10 conversation states instead of the default budget (about 55 % of the free GPU memory, at most twice the weights), if that is less. On an M4 Max with Qwen3.6-35B-A3B 4-bit, `--users 8 --context 40960` held 217 states and 1.3M KV tokens (60 GB footprint); now 18 states and 328K tokens. Without both options, or with `--memory-gb`, `--kv-gb` or `--slots`, nothing changes; the default's extra room is prefix cache for returning conversations.
+- **Long prompts**: prompt-pass attention prefetches the next K/V block into registers on models with 8 query heads per KV head (Qwen3.6-35B-A3B: 32K prompt 23.3 -> 21.7 s on an M4 Max; `ESPETERO_ATTN_PF`, 0 off, 2 also for 4 and 6 heads, slower on Qwen3.8-27B), and its command buffers hold 4× more work (`ESPETERO_ATTN_SPLIT`, million row-keys per buffer at 16 heads, default 64) and go to the GPU without waiting for each other, ordered by events (`ESPETERO_ATTN_ASYNC=0` waits). Outputs are bit-identical.
+- **Load**: the GPU kernels compile while the weights load. A start whose compiled kernels are no longer in the system's shader cache (~8.5 s to compile on an M4 Max) no longer waits for the compile after the weights.
+
 ## 0.3.0 (2026-11-12)
 
 - **EQ files in `espetero recommend`**: the published EQ files (`Franjarjar/*`: Qwen3.6-35B-A3B EQ3DHB / EQ4DHB / EQ6H with their MTP heads, Qwen3.8-27B EQD6, Qwen3.5-9B EQD4M / EQD4L / EQD5 / EQD6, Qwen3.8-Flash-Next fnx4h and mix408) are in the table. At one width a file with an MTP head still comes first, then EQ, then MLX and GGUF; EQ files are text only, so an EQ pick names the model's best file with images (`with images: ...`) while the plan keeps vision. Picks that change with the default plan: 16 GB Qwen3.5-9B EQD6 at 16384 (was Q4_K_M with MTP), 32 GB adds Qwen3.6-35B-A3B EQ3DHB at 16384, 36 GB Qwen3.8-27B EQD6 at 16384 and Qwen3.6-35B-A3B EQ4DHB, 48 GB Qwen3.6-35B-A3B EQ6H, 96 GB Flash-Next mix408, 128 GB fnx4h. README's "EQ formats" lists the repositories and "Which model for my Mac" the new picks.

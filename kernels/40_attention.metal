@@ -361,6 +361,248 @@ template [[host_name("flash_attention_g6s2")]] kernel void flash_attention<6, 2>
     device const int4*, device const float*, device half*, constant AttnParams&, device const AttnTile*,
     device const AttnTree*, device float*, uint2, uint, uint, uint);
 
+// flash_attention_pf: the block loop's visibility test and one 16-byte chunk
+// of a K/V block (c < FA_BK * 64: K chunks first, then V), as flash_attention
+// computes them inline.
+inline bool fa_visible(int blk, int n_slot_blocks, int anc_max, int seg_min, int r_last) {
+  if (blk < n_slot_blocks) return true;
+  const int j0 = (blk - n_slot_blocks) * FA_BK;
+  const bool anc_vis = j0 < anc_max;
+  const bool own_vis = (j0 + FA_BK - 1 >= seg_min) && (j0 <= r_last);
+  return anc_vis || own_vis;
+}
+inline int fa_next_visible(int blk, int nblk, int n_slot_blocks, int anc_max, int seg_min, int r_last) {
+  while (blk < nblk && !fa_visible(blk, n_slot_blocks, anc_max, seg_min, r_last)) ++blk;
+  return blk;
+}
+inline uint4 fa_fetch(int c, int blk, int n_slot_blocks, int k0, int k1, int k_last, device const half* kvl,
+                      device const int* blocks, int table, int bt, ulong blk_halves, int kv_ld, int kvr,
+                      device const half* Kb, device const half* Vb, int base) {
+  if (c >= FA_BK * 64) return uint4(0);
+  const bool in_slot = blk < n_slot_blocks;
+  const int j0 = in_slot ? k0 + blk * FA_BK : (blk - n_slot_blocks) * FA_BK;
+  const int j_end = in_slot ? k1 : k_last + 1;
+  const int which = c / (FA_BK * 32);
+  const int cc = c % (FA_BK * 32);
+  const int key = cc / 32;
+  const int col = (cc % 32) * 8;
+  const int j = j0 + key;
+  if (j >= j_end) return uint4(0);
+  device const half* src;
+  if (in_slot) {
+    const ulong b = ulong(blocks[table + j / bt]);
+    src = kvl + (b * 2 + which) * blk_halves + ulong(j % bt) * kv_ld + kvr * 256 + col;
+  } else {
+    src = (which ? Vb : Kb) + ulong(base + j) * kv_ld + kvr * 256 + col;
+  }
+  return *((device const uint4*)src);
+}
+
+template <int G>
+kernel void flash_attention_pf(
+    device const half* Q [[buffer(0)]],
+    device const half* Kb [[buffer(1)]],
+    device const half* Vb [[buffer(2)]],
+    device const half* kv [[buffer(3)]],
+    device const int* blocks [[buffer(4)]],
+    device const int4* desc [[buffer(5)]],
+    device const float* X [[buffer(6)]],
+    device half* O [[buffer(7)]],
+    constant AttnParams& p [[buffer(8)]],
+    device const AttnTile* tiles [[buffer(9)]],
+    device const AttnTree* trees [[buffer(10)]],
+    device float* parts [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int NT = 64 * G;
+  threadgroup half Kt[FA_BK * FA_LD];
+  threadgroup half Vt[FA_BK * FA_LD];
+  threadgroup float xs[2 * G][8][FA_BK];
+
+  const int kvh = tgid.x;
+  const int kvr = kvh;  // cached KV head
+  const AttnTile tile = tiles[tgid.y];
+  const AttnTree tree = trees[tile.tree];
+  const int hg = sg / 2;
+  const int dh = sg % 2;
+  const int h = kvh * G + hg;
+  const short qid = lane / 4;
+  const short fm = (qid & 4) + ((lane / 2) % 4);
+  const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+  const int end = tree.base + tree.M;  // one past the tree's last row
+  const int row = tile.r0 + fm;
+  const bool row_ok = row < end;
+  const int rr = row - tree.base;  // relative row
+  const int4 d = desc[min(row, end - 1)];
+  const int r_last = min(tile.r0 + 7, end - 1) - tree.base;  // relative
+
+  // Query fragments (scaled by 1/sqrt(256) = 1/16, exact in fp16).
+  simdgroup_matrix<half, 8, 8> qf[16];
+  {
+    device const half* qp = Q + ulong(min(row, end - 1)) * p.q_ld + h * 256 + dh * 128 + fn;
+    UNROLL for (int ks = 0; ks < 16; ++ks) {
+      const half2 v = *((device const half2*)(qp + ks * 8)) * half(0.0625h);
+      qf[ks].thread_elements()[0] = v.x;
+      qf[ks].thread_elements()[1] = v.y;
+    }
+  }
+  simdgroup_matrix<float, 8, 8> of[16];
+  UNROLL for (int i = 0; i < 16; ++i) of[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  float m_run = -INFINITY;
+  float l_run = 0.0f;
+
+  // Block visibility for the batch range (union over the tile's rows).
+  int anc_max = 0, seg_min = 1 << 30;
+  for (int r = tile.r0; r <= tree.base + r_last; ++r) {
+    const int4 dr = desc[r];
+    anc_max = max(anc_max, dr.z);
+    seg_min = min(seg_min, dr.x);
+  }
+  // The last batch key a row of the tile sees: its last row, or the end of
+  // a noncausal root (a leaf's root ends before the leaf, so leaves and
+  // causal roots keep r_last).
+  const int k_last = max(r_last, anc_max - 1);
+
+  const ulong blk_halves = ulong(p.bt) * p.kv_ld;
+  device const half* kvl = kv + p.kv_base;
+  const int n_slot_blocks = (tile.k1 - tile.k0 + FA_BK - 1) / FA_BK;
+  const int n_batch_blocks = tile.last ? (k_last + 1 + FA_BK - 1) / FA_BK : 0;
+  const int nblk = n_slot_blocks + n_batch_blocks;
+  // Register-staged double buffering: the next visible block's K/V chunks are
+  // loaded into registers while this block computes, and stored into
+  // threadgroup memory after its last barrier. Same values in the same places
+  // as flash_attention (bit-identical); the global loads (block table, then
+  // K/V) no longer stall the one threadgroup a core holds.
+  constexpr int NLD = (FA_BK * 64 + NT - 1) / NT;
+  uint4 pre[NLD];
+  int blk = fa_next_visible(0, nblk, n_slot_blocks, anc_max, seg_min, r_last);
+  if (blk < nblk)
+    UNROLL for (int i = 0; i < NLD; ++i)
+      pre[i] = fa_fetch(int(tid) + i * NT, blk, n_slot_blocks, tile.k0, tile.k1, k_last, kvl, blocks, tree.table, p.bt,
+                        blk_halves, p.kv_ld, kvr, Kb, Vb, tree.base);
+  while (blk < nblk) {
+    const bool in_slot = blk < n_slot_blocks;
+    const int j0 = in_slot ? tile.k0 + blk * FA_BK : (blk - n_slot_blocks) * FA_BK;
+    const int j_end = in_slot ? tile.k1 : k_last + 1;
+    UNROLL for (int i = 0; i < NLD; ++i) {
+      const int c = int(tid) + i * NT;
+      if (c < FA_BK * 64) {
+        const int which = c / (FA_BK * 32);
+        const int cc = c % (FA_BK * 32);
+        *((threadgroup uint4*)((which ? Vt : Kt) + (cc / 32) * FA_LD + (cc % 32) * 8)) = pre[i];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int nxt = fa_next_visible(blk + 1, nblk, n_slot_blocks, anc_max, seg_min, r_last);
+    if (nxt < nblk)
+      UNROLL for (int i = 0; i < NLD; ++i)
+        pre[i] = fa_fetch(int(tid) + i * NT, nxt, n_slot_blocks, tile.k0, tile.k1, k_last, kvl, blocks, tree.table, p.bt,
+                          blk_halves, p.kv_ld, kvr, Kb, Vb, tree.base);
+    // Partial scores over this simdgroup's 128 dims: 2 key fragments.
+    simdgroup_matrix<float, 8, 8> sf[2];
+    sf[0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    sf[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    UNROLL for (int ks = 0; ks < 16; ++ks) {
+      UNROLL for (int kf = 0; kf < 2; ++kf) {
+        simdgroup_matrix<half, 8, 8> kb;
+        const threadgroup half* src = Kt + (kf * 8 + fn) * FA_LD + dh * 128 + ks * 8 + fm;
+        kb.thread_elements()[0] = src[0];
+        kb.thread_elements()[1] = src[FA_LD];
+        simdgroup_multiply_accumulate(sf[kf], qf[ks], kb, sf[kf]);
+      }
+    }
+    UNROLL for (int kf = 0; kf < 2; ++kf) {
+      xs[sg][fm][kf * 8 + fn] = sf[kf].thread_elements()[0];
+      xs[sg][fm][kf * 8 + fn + 1] = sf[kf].thread_elements()[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Full scores, tree mask, online softmax.
+    float sv[4];
+    UNROLL for (int kf = 0; kf < 2; ++kf) {
+      UNROLL for (int e = 0; e < 2; ++e) {
+        const int kc = kf * 8 + fn + e;
+        float v = sf[kf].thread_elements()[e] + xs[sg ^ 1][fm][kc];
+        const int j = j0 + kc;
+        bool vis = row_ok && j < j_end;
+        if (!in_slot) vis = vis && ((j < d.z) || (j >= d.x && j <= rr));
+        sv[kf * 2 + e] = vis ? v : -INFINITY;
+      }
+    }
+    float mx = max(max(sv[0], sv[1]), max(sv[2], sv[3]));
+    mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+    mx = max(mx, simd_shuffle_xor(mx, ushort(8)));
+    const float m_new = max(m_run, mx);
+    const float corr = (m_new == -INFINITY) ? 1.0f : exp(m_run - m_new);
+    float ps = 0.0f;
+    simdgroup_matrix<half, 8, 8> pf[2];
+    UNROLL for (int kf = 0; kf < 2; ++kf) {
+      UNROLL for (int e = 0; e < 2; ++e) {
+        const float pv = (m_new == -INFINITY) ? 0.0f : exp(sv[kf * 2 + e] - m_new);
+        ps += pv;
+        pf[kf].thread_elements()[e] = half(pv);
+      }
+    }
+    ps += simd_shuffle_xor(ps, ushort(1));
+    ps += simd_shuffle_xor(ps, ushort(8));
+    l_run = l_run * corr + ps;
+    m_run = m_new;
+    UNROLL for (int df = 0; df < 16; ++df) {
+      of[df].thread_elements()[0] *= corr;
+      of[df].thread_elements()[1] *= corr;
+    }
+    // O += P V over this simdgroup's 128 dims.
+    UNROLL for (int kf = 0; kf < 2; ++kf) {
+      UNROLL for (int df = 0; df < 16; ++df) {
+        simdgroup_matrix<half, 8, 8> vb;
+        const half2 v2 = *((const threadgroup half2*)(Vt + (kf * 8 + fm) * FA_LD + dh * 128 + df * 8 + fn));
+        vb.thread_elements()[0] = v2.x;
+        vb.thread_elements()[1] = v2.y;
+        simdgroup_multiply_accumulate(of[df], pf[kf], vb, of[df]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    blk = nxt;
+  }
+  if (!row_ok) return;
+  if (tile.part >= 0) {
+    // Partial record [8 rows][G heads]: 256 O floats (unnormalized), then m and l.
+    device float* rec = parts + ((ulong(tile.part) * p.Hkv + kvh) * 8 * G + ulong(fm) * G + hg) * 258;
+    UNROLL for (int df = 0; df < 16; ++df) {
+      rec[dh * 128 + df * 8 + fn] = of[df].thread_elements()[0];
+      rec[dh * 128 + df * 8 + fn + 1] = of[df].thread_elements()[1];
+    }
+    if (dh == 0 && (lane & 9) == 0) {
+      rec[256] = m_run;
+      rec[257] = l_run;
+    }
+    return;
+  }
+  const float inv_l = l_run > 0.0f ? 1.0f / l_run : 0.0f;
+  device const float* gp = X + ulong(row) * p.g_ld + h * 512 + 256 + dh * 128 + fn;
+  device half* op = O + ulong(row) * p.q_ld + h * 256 + dh * 128 + fn;
+  UNROLL for (int df = 0; df < 16; ++df) {
+    const float2 g = *((device const float2*)(gp + df * 8));
+    const float o0 = of[df].thread_elements()[0] * inv_l / (1.0f + exp(-g.x));
+    const float o1 = of[df].thread_elements()[1] * inv_l / (1.0f + exp(-g.y));
+    *((device half2*)(op + df * 8)) = half2(half(o0), half(o1));
+  }
+}
+
+
+#define INSTANTIATE_FAPF(G)                                                             \
+  template [[host_name("flash_attention_pf_g" #G)]] kernel void flash_attention_pf<G>( \
+      device const half*, device const half*, device const half*,                     \
+      device const half*, device const int*, device const int4*,                      \
+      device const float*, device half*, constant AttnParams&,                        \
+      device const AttnTile*, device const AttnTree*, device float*, uint2, uint,      \
+      uint, uint);
+
+INSTANTIATE_FAPF(4)
+INSTANTIATE_FAPF(6)
+INSTANTIATE_FAPF(8)
+
 // ---------------------------------------------------------------------------
 // Decode attention for single-row trees (attn-decode-vec): GEMV-style,
 // no MMA. Threadgroup = one KV head x one tile (key range [k0, k1) of one tree
