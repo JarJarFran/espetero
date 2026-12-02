@@ -1399,9 +1399,9 @@ timed at load for them.
   `--prefill-wait-ms` for the decoders. With `--prefill-tbt-ms MS` a chunk
   takes the rows that keep the whole pass, the decoders' rows included,
   within MS by a pass-time model (`src/engine/pass_cost.h`: a curve of
-  1-64-row passes timed at load, about 2.5 s on Qwen3.8-27B, corrected by
-  every pass, and a least-squares line per band of larger passes with the
-  attention work over the context); a chunk is at most twice the previous
+  1-64-row passes timed at load, corrected by every pass, and a
+  least-squares line per band of larger passes with the attention work over
+  the context); a chunk is at most twice the previous
   one (from 64 rows), only the first chunk waits, later ones run in every
   pass, `--prefill-batch-rows` does not apply, and chunks still end at images
   and checkpoints. With nobody decoding, or on a model whose prompts are not
@@ -1425,21 +1425,23 @@ timed at load for them.
   `spec_global_plans` and `spec_global_drafts` in `/v1/stats` count the
   passes it planned and the drafts it chose; `ESPETERO_TRACE=1` prints each
   plan.
-- Both time the pass-time curve when the server loads (about 2.5 s on
-  Qwen3.8-27B, 0.4 s on Qwen3.6-35B-A3B; `[espetero] pass costs` in the
-  log); `/v1/config` shows `prefill-tbt-ms` and `spec-global`.
+- Both time the pass-time curve when the server loads (Qwen3.8-27B: 1.2 s
+  on the M4 Max, 2.2-2.3 s on the M1 Max; Qwen3.6-35B-A3B: 0.3 s on the M4
+  Max; `[espetero] pass costs` in the log); `/v1/config` shows
+  `prefill-tbt-ms` and `spec-global`.
 - Measured against the defaults (Qwen3.8-27B 4-bit with its MTP head and
   Qwen3.6-35B-A3B 4-bit):
-  - `--spec-global`, total tokens per second: on the M1 Max +11 / +20 / +17 %
-    with 2 / 4 / 8 users decoding on the 27B, but -2.9 % with one, where it
+  - `--spec-global`, total tokens per second: on the M1 Max +11 / +21 / +17 %
+    with 2 / 4 / 8 users decoding on the 27B, but -3.0 % with one, where it
     makes no plan; on the M4 Max +8 % at 4 users on the 27B and +12 / +6 % at
     4 / 8 users on the 35B-A3B's copy-heavy prompts, no loss.
   - `--prefill-tbt-ms 1000` against `--prefill-slice-ms 1000`, one user
     decoding while a ~7.9K-token prompt arrives, on the M4 Max: the
     decoder's longest gap 1.08 -> 1.02 s on the 27B and unchanged on the
-    35B-A3B, the prompt's first token 19 % and 14 % sooner, but the decoder
-    emits 71 % and 37 % fewer tokens per second while the prompt runs. No
-    clean measurement on the M1 Max yet.
+    35B-A3B, the prompt's first token 19 % and 14 % sooner, but while the
+    prompt runs the decoder makes 71 % and 37 % fewer decode steps per
+    second, about half and a quarter fewer tokens per second (a step carries
+    its drafted tokens). No clean measurement on the M1 Max yet.
 
 ### Finding the first NaN (ESPETERO_CHECK_FINITE)
 
