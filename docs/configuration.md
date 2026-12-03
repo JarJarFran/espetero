@@ -1441,7 +1441,12 @@ timed at load for them.
     35B-A3B, the prompt's first token 19 % and 14 % sooner, but while the
     prompt runs the decoder makes 71 % and 37 % fewer decode steps per
     second, about half and a quarter fewer tokens per second (a step carries
-    its drafted tokens). No clean measurement on the M1 Max yet.
+    its drafted tokens). On the M1 Max it loses on the 27B: the gap
+    1.09 -> 1.13 s (+3.4 %, above the 2.7 % spread between repeat runs),
+    the first token 24 % sooner, the decoder's steps per second -58 %
+    (tokens about -45 %); on the 35B-A3B the gap fell 1.14 -> 1.06 s, but
+    the repeat runs differed by 6.6 %, too much to call. Hence off by
+    default.
 
 ### Finding the first NaN (ESPETERO_CHECK_FINITE)
 
