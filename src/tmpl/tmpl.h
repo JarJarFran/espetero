@@ -131,4 +131,13 @@ std::string apply_chat_template(const Template& tmpl, const json::Value& message
 bool cut_after_final_content(std::string& text, const std::string& content,
                              std::vector<std::pair<size_t, size_t>>* data = nullptr);
 
+// A request's reasoning effort (low, medium, high, xhigh, max; none and minimal turn thinking
+// off instead) as one of the levels the chat template takes, which are the quoted level names
+// its source holds: Qwen3.8-Flash-Next 'xhigh', 'medium', 'low'; Qwen4 'xhigh', 'high', 'low',
+// 'off'; GLM-5.3 'low', 'high' (else 'max'). The asked level if the template takes it, else the
+// next one up, else the next one down. A template that reads reasoning_effort but names no level
+// (or only one, a default) gets the asked word; one that does not read it gets "" (nothing set),
+// as does an unknown word.
+std::string effort_level(const std::string& src, const std::string& asked);
+
 }  // namespace espetero::tmpl

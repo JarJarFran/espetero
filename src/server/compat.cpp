@@ -342,18 +342,13 @@ json::Value anthropic_to_chat(const json::Value& b, const FileReader& files) {
     think = type == "enabled" || type == "adaptive";
   }
   out.set("enable_thinking", think);
-  // output_config.effort reaches templates that take a reasoning effort
-  // (Qwen3.8-Flash-Next: low, medium, high = xhigh), as on the Responses API.
+  // output_config.effort reaches templates that take a reasoning effort, as the
+  // chat route's reasoning_effort (which picks a level the template takes).
   if (const json::Value* oc = b.get("output_config"); oc && oc->is_object()) {
     if (const json::Value* e = oc->get("effort"); e && e->is_string()) {
       const std::string& effort = e->as_string();
-      if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max") {
-        const json::Value* given = out.get("chat_template_kwargs");
-        json::Value kw = given && given->is_object() ? *given : obj();
-        if (!kw.get("reasoning_effort"))
-          kw.set("reasoning_effort", effort == "low" || effort == "medium" ? effort : std::string("xhigh"));
-        out.set("chat_template_kwargs", std::move(kw));
-      }
+      if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max")
+        out.set("reasoning_effort", effort);
     }
   }
   // Structured output: output_config.format (or the deprecated
@@ -821,18 +816,14 @@ json::Value responses_to_chat(const json::Value& b, json::Value& history) {
   if (const json::Value* v = b.get("max_output_tokens"); v && !v->is_null()) out.set("max_tokens", *v);
   // reasoning.effort none / minimal turns thinking off, any other effort on;
   // no reasoning field keeps the template's default (as the chat route does).
-  // Templates with a reasoning_effort argument (Qwen3.8-Flash-Next: low,
-  // medium, xhigh) get the request's effort.
+  // Templates with a reasoning_effort argument get the request's effort, as
+  // the chat route's reasoning_effort (which picks a level the template takes).
   if (const json::Value* r = b.get("reasoning"); r && r->is_object())
     if (const json::Value* e = r->get("effort"); e && e->is_string()) {
       const std::string& effort = e->as_string();
       out.set("enable_thinking", effort != "none" && effort != "minimal");
-      if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh") {
-        json::Value kw = out.get("chat_template_kwargs") && out.get("chat_template_kwargs")->is_object()
-                             ? *out.get("chat_template_kwargs") : obj();
-        if (!kw.get("reasoning_effort")) kw.set("reasoning_effort", effort == "high" ? std::string("xhigh") : effort);
-        out.set("chat_template_kwargs", std::move(kw));
-      }
+      if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh")
+        out.set("reasoning_effort", effort);
     }
   // tool_choice: "auto" (the default), "none" (no tools in the prompt),
   // "required", a function ({"type": "function", "name": ...}) or

@@ -390,7 +390,13 @@ std::unique_ptr<Tokenizer> Tokenizer::from_hf_dir(const std::string& dir_in) {
   while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
   std::string text;
   const std::string path = dir + "/tokenizer.json";
-  if (!read_file(path, text)) fail("cannot read " + path);
+  if (!read_file(path, text)) {
+    // Qwen4 (Qwen4-35B-A3B) ships its own tiktoken tokenizer at the top level and a conventional
+    // one, the same BPE vocabulary, under tokenizer-compat/: tokenizer.json, tokenizer_config.json
+    // and chat_template.jinja are all read from there.
+    if (!read_file(dir + "/tokenizer-compat/tokenizer.json", text)) fail("cannot read " + path);
+    dir += "/tokenizer-compat";
+  }
 
   tok::BuildInput in;
   in.vocab.reserve(1 << 18);

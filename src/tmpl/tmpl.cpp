@@ -5,6 +5,8 @@
 
 #include "interp.h"
 
+#include <iterator>
+
 namespace espetero::tmpl {
 
 namespace {
@@ -119,6 +121,27 @@ bool cut_after_final_content(std::string& text, const std::string& content,
     *data = std::move(kept);
   }
   return true;
+}
+
+std::string effort_level(const std::string& src, const std::string& asked) {
+  static const char* const ladder[] = {"low", "medium", "high", "xhigh", "max"};
+  constexpr size_t n = std::size(ladder);
+  size_t from = n;
+  for (size_t i = 0; i < n; ++i)
+    if (asked == ladder[i]) from = i;
+  if (from == n || src.find("reasoning_effort") == std::string::npos) return "";
+  auto takes = [&](const char* level) {
+    return src.find(std::string("'") + level + "'") != std::string::npos ||
+           src.find(std::string("\"") + level + "\"") != std::string::npos;
+  };
+  size_t named = 0;  // a single quoted level is only a default (harmony's "medium"), not a list
+  for (const char* l : ladder) named += takes(l);
+  if (named < 2) return asked;
+  for (size_t i = from; i < n; ++i)
+    if (takes(ladder[i])) return ladder[i];
+  for (size_t i = from; i-- > 0;)
+    if (takes(ladder[i])) return ladder[i];
+  return asked;
 }
 
 }  // namespace espetero::tmpl

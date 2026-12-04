@@ -125,6 +125,38 @@ int main(int argc, char** argv) {
                   expects_error(c) ? "error" : "output", show(want).c_str());
   };
 
+  // ---------------------------------------------------------------- reasoning effort levels
+  {
+    const std::string flash = "{%- if reasoning_effort not in ('xhigh', 'medium', 'low') %}";
+    const std::string qwen4 = "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}";
+    const std::string glm = "{%- set e = reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' -%}";
+    const std::string harmony = "{{ reasoning_effort|default(\"medium\") }}";
+    const struct {
+      const std::string* src;
+      const char* asked;
+      const char* want;
+    } cases[] = {
+        {&flash, "low", "low"},     {&flash, "medium", "medium"}, {&flash, "high", "xhigh"},  {&flash, "max", "xhigh"},
+        {&qwen4, "low", "low"},     {&qwen4, "medium", "high"},   {&qwen4, "high", "high"},   {&qwen4, "xhigh", "xhigh"},
+        {&qwen4, "max", "xhigh"},   {&qwen4, "minimal", ""},      {&glm, "medium", "high"},   {&glm, "xhigh", "max"},
+        {&glm, "max", "max"},       {&harmony, "high", "high"},
+    };
+    for (const auto& c : cases) {
+      ++total;
+      const std::string got = tmpl::effort_level(*c.src, c.asked);
+      if (got != c.want) {
+        ++failed;
+        std::printf("FAIL effort_level(%s): got \"%s\", want \"%s\" (template %s)\n", c.asked, got.c_str(), c.want,
+                    c.src->c_str());
+      }
+    }
+    ++total;
+    if (!tmpl::effort_level("{{ messages }}", "high").empty()) {
+      ++failed;
+      std::printf("FAIL effort_level: a template without reasoning_effort gets no level\n");
+    }
+  }
+
   // ---------------------------------------------------------------- engine snippets
   {
     const json::Value snippets = json::parse(read_file(dir + "/snippets.json"));

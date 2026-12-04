@@ -219,10 +219,12 @@ std::vector<std::string> snapshots(const std::string& repo) {
   return out;
 }
 
-// An MLX model the engine can load: config.json, tokenizer.json and every
-// weight file (the index's shards, else model.safetensors).
+// An MLX model the engine can load: config.json, tokenizer.json (Qwen4: under
+// tokenizer-compat/) and every weight file (the index's shards, else model.safetensors).
 bool mlx_complete(const std::string& dir) {
-  if (!is_file(dir + "/config.json") || !is_file(dir + "/tokenizer.json")) return false;
+  if (!is_file(dir + "/config.json") ||
+      (!is_file(dir + "/tokenizer.json") && !is_file(dir + "/tokenizer-compat/tokenizer.json")))
+    return false;
   const std::string index = dir + "/model.safetensors.index.json";
   if (!is_file(index)) return is_file(dir + "/model.safetensors");
   try {
@@ -747,7 +749,8 @@ std::string resolve_source(const SourceRef& ref, bool offline) {
   const std::vector<std::string> files = source_files(all);
   bool weights = false;
   for (const std::string& f : files) weights = weights || ends_with(lower(f), ".safetensors");
-  if (!info.find("config.json") || !info.find("tokenizer.json") || !weights)
+  if (!info.find("config.json") || (!info.find("tokenizer.json") && !info.find("tokenizer-compat/tokenizer.json")) ||
+      !weights)
     throw Error(id + " has no config.json, tokenizer.json and *.safetensors weights: not a checkpoint quantize reads");
   // The disk, before anything is written: the bytes not in the cache's blobs (an interrupted
   // download resumes from its blobs/<blob>.incomplete, so those bytes are there already, as

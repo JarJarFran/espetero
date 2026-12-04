@@ -546,17 +546,20 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   if (const json::Value* k = body.get("chat_template_kwargs"); k && k->is_object()) kwargs = *k;
   if (const json::Value* t = body.get("enable_thinking"); t && t->is_bool()) kwargs.set("enable_thinking", *t);
   // DeepSeek's fields: thinking {"type": "enabled" | "disabled"} and
-  // reasoning_effort, which reaches templates that take one (Qwen3.8-Flash-Next:
-  // low, medium, high = xhigh), as on the Messages and Responses routes.
+  // reasoning_effort, which reaches templates that take one as a level they take
+  // (tmpl::effort_level), as on the Messages, Responses and Ollama routes.
   if (const json::Value* t = body.get("thinking"); t && t->is_object() && !body.get("enable_thinking")) {
     const std::string type = t->get_string("type", "");
     if (type == "enabled" || type == "adaptive") kwargs.set("enable_thinking", true);
     else if (type == "disabled") kwargs.set("enable_thinking", false);
   }
   if (const json::Value* e = body.get("reasoning_effort"); e && e->is_string() && !kwargs.get("reasoning_effort")) {
-    const std::string& effort = e->as_string();
-    if (effort == "low" || effort == "medium") kwargs.set("reasoning_effort", effort);
-    else if (effort == "high" || effort == "xhigh" || effort == "max") kwargs.set("reasoning_effort", std::string("xhigh"));
+    // With thinking off the effort has no say (Qwen4's template refuses an effort beside it).
+    const json::Value* on = kwargs.get("enable_thinking");
+    if (!(on && on->is_bool() && !on->as_bool())) {
+      const std::string level = tmpl::effort_level(engine.tokenizer().chat_template(), e->as_string());
+      if (!level.empty()) kwargs.set("reasoning_effort", level);
+    }
   }
   if (const json::Value* t = body.get("tools"); offer_tools && t && t->is_array() && t->size()) {
     job.tools = *t;

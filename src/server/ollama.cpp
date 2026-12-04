@@ -100,11 +100,7 @@ void apply_think(const json::Value& b, const ModelTraits& model, json::Value& ou
   }
   if (on && !model.thinking) unsupported("think: this model's chat template has no thinking mode");
   out.set("enable_thinking", on);
-  if (!level.empty()) {
-    json::Value kw = obj();
-    kw.set("reasoning_effort", level == "high" ? std::string("xhigh") : level);
-    out.set("chat_template_kwargs", std::move(kw));
-  }
+  if (!level.empty()) out.set("reasoning_effort", level);  // the chat route picks a level the template takes
 }
 
 // logprobs / top_logprobs (Ollama 0.12): the chat route's own fields.

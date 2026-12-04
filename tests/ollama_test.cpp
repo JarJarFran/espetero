@@ -101,10 +101,10 @@ void test_chat() {
   b = chat(R"({"messages": [{"role": "user", "content": "x"}], "think": false})");
   check(b.get("enable_thinking") && !b.get("enable_thinking")->as_bool(), "think false");
   b = chat(R"({"messages": [{"role": "user", "content": "x"}], "think": "high"})");
-  check(b.get("enable_thinking")->as_bool() && b.get("chat_template_kwargs")->get_string("reasoning_effort", "") == "xhigh",
-        "think high -> xhigh: " + D(b));
+  // (the chat route turns the effort into a level the model's template takes)
+  check(b.get("enable_thinking")->as_bool() && b.get_string("reasoning_effort", "") == "high", "think high: " + D(b));
   b = chat(R"({"messages": [{"role": "user", "content": "x"}], "think": "low"})");
-  check(b.get("chat_template_kwargs")->get_string("reasoning_effort", "") == "low", "think low");
+  check(b.get_string("reasoning_effort", "") == "low", "think low");
   check(!chat(R"({"messages": [{"role": "user", "content": "x"}]})").get("enable_thinking"), "think omitted: template default");
   check(status_of([] { chat(R"({"messages": [{"role": "user", "content": "x"}], "think": true})", nullptr, false); }) == 422,
         "think on a model without thinking: 422");
