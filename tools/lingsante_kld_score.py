@@ -64,12 +64,18 @@ def read_np(t):
 
 
 def head_f32(ts, D):
-    """The checkpoint's lm_head as fp32 [V][D]: bf16 as stored, or MLX affine dequantized exactly."""
-    w = read_np(ts["lm_head.weight"])
-    if "lm_head.scales" not in ts:
+    """The checkpoint's lm_head as fp32 [V][D]: bf16 as stored, or MLX affine dequantized exactly. Named lm_head.*
+    (LingSante) or language_model.lm_head.* (Qwen4's MLX names)."""
+    p = next((p for p in ("lm_head.", "language_model.lm_head.") if p + "weight" in ts), None)
+    if p is None:
+        raise SystemExit("the checkpoint has no lm_head.weight nor language_model.lm_head.weight")
+    w = read_np(ts[p + "weight"])
+    if p + "scales" not in ts:
         return np.ascontiguousarray(w, np.float32)
-    s, b = read_np(ts["lm_head.scales"]), read_np(ts["lm_head.biases"])
+    s, b = read_np(ts[p + "scales"]), read_np(ts[p + "biases"])
     bits = w.shape[-1] * 32 // D
+    if 32 % bits:
+        raise SystemExit(f"{p}weight: {bits}-bit codes cross 32-bit words; only 2, 4 and 8 bits are unpacked here")
     g = D // s.shape[-1]
     V = w.shape[0]
     per = 32 // bits
