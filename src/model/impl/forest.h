@@ -15,6 +15,11 @@
 
 namespace espetero::native {
 
+// Head groups per cached KV head in the attention kernels: GQA 12 (Qwen4-Exp) runs as 2 groups of 6 query heads
+// (64 x 12 threads exceed the kernels' 512), and the QSA kernel, which admits fewer threads (448 on the M1 Max),
+// runs GQA 8 (Qwen4-35B-A3B) as 2 groups of 4. The kernel and the combine see Hkv x hsplit head groups.
+inline int attn_hsplit(int G, bool qsa) { return G > 8 ? G / 6 : (qsa && G == 8) ? 2 : 1; }
+
 // ---------------------------------------------------------------- pools
 inline void make_pools(Model& m, int user_slots, size_t kv_tokens, int bt) {
   const Config& c = m.cfg;
@@ -3022,10 +3027,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   auto attention = [&](const AttnPlan& plan, HostBuf& trees_b, HostBuf& tiles_b, HostBuf& comb_b,
                        const Buf& desc_b, int kv_layer, const QsaSet* qsa = nullptr) {
     if (plan.tiles.empty()) return;
-    // GQA 12 (Qwen4-Exp) runs as 2 groups of 6 query heads per cached KV head
-    // (64 x 12 threads exceed the kernel's 512): the kernel and the combine see
-    // Hkv x 2 head groups.
-    const int hsplit = G > 8 ? G / 6 : 1, Gk = G / hsplit;
+    const int hsplit = attn_hsplit(G, qsa != nullptr), Gk = G / hsplit;
     AttnParams ap{c.H, c.Hkv * hsplit, qdim, kvd, ldf, bt, uint64_t(K.layer_base(kv_layer))};
     // Single-row trees (plain decode): the GQA-row MMA kernel or the GEMV-style kernel; else the 8-row MMA tiles.
     bool single = G <= 8 && !qsa;
@@ -5512,9 +5514,7 @@ inline void run_draft_q4(Model& m, PassMeta& meta, const std::vector<DraftReques
   }
   const Mtp& MT = m.mtp;
   const Layer& L = MT.layer;
-  const int hsplit = G > 8 ? G / 6 : 1, Gk = G / hsplit;
   const AttnParams ap_kv{c.H, c.Hkv, qdim, kvd, ldf, bt, uint64_t(K.layer_base(c.n_full))};
-  const AttnParams ap_at{c.H, c.Hkv * hsplit, qdim, kvd, ldf, bt, uint64_t(K.layer_base(c.n_full))};
   auto gather_rows = [&](const Buf& src, const Buf& dst, HostBuf& rows_b, const std::vector<int32_t>& rows, int width) {
     upload(rows_b, rows);
     E.pipe("gather_rows_f32");
@@ -5584,6 +5584,8 @@ inline void run_draft_q4(Model& m, PassMeta& meta, const std::vector<DraftReques
     upload(meta.m_tiles, plan.tiles);
     upload(meta.m_comb, plan.combine);
     meta.parts.ensure<float>(m, std::max<size_t>(size_t(plan.parts) * size_t(c.Hkv) * 8 * size_t(G) * 258, 1));
+    const int hsplit = attn_hsplit(G, qd.n_sparse != 0), Gk = G / hsplit;
+    const AttnParams ap_at{c.H, c.Hkv * hsplit, qdim, kvd, ldf, bt, uint64_t(K.layer_base(c.n_full))};
     E.pipe((qd.n_sparse ? "flash_attention_qsa_g" : "flash_attention_g") + std::to_string(Gk) +
            (hsplit > 1 ? "s" + std::to_string(hsplit) : ""));
     if (qd.n_sparse) qsa_bind(m, E, qd, c.n_full);

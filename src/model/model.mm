@@ -1137,7 +1137,7 @@ class MetalModel final : public NativeModel {
     list.push_back({G > 8 ? "flash_attention_g6s2" : "flash_attention_g" + std::to_string(G), 0});
     if (m.kv.i_layers)  // Qwen sparse attention
       for (const char* k : {"qsa_prep", "qsa_pool", "qsa_score_cached", "qsa_score_batch", "qsa_select", "qsa_tiles",
-                            "qsa_save", G > 8 ? "flash_attention_qsa_g6s2" : "flash_attention_qsa_g8"})
+                            "qsa_save", G > 8 ? "flash_attention_qsa_g6s2" : "flash_attention_qsa_g4s2"})
         list.push_back({k, 0});
     // The single-row decode kernels exist for groups up to 8: the GQA-row one (default) has 8 MMA rows,
     // the vector one (opt-in, ESPETERO_ATTN_VEC) would need 37 KB of threadgroup memory at G = 12.

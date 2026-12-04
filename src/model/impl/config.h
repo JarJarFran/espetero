@@ -205,7 +205,7 @@ struct Config {
                idx_ratio != 4 || idx_hd != 128 || idx_kv != 1))
       fail("unsupported Qwen4 geometry (4 residual streams, low rank a multiple of 64, MoE, n-gram 3 with conv 4, "
            "indexer blocks of 4 with one 128-wide key head)");
-    if (q4 && G != 8 && G != 12)  // flash_attention_qsa_g8 / _g6s2 (45_qsa.metal)
+    if (q4 && G != 8 && G != 12)  // flash_attention_qsa_g4s2 / _g6s2 (45_qsa.metal, forest.h attn_hsplit)
       fail("unsupported Qwen4 GQA group " + std::to_string(G) + " (8 or 12)");
     // The QSA kernels' constants (45_qsa.metal QSA_IH, QSA_TOPK = budget / ratio) and the PLE
     // GEMM, which reads a token's n-gram rows as one D-wide vector (forest.h).

@@ -36,7 +36,12 @@ struct QsaTile { int32_t tree, r0, rows, pad; };
 
 constexpr int HD = 128, IH = 4, TOPK = 512, LMAX = 4112, BT = 64;
 constexpr int IBLK = BT * (HD + HD / 4 + 8), POOL_OFF = BT * HD, POS_OFF = BT * (HD + HD / 4);
-constexpr int H = 24, HKV = 2, KVD = HKV * 256, QD = H * 256, LDF = H * 512 + 2 * KVD;
+// Attention heads: Qwen3.8-Flash-Next 24 on 2 KV heads (GQA 12, run as 2 x 6: flash_attention_qsa_g6s2),
+// Qwen4-35B-A3B 16 on 2 (GQA 8, run as 2 x 4: flash_attention_qsa_g4s2). Set by set_heads() before each set.
+int H = 24, HKV = 2, KVD = 0, QD = 0, LDF = 0;
+void set_heads(int h, int hkv) {
+  H = h, HKV = hkv, KVD = HKV * 256, QD = H * 256, LDF = H * 512 + 2 * KVD;
+}
 
 id<MTLDevice> dev;
 id<MTLCommandQueue> queue;
@@ -64,6 +69,14 @@ bool run(const char* name, MTLSize grid, MTLSize tg, bool threads, const std::ve
   if (!f) { std::printf("no kernel %s\n", name); std::exit(2); }
   id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:f error:&err];
   if (!ps) { std::printf("%s: %s\n", name, [[err localizedDescription] UTF8String]); std::exit(2); }
+  // As the engine's host (forest.h): a threadgroup above the pipeline's limit does not run at all.
+  if (tg.width * tg.height * tg.depth > [ps maxTotalThreadsPerThreadgroup]) {
+    std::printf("  %-26s threadgroup of %lu threads above the pipeline's %lu (threadgroup memory %lu B): not run\n", name,
+                (unsigned long)(tg.width * tg.height * tg.depth), (unsigned long)[ps maxTotalThreadsPerThreadgroup],
+                (unsigned long)[ps staticThreadgroupMemoryLength]);
+    ++failures;
+    return false;
+  }
   id<MTLCommandBuffer> cb = [queue commandBuffer];
   id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
   [e setComputePipelineState:ps];
@@ -279,10 +292,13 @@ void scenario(const char* title, int Pc, int Tr, int n_leaves, int leaf, uint32_
   for (size_t i = 0; i < size_t(M) * QD; ++i) P<uint16_t>(Q)[i] = f2h(nd(rng));
   for (size_t i = 0; i < size_t(M) * KVD; ++i) P<uint16_t>(Kb)[i] = f2h(nd(rng)), P<uint16_t>(Vb)[i] = f2h(nd(rng));
   for (size_t i = 0; i < size_t(M) * LDF; ++i) P<float>(G)[i] = 4.0f;  // sigmoid(4) gates
-  id<MTLBuffer> tiles_b = buf(tiles.size() * sizeof(AttnTile)), parts_b = buf(size_t(std::max(parts, 1)) * HKV * 2 * 8 * 6 * 258 * 4);
+  // The host's split (forest.h attn_hsplit with qsa): hsplit virtual KV heads of G / hsplit query heads.
+  const int grp = H / HKV, hsplit = grp > 8 ? grp / 6 : grp == 8 ? 2 : 1, Gk = grp / hsplit;
+  const std::string fa = "flash_attention_qsa_g" + std::to_string(Gk) + (hsplit > 1 ? "s" + std::to_string(hsplit) : "");
+  id<MTLBuffer> tiles_b = buf(tiles.size() * sizeof(AttnTile)), parts_b = buf(size_t(std::max(parts, 1)) * 8 * H * 258 * 4);
   std::memcpy([tiles_b contents], tiles.data(), tiles.size() * sizeof(AttnTile));
-  const AttnParams ap{H, HKV * 2, QD, KVD, LDF, BT, 0};
-  run("flash_attention_qsa_g6s2", MTLSizeMake(HKV * 2, tiles.size(), 1), MTLSizeMake(384, 1, 1), false,
+  const AttnParams ap{H, HKV * hsplit, QD, KVD, LDF, BT, 0};
+  run(fa.c_str(), MTLSizeMake(HKV * hsplit, tiles.size(), 1), MTLSizeMake(64 * Gk, 1, 1), false,
       {{0, Q}, {1, Kb}, {2, Vb}, {3, kv}, {4, blocks}, {5, desc_b}, {6, G}, {7, O}, {9, tiles_b}, {10, trees}, {11, parts_b},
        {12, tl}, {13, tc}, {14, rinfo_b}, {15, sel}},
       {{8, by(ap)}, {16, by(qp)}});
@@ -306,8 +322,8 @@ void scenario(const char* title, int Pc, int Tr, int n_leaves, int leaf, uint32_
       if ((P<uint32_t>(sel)[size_t(sr) * nbw + b / 32] >> (b % 32)) & 1u)
         for (int o = 0; o < 4; ++o) keys.push_back(4 * b + o);
     for (int i = 4 * nb; i <= s; ++i) keys.push_back(i);
-    for (int h : {0, 7, 13, 23}) {
-      const int kvh = h / 12;
+    for (int h : {0, grp - 1, H / 2 + 1, H - 1}) {
+      const int kvh = h / grp;
       std::vector<double> lg(keys.size());
       double mx = -1e30;
       for (size_t k = 0; k < keys.size(); ++k) {
@@ -369,11 +385,15 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "%s\n", [[err localizedDescription] UTF8String]);
       return 1;
     }
-    scenario("one prompt pass (parity mode 1)", 0, 3098, 0, 0, 1);
-    scenario("decode step (mode 2)", 3097, 1, 0, 0, 2);
-    scenario("1000-token pass at P = 2000 (mode 3)", 2000, 1000, 0, 0, 3);
-    scenario("verify tree: root 1 + 4 leaves of 3", 3101, 1, 4, 3, 4);
-    scenario("decode at 45K", 45000, 1, 0, 0, 5);
+    for (const auto [h, hkv] : {std::pair{24, 2}, std::pair{16, 2}}) {
+      set_heads(h, hkv);
+      std::printf("== %d query heads on %d KV heads\n", H, HKV);
+      scenario("one prompt pass (parity mode 1)", 0, 3098, 0, 0, 1);
+      scenario("decode step (mode 2)", 3097, 1, 0, 0, 2);
+      scenario("1000-token pass at P = 2000 (mode 3)", 2000, 1000, 0, 0, 3);
+      scenario("verify tree: root 1 + 4 leaves of 3", 3101, 1, 4, 3, 4);
+      scenario("decode at 45K", 45000, 1, 0, 0, 5);
+    }
     std::printf("%s (%d failures)\n", failures ? "QSA CHECK FAILED" : "QSA CHECK OK", failures);
     return failures ? 1 : 0;
   }
