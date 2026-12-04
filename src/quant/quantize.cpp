@@ -1620,6 +1620,16 @@ int cmd_quantize(int argc, char** argv) {
     }
     ::closedir(d);
   }
+  // Qwen4 keeps its tokenizer and chat template under tokenizer-compat/ (tok/load_hf.cpp reads them there).
+  if (DIR* d = ::opendir((small_from + "/tokenizer-compat").c_str())) {
+    mkdirs(out + "/tokenizer-compat");
+    while (dirent* e = ::readdir(d)) {
+      const std::string n = e->d_name;
+      if (ends_with(n, ".json") || ends_with(n, ".jinja"))
+        copy_file(small_from + "/tokenizer-compat/" + n, out + "/tokenizer-compat/" + n);
+    }
+    ::closedir(d);
+  }
   int64_t n = 0;
   for (const auto& [_, c] : counts) n += c;
   std::string mix;
