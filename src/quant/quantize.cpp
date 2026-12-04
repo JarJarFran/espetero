@@ -36,6 +36,7 @@
 #include "vq.h"
 #include "st.h"
 #include "../server/hub.h"
+#include "../util/model_family.h"
 
 namespace espetero::quant {
 
@@ -1240,7 +1241,7 @@ int cmd_quantize(int argc, char** argv) {
   const json::Value* tcp = cfg.get("text_config");
   const json::Value& tc = tcp && tcp->is_object() ? *tcp : cfg;
   const bool moe = tc.get_int("num_experts", 0) > 0;
-  const bool q4 = cfg.get_string("model_type", "").rfind("qwen4_exp", 0) == 0 || tc.get_string("model_type", "").rfind("qwen4_exp", 0) == 0;
+  const bool q4 = family::qwen4_type(cfg.get_string("model_type", "")) || family::qwen4_type(tc.get_string("model_type", ""));
   // A quantized MLX source (its matrices dequantized) only for Qwen4-Exp; an unquantized checkpoint in its own
   // names (Spark-X2.5 / X2.6: model.*) is a BF16 source like a Hugging Face directory.
   if (const auto* ms = dynamic_cast<const MlxSrc*>(&src); !q4 && ms && !ms->quant_.empty())

@@ -34,6 +34,7 @@
 #include "lora.h"
 #include "nf4.h"
 #include "tensors.h"
+#include "../../util/model_family.h"
 
 namespace espetero::native {
 
@@ -66,7 +67,7 @@ class HFSource : public WeightSource {
     const json::Value& t = tc && tc->is_object() ? *tc : cfg;
     tied_ = cfg.get_bool("tie_word_embeddings", t.get_bool("tie_word_embeddings", false));
     spark_ = cfg.get_string("model_type", "") == "spark2_5";
-    qwen4_ = cfg.get_string("model_type", "").rfind("qwen4_exp", 0) == 0 || t.get_string("model_type", "").rfind("qwen4_exp", 0) == 0;
+    qwen4_ = family::qwen4_type(cfg.get_string("model_type", "")) || family::qwen4_type(t.get_string("model_type", ""));
     static const std::regex mtp_fused(R"(^mtp\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$)");
     static const std::regex fused(R"(^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$)");
     static const std::regex single(R"(^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$)");

@@ -15,6 +15,7 @@
 
 #include "../model/api.h"
 #include "../tok/tokenizer.h"
+#include "../util/model_family.h"
 
 namespace espetero::quant {
 
@@ -169,7 +170,7 @@ class Sink : public ActivationSink {
     }
     moe_ = tc.get_int("num_experts", 0) > 0;
     nexp_ = int(tc.get_int("num_experts", 0));
-    q4_ = cfg.get_string("model_type", "").rfind("qwen4_exp", 0) == 0 || tc.get_string("model_type", "").rfind("qwen4_exp", 0) == 0;
+    q4_ = family::qwen4_type(cfg.get_string("model_type", "")) || family::qwen4_type(tc.get_string("model_type", ""));
     nl_ = L;
     tied_ = cfg.get_bool("tie_word_embeddings", tc.get_bool("tie_word_embeddings", false));
     mlp_in_.resize(size_t(L));

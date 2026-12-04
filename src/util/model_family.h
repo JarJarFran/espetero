@@ -7,7 +7,8 @@
 //   MLX config.json model_type (or text_config.model_type): the Qwen3.5
 //   family (qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, qwen3_5_mtp:
 //   Qwen3.5, Qwen3.6, Qwen3.8, their finetunes and Clef backbones),
-//   Qwen3.8-Flash-Next (qwen4_exp, qwen4_exp_text; qwen4_exp_mtp drafters),
+//   Qwen3.8-Flash-Next (qwen4_exp, qwen4_exp_text; qwen4_exp_mtp drafters) and
+//   Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text), one architecture,
 //   Gemma 4 (gemma4, gemma4_text: 31B and 26B-A4B; gemma4_unified,
 //   gemma4_unified_text: the 12B with the encoder-free vision embedder), the
 //   Qwen3-Omni thinker (qwen3_omni_moe, converted by tools/clef_convert.py: Clef-Omni)
@@ -27,8 +28,20 @@
 
 namespace espetero::family {
 
+// The Qwen4 architecture (docs/qwen4_exp.md): Qwen3.8-Flash-Next (qwen4_exp, qwen4_exp_text;
+// qwen4_exp_mtp drafters) and the Qwen4 open models (qwen4_moe, qwen4_moe_text: Qwen4-35B-A3B),
+// the same blocks at other sizes.
+inline bool qwen4_type(std::string_view t) { return t.substr(0, 9) == "qwen4_exp" || t.substr(0, 9) == "qwen4_moe"; }
+
+// A config.json (top level or text_config) of the Qwen4 architecture.
+inline bool qwen4_config(const json::Value& cfg) {
+  const json::Value* tc = cfg.get("text_config");
+  return qwen4_type(cfg.get_string("model_type", "")) ||
+         (tc && tc->is_object() && qwen4_type(tc->get_string("model_type", "")));
+}
+
 inline bool mlx_type_supported(std::string_view t) {
-  return t.substr(0, 7) == "qwen3_5" || t.substr(0, 9) == "qwen4_exp" || t == "gemma4" || t == "gemma4_text" ||
+  return t.substr(0, 7) == "qwen3_5" || qwen4_type(t) || t == "gemma4" || t == "gemma4_text" ||
          t == "gemma4_unified" || t == "gemma4_unified_text" || t == "qwen3_omni_moe" || t.substr(0, 12) == "deepseek_v41" ||
          t == "lfm2" || t == "lfm2_vl" || t == "bailing_moe_v3_vl" || t == "spark2_5" || t.substr(0, 9) == "glm5_next" ||
          t.substr(0, 13) == "inkling2_loop" || t == "videojev";

@@ -21,6 +21,7 @@
 #include <stdexcept>
 
 #include "../util/gguf_split.h"
+#include "../util/model_family.h"
 
 namespace espetero::models {
 
@@ -551,7 +552,7 @@ Geometry geometry_from_config(const json::Value& root0) {
     g.known = g.D > 0 && g.L > 0 && g.V > 0;
     return g;
   }
-  if (starts_with(mt, "qwen4_exp")) {
+  if (family::qwen4_type(mt)) {
     g.q4 = true;
     g.hc = int(tc.get_int("hc_count", 4));
     g.hc_rank = int(tc.get_int("hc_lowrank", 0));

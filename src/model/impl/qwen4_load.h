@@ -511,6 +511,7 @@ inline void load_q4_ple(Model& m, const SafetensorsSource& src, const std::strin
     return v;
   };
   const int heads = 2 * c.ngram_heads;  // bigram and trigram hash heads
+  T.width = (c.ple_dim ? c.ple_dim : c.D) / heads;  // Flash-Next 2560 / 16 = 160, Qwen4-35B-A3B 2048 / 16 = 128
   const std::vector<int64_t> mult = i64(pe + "layer_multipliers", size_t(c.ngram));
   std::copy(mult.begin(), mult.end(), T.mult);
   T.vocab = i64(pe + "ngram_heads_vocab_sizes", size_t(heads));

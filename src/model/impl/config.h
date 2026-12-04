@@ -9,6 +9,7 @@
 #pragma once
 
 #include "gguf.h"
+#include "../../util/model_family.h"
 
 namespace espetero::native {
 
@@ -40,6 +41,7 @@ struct Config {
   int hc = 1, hc_rank = 0;
   int idx_heads = 0, idx_hd = 0, idx_kv = 0, idx_ratio = 0, idx_budget = 0;
   int ple_layer = -1, ngram = 0, ngram_heads = 0, ple_conv_k = 0;
+  int ple_dim = 0;  // ple_embed_dim, the width of a token's 2 * ngram_heads n-gram rows (0: D)
   bool gate_sigmoid = false;  // DeltaNet output gate sigma(z) (else silu(z))
   float qk_eps = 1e-6f;       // DeltaNet q/k norm as the kernels apply it: x * rsqrt(mean(x^2) + qk_eps)
   // Gemma 4 (`gemma4`, `gemma4_text`; gemma.h): an attention-only
@@ -198,11 +200,21 @@ struct Config {
     if (G != 1 && G != 2 && G != 3 && G != 4 && G != 6 && G != 8 && !(q4 && G == 12))
       fail("unsupported GQA group " + std::to_string(G));
     if (q4 && (ngram_heads < 1 || ngram_heads > 64))
-      fail("unsupported qwen4_exp n-gram heads per n-gram " + std::to_string(ngram_heads) + " (1 to 64)");
+      fail("unsupported Qwen4 n-gram heads per n-gram " + std::to_string(ngram_heads) + " (1 to 64)");
     if (q4 && (hc != 4 || hc_rank % 64 || !E || ple_layer < 0 || ple_layer >= L || ngram != 3 || ple_conv_k != 4 ||
                idx_ratio != 4 || idx_hd != 128 || idx_kv != 1))
-      fail("unsupported qwen4_exp geometry (4 residual streams, low rank a multiple of 64, MoE, n-gram 3 with conv 4, "
+      fail("unsupported Qwen4 geometry (4 residual streams, low rank a multiple of 64, MoE, n-gram 3 with conv 4, "
            "indexer blocks of 4 with one 128-wide key head)");
+    if (q4 && G != 8 && G != 12)  // flash_attention_qsa_g8 / _g6s2 (45_qsa.metal)
+      fail("unsupported Qwen4 GQA group " + std::to_string(G) + " (8 or 12)");
+    // The QSA kernels' constants (45_qsa.metal QSA_IH, QSA_TOPK = budget / ratio) and the PLE
+    // GEMM, which reads a token's n-gram rows as one D-wide vector (forest.h).
+    if (q4 && (idx_heads != 4 || idx_budget != 2048))
+      fail("unsupported Qwen4 indexer (4 query heads, a budget of 2048 tokens)");
+    if (q4 && (ple_dim ? ple_dim : D) != D)
+      fail("unsupported Qwen4 n-gram width (ple_embed_dim " + std::to_string(ple_dim) + " != hidden_size)");
+    if (q4 && (D % (2 * ngram_heads) || (D / (2 * ngram_heads)) % 32))
+      fail("unsupported Qwen4 n-gram rows (hidden_size / (2 x heads_per_ngram) a multiple of 32)");
   }
 };
 
@@ -328,7 +340,7 @@ inline Config config_from_mlx(const json::Value& root0) {
   c.set_layers(int(tc.get_int("full_attention_interval", 4)), tc.get("layer_types"));
   if (const json::Value* e = tc.get("eos_token_id"); e && e->is_int()) c.eos_token_id = int(e->as_int());
   const std::string mt = tc.get_string("model_type", root.get_string("model_type", ""));
-  if (mt.rfind("qwen4_exp", 0) == 0) {
+  if (family::qwen4_type(mt)) {  // Qwen3.8-Flash-Next (qwen4_exp) or Qwen4-35B-A3B (qwen4_moe)
     c.q4 = true;
     c.hc = int(tc.get_int("hc_count", 4));
     c.hc_rank = int(tc.get_int("hc_lowrank", 0));
@@ -341,6 +353,7 @@ inline Config config_from_mlx(const json::Value& root0) {
       c.ple_layer = int((*p)[0].as_int()) - 1;  // one-indexed in the config
     c.ngram = int(tc.get_int("ngram_size", 0));
     c.ngram_heads = int(tc.get_int("heads_per_ngram", 0));
+    c.ple_dim = int(tc.get_int("ple_embed_dim", c.D));
     c.ple_conv_k = int(tc.get_int("ple_conv_kernel_size", 0));
     c.gate_sigmoid = tc.get_string("output_gate_type", "silu") == "sigmoid";
     // FLA l2norm: x / sqrt(sum(x^2) + 1e-6) = x * rsqrt(mean(x^2) + 1e-6 / Dk) / sqrt(Dk);

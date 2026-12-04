@@ -679,7 +679,13 @@ kernel void flash_attention_qsa(
   }
 }
 
+// Qwen3.8-Flash-Next: GQA 12 as 2 x 6; Qwen4-35B-A3B: GQA 8.
 template [[host_name("flash_attention_qsa_g6s2")]] kernel void flash_attention_qsa<6, 2>(
+    device const half*, device const half*, device const half*, device const half*, device const int*,
+    device const int4*, device const float*, device half*, constant AttnParams&, device const AttnTile*,
+    device const AttnTree*, device float*, device const uint*, device const uint*, device const int4*,
+    device const uint*, constant QsaParams&, uint2, uint, uint, uint);
+template [[host_name("flash_attention_qsa_g8")]] kernel void flash_attention_qsa<8, 1>(
     device const half*, device const half*, device const half*, device const half*, device const int*,
     device const int4*, device const float*, device half*, constant AttnParams&, device const AttnTile*,
     device const AttnTree*, device float*, device const uint*, device const uint*, device const int4*,
