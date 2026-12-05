@@ -10,8 +10,8 @@ n-gram embedding.
 Contents: 0 sources and conventions · 1 decoder structure · 2 hyper-connections ·
 3 Gated DeltaNet · 4 Qwen Sparse Attention · 5 n-gram embedding + PLE ·
 6 MoE · 7 MTP · 8 vision + M-RoPE · 9 memory traffic and state ·
-10 reference discrepancies and decisions · A tensor inventory ·
-B per-layer quantization.
+10 reference discrepancies and decisions · 11 Qwen4-35B-A3B (`qwen4_moe`) ·
+A tensor inventory · B per-layer quantization.
 
 ## 0. Sources, conventions, checkpoint facts
 
@@ -607,8 +607,193 @@ Per-sequence state (Espetero, fp32):
 | PLE `weight_scale` | table assumed bf16 without scale (95 GiB comment, [T]:1327-1330) | FP8 conversion multiplies; 0.7.3 cannot load the oQ4e layout as is | **multiply** (FP8 magnitudes in the stored rows) |
 | PLE EOS | text `eos_token_id` 248044 | same | 248044 only (not 248046) |
 | `split_ngram_parts` | default 512 | default 128 | layout only; the file has 128 |
-| MTP | not implemented | [MD] | trust mlx-vlm; tensors and shapes match. The one unverifiable choice is the *global* `pre_fc_norm_hidden` (the drafter comment says "the released head applies one global RMS normalization"); if acceptance is poor, try the grouped variant — drafts are verified, so output quality cannot suffer |
+| MTP | not implemented | [MD] | trust mlx-vlm; tensors and shapes match. The one unverifiable choice is the *global* `pre_fc_norm_hidden` (the drafter comment says "the released head applies one global RMS normalization"); if acceptance is poor, try the grouped variant — drafts are verified, so output quality cannot suffer (measured on Qwen4-35B-A3B: §11.7, global stays) |
 | Batched prefill | vectorized | per-row passes then merged caches ([M]:1619-1710, batch invariance) | numerics only |
+
+## 11. Qwen4-35B-A3B (`qwen4_moe`)
+
+Qwen/Qwen4-35B-A3B (revision 849378c8, Apache-2.0) is this architecture at
+other sizes. transformers' `qwen4_moe` (5.26) only subclasses the Qwen4-Exp
+classes: its config changes defaults, its MTP layer type is called
+`indexed_attention`, and it ignores `mtp.*` on load; `modeling_qwen4_exp.py`
+of 5.26 is byte-identical to main's. From 5.17 (the [T] cited above) to main
+nothing numeric changed: the QSA indexer was rewritten without loops (the same
+rule: groups of 4, mean, `k_layernorm`, RoPE at the group's first token,
+Σ relu / √128, top-512 plus a tail of up to 3), the GQA repeat moved into the
+GDN kernels, the PLE conv goes through `causal_conv1d_fn(dilation=3)`; [T]'s
+line numbers above are 5.17's. `family::qwen4_type` (src/util/model_family.h)
+takes both model types everywhere.
+
+### 11.1 Geometry (text_config; everything else as §0)
+
+| Field | Flash-Next | Qwen4-35B-A3B |
+|:--|:--|:--|
+| `hidden_size` D / W = 4·D | 2560 / 10240 | **2048 / 8192** |
+| layers | 48 (36 GDN + 12 QSA) | **40 (30 GDN + 10 QSA: 3, 7, …, 39)** |
+| attention heads / kv / dim | 24 / 2 / 256 (GQA 12) | **16** / 2 / 256 (**GQA 8**) |
+| GDN key / value heads | 16 / 48 | 16 / **32** (value head j reads key head ⌊j/2⌋) |
+| experts / top-k / width / shared | 512 / 10 / 640 / 640 | **256 / 8 / 512 / 512** |
+| `hc_lowrank` | 320 | **256** |
+| `ple_embed_dim`, n-gram row width | 2560, 160 | **2048, 128** |
+| `ngram_vocab_size_base` / `make_ngram_vocab_size_divisible_by` | 20,000,000 / 128 | **10,000,000 / 512** |
+| `max_position_embeddings` | 262,144 | **1,048,576** (rope default, no scaling) |
+| vision `out_hidden_size` | 2560 | **2048** |
+
+Parameters: trunk 35.04 B (routed experts 32.21 B), **3.32 B active per
+token**; n-gram table 20.48 B; MTP head 0.86 B; vision 0.45 B; 113.65 GB in
+BF16. GDN state 62.9 MB fp32 (30 layers); K/V + index rows 23,680 B per token
+(10 QSA layers) plus 2,368 B for the MTP layer.
+
+### 11.2 N-gram constants (§5.1 recomputed; the checkpoint's I64 buffers are equal)
+
+| h | P_h | OFF_h | h | P_h | OFF_h |
+|--:|--:|--:|--:|--:|--:|
+| 0 | 10,000,019 | 0 | 8 | 10,000,223 | 80,000,960 |
+| 1 | 10,000,079 | 10,000,019 | 9 | 10,000,229 | 90,001,183 |
+| 2 | 10,000,103 | 20,000,098 | 10 | 10,000,247 | 100,001,412 |
+| 3 | 10,000,121 | 30,000,201 | 11 | 10,000,253 | 110,001,659 |
+| 4 | 10,000,139 | 40,000,322 | 12 | 10,000,261 | 120,001,912 |
+| 5 | 10,000,141 | 50,000,461 | 13 | 10,000,271 | 130,002,173 |
+| 6 | 10,000,169 | 60,000,602 | 14 | 10,000,303 | 140,002,444 |
+| 7 | 10,000,189 | 70,000,771 | 15 | 10,000,339 | 150,002,747 |
+
+Σ P_h = 160,003,086 rows, padded to a multiple of 512: **160,003,584 = 128
+shards × 1,250,028**. The multipliers depend only on the vocabulary, n-gram
+size, layer and seed: M0..M2 as §5.1. The PLE gate divides by √2048.
+
+### 11.3 Checkpoint
+
+* Official BF16 in transformers' names (`model.language_model.*`,
+  `lm_head.weight`, `mtp.*`, `model.visual.*`): fused experts
+  `mlp.experts.gate_up_proj` [256, 1024, 2048] (gate first) and `down_proj`
+  [256, 2048, 512] without `.weight`; conv1d [C, 1, 4]; the n-gram table
+  `layers.1.ple.ple_embedding.ngram_embedding.shard_<k>.weight` BF16
+  [1250028, 128] with **no `weight_scale`** (§5.3's multiplication is
+  Flash-Next's FP8 storage); I64 `layer_multipliers`,
+  `ngram_heads_vocab_sizes`, `ngram_heads_offsets`. No other dtype.
+* Engine route: `espetero quantize` reads it (HFSource, norms kept
+  zero-centred, the MTP head kept, the vision tower left out) and writes the
+  MLX names of Appendix A; the loader runs that output. No direct BF16 load.
+* Tokenizer: the top level holds Qwen's tiktoken tokenizer (remote code); a
+  conventional one sits in `tokenizer-compat/` (tokenizer.json,
+  tokenizer_config.json, chat_template.jinja), which the loader, the hub and
+  quantize use. Same BPE vocabulary and merges as Qwen3.5; no NFC normalizer;
+  `<think>`, `</think>`, `<tool_call>`, `<tool_response>` are special. With the
+  request's text read as plain text, the prompt ids equal those of Qwen's own
+  tokenizer (tests/qwen4_tok_check.cpp: the model card's example, 36 ids).
+* Chat template: reasoning efforts xhigh, high, low, off (medium and an
+  effort beside `enable_thinking=false` are refused); requests' efforts are
+  mapped to a level the template takes (`tmpl::effort_level`).
+
+### 11.4 Kernels
+
+QSA with GQA 8 runs as 2 groups of 4 query heads per KV head
+(`flash_attention_qsa_g4s2`; a g8 pipeline would need 512 threads per
+threadgroup, the M1 Max admits 448 for this kernel); `attn_hsplit(G, qsa)`
+picks the split in the forest pass and the MTP draft loop. Dense attention
+keeps `flash_attention_g8`. tools/qsa_check.mm checks 24/2 and 16/2.
+
+### 11.5 Parity (fp32 reference: tools/qwen4_mlx_ref.py)
+
+`tools/qwen4_mlx_ref.py` transcribes transformers main in MLX with fp32
+activations, layer-streamed from the BF16 shards (n-gram rows by pread);
+`--selftest` matches transformers 5.26's own Qwen4MoeForCausalLM in fp32 on a
+tiny random checkpoint to 1.5e-5 (QSA past the budget included).
+`--fake-q8` runs it on the weights of `quantize --fmt "*=affine:8:64"
+--ple-bits 8`. On the 35B-A3B, Espetero on that q8 against `--fake-q8`: last
+logits mean |Δ| 0.13-0.18, argmax equal (a short prompt, and 2,439 tokens with
+sparse QSA rows); layers 0-1 within 0.02 %, the PLE vectors equal. The 8-bit
+weights alone move the logits by 0.20-0.30 (BF16 reference against
+`--fake-q8`), so parity of a quantized file is checked against `--fake-q8`,
+not the BF16 reference. Plain decoding differs from itself by up to 2.5-5.6
+logits between one pass and a pass per token (top-8 routing flips on summation
+order), which bounds every row-count comparison; `parity_test --mtp-state`
+judges the drafting loop against the same trees without MTP state (exact).
+
+### 11.6 Quantization (LaneQuant presets)
+
+KLD against the fp32 reference on the BF16 checkpoint (§11.5), Espetero's
+final hidden states scored with each file's own LM head: 64 windows of 4,096
+tokens (wikitext-2, Espetero's code, prose, other code), the first 64 of each
+skipped, 258,048 tokens. Sizes are quantize's (10⁹ bytes); "without the table"
+is what the loader keeps in memory, since the n-gram table is read through an
+mmap of the file (`qwen4_load.h`; `ESPETERO_NGRAM_PRELOAD=1` reads it in
+whole). `--ple-bits 8` writes the table as MLX affine 8/32 (23.04 GB), the
+default 4 as 4/32 (12.80 GB): disk, not memory.
+
+| File | Built with | On disk | Without the table | KLD | median | p99 | top-1 |
+|:--|:--|--:|--:|--:|--:|--:|--:|
+| eq6h-ple8 | `--preset eq6h --ple-bits 8` | 53.22 | 30.18 | **0.0136** | 0.0020 | 0.172 | 96.2 % |
+| eq5dh-ple8 | `--preset eq5dh --ple-bits 8` | 50.47 | 27.43 | **0.0170** | 0.0026 | 0.217 | 95.8 % |
+| eq4dhb-ple8 | `--preset eq4dhb --ple-bits 8` | 46.54 | 23.50 | **0.0267** | 0.0042 | 0.352 | 94.7 % |
+| eq4dhb | `--preset eq4dhb` (table 4-bit) | 36.30 | 23.50 | 0.0298 | 0.0047 | 0.393 | 94.5 % |
+| eq3dhb-ple8 | `--preset eq3dhb --ple-bits 8` | 42.82 | 19.78 | **0.0546** | 0.0087 | 0.741 | 92.6 % |
+| q8 | `--fmt "*=affine:8:64" --ple-bits 8` (routers 8-bit) | 61.18 | 38.14 | 0.0158 | 0.0025 | 0.195 | 95.9 % |
+| q5m-ple8 | EQ5 experts, `down_proj` EQ6, every non-expert matrix BF16 | 52.17 | 29.13 | 0.0166 | 0.0026 | 0.210 | 95.8 % |
+| q4m-ple8 | eq4dhb, every non-expert matrix BF16 | 48.38 | 25.34 | 0.0261 | 0.0041 | 0.340 | 94.8 % |
+
+All EQ files share one calibration (`eq4dhb.calib.safetensors`, quantize's
+default text). What the table says:
+
+* **The routed experts' width sets the KLD.** Every non-expert matrix in BF16
+  costs ~1.8 GB and buys 2-3 % (q5m against eq5dh, q4m against eq4dhb); the
+  same matrices in BF16 over q8 buy 22 % only because q8's experts are 8-bit.
+* **Routers stay BF16.** Under `--fmt` rules quantize gives `mlp.gate` and
+  `mlp.shared_expert_gate` the model's predicate (MLX 8-bit) unless a rule
+  names them; the presets name them BF16. q8 with BF16 routers: 0.0158 →
+  0.0151; with routers and every non-expert matrix BF16: 0.0100. BF16
+  routers and calibrated GPTQ experts put eq6h below q8 (not separated
+  further).
+* **The engine adds almost nothing.** The fp32 reference run on q8's own
+  weights (`--fake-q8`) scores 0.01575 against the BF16 reference; Espetero
+  on q8 0.01578; Espetero against `--fake-q8` 0.0069. The errors do not add:
+  most of the KLD is the 8-bit weights, measured at the same tokens.
+* **The model is sensitive.** Top-8 of 256 routing flips on small
+  perturbations, so KLD grows about linearly with weight error
+  (Qwen3.6-35B-A3B's eq6h: 0.0038; this one's: 0.0136).
+* **`--ple-bits 8` costs 10.2 GB of disk and no memory** for 10 % less KLD at
+  4 bits (0.0298 → 0.0267); every recommended file uses it.
+
+Ladder, by the memory the weights take (plus KV and runtime): eq6h-ple8
+(30.2 GB), eq5dh-ple8 (27.4 GB), eq4dhb-ple8 (23.5 GB, the default),
+eq3dhb-ple8 (19.8 GB, KLD doubles). At equal KLD the EQ presets are ~1.8 GB
+smaller than q5m / q4m.
+
+### 11.7 MTP drafts: `pre_fc_norm_hidden`
+
+The MTP layer normalizes the hidden states it reads with `pre_fc_norm_hidden`
+(§7). mlx-vlm's drafter, and the engine, take one RMS over all W = 4·D
+values; transformers 5.26 (`MtpLayerHC`) takes one per stream of D values.
+Drafts are verified, so outputs never depend on it; acceptance does.
+
+* **Teacher-forced (fp32 reference, 2,172 tokens of prose and code):** per
+  stream predicts token i + 2 better, mean log p +0.0246 (95 %
+  +0.0113..+0.0366).
+* **In the engine (q8, 16 chat prompts: prose, code, Spanish, JSON, SQL,
+  4 with thinking; greedy, 3 drafts per pass without adaptive back-off,
+  M4 Max).** Acceptance per depth is the fraction of drafts reached at that
+  depth that were accepted (± one standard error):
+
+| Norm (tokens per reply) | Accepted per pass | Depth 0 | Depth 1 | Depth 2 |
+|:--|--:|--:|--:|--:|
+| global (320) | 1.268 | 0.769 | 0.491 | 0.325 |
+| per stream (320) | 1.273 | 0.811 | 0.454 | 0.263 |
+| global (512) | **1.346** | 0.794 ± 0.008 | 0.517 ± 0.011 | 0.346 ± 0.014 |
+| per stream (512) | 1.293 | 0.812 ± 0.007 | 0.466 ± 0.010 | 0.271 ± 0.013 |
+| hybrid (512) | 1.331 | 0.810 ± 0.007 | 0.492 ± 0.010 | 0.310 ± 0.014 |
+
+The first draft reads the trunk's hidden states and is better per stream,
+as the reference says. The later drafts read the MTP layer's own output and
+are better with the global norm. The
+hybrid (per stream on the trunk's hidden states, global on the layer's own)
+keeps the first gain but still loses later: the second draft's input is
+the first step's output, which the per-stream norm changed. Over three
+drafts the global norm accepts the most (per prompt, per stream is ahead on
+3 of 16, hybrid on 6 of 16; their paired median differences are −0.081 and
+−0.013 tokens per pass). The default stays global for every model;
+`ESPETERO_MTP_HNORM=streams|hybrid` runs the others for measurements.
+`parity_test --mtp-state` passes under each (the drafting loop leaves the
+decoder within plain decoding's noise floor).
 
 ## Appendix A. Tensor inventory (oQ4e names; logical shapes `[out, in]`)
 
