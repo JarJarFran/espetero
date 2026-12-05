@@ -2021,12 +2021,14 @@ inline void q4_norm_rows(Model& m, Enc& E, const Buf& X, const Buf& w, const Buf
 
 // The Qwen4-Exp MTP layer's input streams (docs/qwen4_exp.md 7) for R rows:
 // U_s = fc_emb . norm_e(emb) + fc_hid . norm_h(H)_s with norm_h one RMS over all
-// W values (Flash-Next, mlx-vlm's drafter) or one per stream of D values
-// (Qwen4-35B-A3B, transformers 5.26: Config::mtp_hnorm_streams). `own`: H is the
-// MTP layer's own output (draft steps after the first) rather than the trunk's.
-// ESPETERO_MTP_HNORM overrides: global, streams, or hybrid (per stream on the
-// trunk's hidden states, global on the layer's own). emb [R][D] fp32, hin [R][W]
-// fp32 -> streams [R][W] fp32.
+// W values (mlx-vlm's drafter; every model by default). transformers 5.26
+// (MtpLayerHC) norms each stream of D values: on Qwen4-35B-A3B that drafts the
+// first token better but the chain worse, fewer tokens accepted per pass at 3
+// drafts (docs/qwen4_exp.md 11.7). ESPETERO_MTP_HNORM=streams, or hybrid (per
+// stream on the trunk's hidden states, global on the layer's own), runs those
+// for measurements. `own`: H is the MTP layer's own output (draft steps after
+// the first) rather than the trunk's. emb [R][D] fp32, hin [R][W] fp32 ->
+// streams [R][W] fp32.
 // Scratch: e16 [R][D] fp16, h16 [R][W] fp16, eproj [R][D] fp32, ones [R][hc] (1.0).
 inline void q4_mtp_streams(Model& m, Enc& E, const Buf& emb, const Buf& hin, const Buf& streams, const Buf& e16,
                            const Buf& h16, const Buf& eproj, const Buf& ones, int R, bool own = false) {
@@ -2039,7 +2041,7 @@ inline void q4_mtp_streams(Model& m, Enc& E, const Buf& emb, const Buf& hin, con
     const std::string s(v);
     return s == "global" ? 0 : s == "streams" ? 1 : s == "hybrid" ? 2 : -1;
   }();
-  const int mode = env_hnorm >= 0 ? env_hnorm : c.mtp_hnorm_streams ? 1 : 0;
+  const int mode = env_hnorm >= 0 ? env_hnorm : 0;
   if (mode == 1 || (mode == 2 && !own)) {  // one RMS per stream: grid (hc, R), D wide each
     E.pipe("q4_stream_norm");
     E.set(0, hin);

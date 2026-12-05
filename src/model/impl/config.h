@@ -43,10 +43,6 @@ struct Config {
   int ple_layer = -1, ngram = 0, ngram_heads = 0, ple_conv_k = 0;
   int ple_dim = 0;  // ple_embed_dim, the width of a token's 2 * ngram_heads n-gram rows (0: D)
   bool gate_sigmoid = false;  // DeltaNet output gate sigma(z) (else silu(z))
-  // The MTP head's pre_fc_norm_hidden: one RMS norm per residual stream (transformers 5.26 MtpLayerHC;
-  // Qwen4-35B-A3B's head predicts better with it, docs/qwen4_exp.md 11.6) or one over all hc * D values
-  // (mlx-vlm's drafter, kept for Flash-Next). ESPETERO_MTP_HNORM=streams|global overrides (forest.h).
-  bool mtp_hnorm_streams = false;
   float qk_eps = 1e-6f;       // DeltaNet q/k norm as the kernels apply it: x * rsqrt(mean(x^2) + qk_eps)
   // Gemma 4 (`gemma4`, `gemma4_text`; gemma.h): an attention-only
   // decoder. Sliding-window layers (swa[i]: head dim HD, Hkv heads, the last
@@ -358,7 +354,6 @@ inline Config config_from_mlx(const json::Value& root0) {
     c.ngram = int(tc.get_int("ngram_size", 0));
     c.ngram_heads = int(tc.get_int("heads_per_ngram", 0));
     c.ple_dim = int(tc.get_int("ple_embed_dim", c.D));
-    c.mtp_hnorm_streams = mt.rfind("qwen4_moe", 0) == 0;
     c.ple_conv_k = int(tc.get_int("ple_conv_kernel_size", 0));
     c.gate_sigmoid = tc.get_string("output_gate_type", "silu") == "sigmoid";
     // FLA l2norm: x / sqrt(sum(x^2) + 1e-6) = x * rsqrt(mean(x^2) + 1e-6 / Dk) / sqrt(Dk);
