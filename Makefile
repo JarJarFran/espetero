@@ -160,6 +160,10 @@ $(BUILD)/reply_test: tests/reply_test.cpp $(BUILD)/obj/engine/reply.o $(BUILD)/o
 $(BUILD)/plain_ids_check: tests/plain_ids_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
 
+# Qwen4-35B-A3B prompt ids against its model card's (not part of `make test`): build/qwen4_tok_check MODEL_DIR
+$(BUILD)/qwen4_tok_check: tests/qwen4_tok_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
+
 $(BUILD)/gemma_test: tests/gemma_test.cpp $(BUILD)/obj/engine/gemma_tools.o $(BUILD)/obj/engine/hidden_head.o $(BUILD)/obj/engine/pplx.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
