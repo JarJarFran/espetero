@@ -2021,14 +2021,37 @@ inline void q4_norm_rows(Model& m, Enc& E, const Buf& X, const Buf& w, const Buf
 
 // The Qwen4-Exp MTP layer's input streams (docs/qwen4_exp.md 7) for R rows:
 // U_s = fc_emb . norm_e(emb) + fc_hid . norm_h(H)_s with norm_h one RMS over all
-// W values. emb [R][D] fp32, hin [R][W] fp32 -> streams [R][W] fp32.
+// W values (Flash-Next, mlx-vlm's drafter) or one per stream of D values
+// (Qwen4-35B-A3B, transformers 5.26: Config::mtp_hnorm_streams; ESPETERO_MTP_HNORM
+// streams|global overrides). emb [R][D] fp32, hin [R][W] fp32 -> streams [R][W] fp32.
 // Scratch: e16 [R][D] fp16, h16 [R][W] fp16, eproj [R][D] fp32, ones [R][hc] (1.0).
 inline void q4_mtp_streams(Model& m, Enc& E, const Buf& emb, const Buf& hin, const Buf& streams, const Buf& e16,
                            const Buf& h16, const Buf& eproj, const Buf& ones, int R) {
   const Config& c = m.cfg;
   const Mtp& MT = m.mtp;
   q4_norm_rows(m, E, emb, MT.enorm, e16, c.D, R);
-  q4_norm_rows(m, E, hin, MT.hnorm, h16, c.W(), R);
+  static const int env_hnorm = [] {
+    const char* v = std::getenv("ESPETERO_MTP_HNORM");
+    return !v ? -1 : std::string(v) == "streams" ? 1 : std::string(v) == "global" ? 0 : -1;
+  }();
+  if (env_hnorm < 0 ? c.mtp_hnorm_streams : env_hnorm == 1) {  // one RMS per stream: grid (hc, R), D wide each
+    E.pipe("q4_stream_norm");
+    E.set(0, hin);
+    E.set(1, MT.hnorm);
+    E.set(2, h16);
+    E.bytes(3, c.D);
+    E.bytes(4, c.eps);
+    E.bytes(5, c.W());
+    E.bytes(6, c.W());
+    E.set(7, h16);
+    const int o32 = 0;
+    E.bytes(8, o32);
+    E.rd(hin);
+    E.wr(h16);
+    E.groups(MTLSizeMake(size_t(c.hc), size_t(R), 1), MTLSizeMake(256, 1, 1));
+  } else {
+    q4_norm_rows(m, E, hin, MT.hnorm, h16, c.W(), R);
+  }
   gemm(E, m.tune, MT.fc_emb, e16.b, e16.off, c.D, eproj.b, eproj.off, c.D, R, 0);
   gemm(E, m.tune, MT.fc_hid, h16.b, h16.off, c.D, streams.b, streams.off, c.D, R * c.hc, 0);  // [R * hc] rows of D
   q4_hc_inject(m, E, streams, eproj, ones, R);
