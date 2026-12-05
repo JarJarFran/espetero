@@ -319,5 +319,17 @@
   "origin": "zai-org/GLM-5.3-Flash",
   "license": "mit",
   "synthetic": false
+ },
+ {
+  "name": "Qwen__Qwen4-35B-A3B",
+  "file": "Qwen__Qwen4-35B-A3B.jinja",
+  "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+  "special_tokens": {
+   "eos_token": "<|im_end|>",
+   "pad_token": "<|endoftext|>"
+  },
+  "origin": "Qwen/Qwen4-35B-A3B (tokenizer-compat/chat_template.jinja, CRLF read as LF)",
+  "license": "apache-2.0",
+  "synthetic": false
  }
 ]

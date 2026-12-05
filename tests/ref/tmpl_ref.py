@@ -194,6 +194,7 @@ PUBLIC_TEMPLATES = {
     "830005085ddd94cec605b6e21b885b28ffad6e3f82ee6a212c523533e8f04f01": ("HuggingFaceTB__SmolVLM2-500M-Video-Instruct", "HuggingFaceTB/SmolVLM2-500M-Video-Instruct", "apache-2.0"),
     "705345721970da40e6aa56db548a46ecd1d8d94a5418808fa180ac19ee77a9ba": ("XHToken__Spark-X2.5-4B-6bit", "XHToken/Spark-X2.5-4B (6-bit MLX conversion)", "apache-2.0"),
     "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4": ("zai-org__GLM-5.3-Flash", "zai-org/GLM-5.3-Flash", "mit"),
+    "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f": ("Qwen__Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B (tokenizer-compat/chat_template.jinja, CRLF read as LF)", "apache-2.0"),
 }
 SYNTHETIC_ORIGINS = {
     "synthetic__mistral_style": ("synthetic, after mistralai/Mistral-7B-Instruct-v0.3", "apache-2.0"),
@@ -435,6 +436,9 @@ def scenarios():
     add("kw_reasoning_effort_low", [u("Hi")], None, {"reasoning_effort": "low"})
     add("kw_reasoning_effort_medium", [u("Hi")], None, {"reasoning_effort": "medium"})
     add("kw_reasoning_effort_bad", [u("Hi")], None, {"reasoning_effort": "extreme"})
+    add("kw_reasoning_effort_xhigh", [u("Hi")], None, {"reasoning_effort": "xhigh"})
+    add("kw_reasoning_effort_high", [u("Hi")], None, {"reasoning_effort": "high"})
+    add("kw_reasoning_effort_off", [u("Hi")], None, {"reasoning_effort": "off"})
     add("kw_preserve_thinking", [u("a"), a("b", reasoning_content="r1"), u("c"), a("d", reasoning_content="r2")],
         None, {"preserve_thinking": True})
     add("kw_preserve_thinking_false", [u("a"), a("b", reasoning_content="r1"), u("c")], None,
