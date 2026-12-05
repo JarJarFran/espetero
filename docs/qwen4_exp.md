@@ -795,6 +795,29 @@ drafts the global norm accepts the most (per prompt, per stream is ahead on
 `parity_test --mtp-state` passes under each (the drafting loop leaves the
 decoder within plain decoding's noise floor).
 
+### 11.8 Speed (M4 Max, 128 GB; commit 0a07fe0)
+
+`bench_native` (random tokens, greedy, plain decoding) and `espetero batch`
+on the 16 prompts of §11.7 with the served defaults (adaptive MTP drafts),
+one sequence at a time. Loads read the vault's HDD: 190-220 s cold, 12-15 s
+warm.
+
+| File | Prefill 2K (tok/s) | Prompt 32K | Decode 1 seq. (tok/s) | after 32K | 4 / 16 / 64 seq. (tok/s) | Served, MTP (tok/s) | Draft acceptance | Peak |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| q8 | 1,917 | 21.4 s | 86 | 77 | 209 / 293 / 602 | 111.6 | 0.438 | 47.8 GB |
+| eq6h-ple8 | 1,887 | 21.6 s | 88 | 79 | 210 / 283 / 627 | 115.5 | 0.446 | 40.6 GB |
+| eq5dh-ple8 | 1,888 | 21.6 s | 90 | 80 | 222 / 289 / 642 | 117.6 | 0.443 | 37.6 GB |
+| eq4dhb-ple8 | 1,873 | 21.7 s | 93 | 82 | 216 / 293 / 632 | 118.8 | 0.452 | 34.6 GB |
+| eq3dhb-ple8 | 1,853 | 22.0 s | 93 | 83 | 215 / 291 / 625 | 117.7 | 0.449 | 30.6 GB |
+
+"Served" is all generated tokens over all decode time; "Peak" is the
+whole job's (the n-gram table's pages included). Decode hardly depends on the
+width: a one-sequence step takes 10.7-11.6 ms with 695 dispatches. Its 3.3 B
+active weights are ~2.2 GB at eq4dhb's widths (~4 ms at 546 GB/s), and q8's
+~1.4 GB more cost only 0.8 ms: launches and latency bound the step more than
+weight reads do. An MTP
+draft of 3 tokens costs 2.4 ms and a verify pass of 1 + 3 rows 16-17 ms.
+
 ## Appendix A. Tensor inventory (oQ4e names; logical shapes `[out, in]`)
 
 Quantized matrices have `.weight` (U32 codes), `.scales`, `.biases` (BF16).
