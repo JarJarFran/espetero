@@ -351,6 +351,17 @@ def round_bf16(x):
     return x.astype(mx.bfloat16).astype(mx.float32)
 
 
+def fake_quant(w, gs, bits=8):
+    """w (fp32 holding bf16 values, or bf16 bits as uint16) -> fp32: MLX's affine quantization of the bf16 tensor
+    along its last axis in groups of gs (bf16 scales and biases, as `espetero quantize` writes them, which equals
+    mx.quantize up to one-step ties), dequantized in fp32. Groups lie within rows, so a slice of rows quantizes as
+    in the whole tensor."""
+    wb = w.view(mx.bfloat16) if w.dtype == mx.uint16 else w.astype(mx.bfloat16)
+    shape = wb.shape
+    q, sc, bi = mx.quantize(wb.reshape(-1, shape[-1]), group_size=gs, bits=bits)
+    return mx.dequantize(q, sc.astype(mx.float32), bi.astype(mx.float32), group_size=gs, bits=bits).reshape(shape)
+
+
 def _gdn_step(S, q, k, v, dec, beta):
     """transformers' torch_recurrent_gated_delta_rule step. S [B, H, Dk, Dv]; q, k [B, H, Dk]; v [B, H, Dv];
     dec = exp(g), beta [B, H]."""
@@ -377,8 +388,9 @@ def shift_right_ignore_eos(th, s, eos):
 
 
 class Model:
-    def __init__(self, d, gdn_every=64, prefetch=True, qsa_bf16=False, mtp_norm="grouped"):
+    def __init__(self, d, gdn_every=64, prefetch=True, qsa_bf16=False, mtp_norm="grouped", fake_q8=False):
         self.d, self.sh = d, Shards(d)
+        self.fq = fake_q8
         root = json.load(open(os.path.join(d, "config.json")))
         if root.get("model_type") not in (None, "qwen4_moe", "qwen4_exp", "qwen4_moe_text", "qwen4_exp_text"):
             log(f"warning: model_type {root.get('model_type')}")
@@ -439,6 +451,17 @@ class Model:
 
     def rb(self, x):
         return round_bf16(x) if self.qsa_bf16 else x
+
+    # ---- --fake-q8: the weights as Espetero's q8 holds them (`quantize --fmt "*=affine:8:64" --ple-bits 8`):
+    # every matrix (2-D weight, the fused experts, embeddings, lm_head) affine 8-bit in groups of 64 along the input
+    # axis, the n-gram table in groups of 32; norms, conv1d, A_log and dt_bias stay BF16.
+    def wq(self, w):
+        """fp32 matrix -> itself, or its q8 value with --fake-q8 (2-D only; vectors and conv kernels stay)."""
+        return fake_quant(w, 64) if self.fq and w.ndim == 2 else w
+
+    def wx(self, bits):
+        """an expert's bf16 bits -> fp32 (already fp32 with --fake-q8: upload() quantized the stack)."""
+        return bits if bits.dtype == mx.float32 else bf16_to_f32_mx(bits)
 
     # ---- n-gram rows (host)
     def ngram_rows(self, ids, l):
@@ -525,13 +548,17 @@ class Model:
     def upload(self, small, big):
         W = {}
         for k in list(small):
-            W[k] = mx.array(to_f32(*small.pop(k)))
+            W[k] = self.wq(mx.array(to_f32(*small.pop(k))))
         mx.eval(list(W.values()))
         for k in ("mlp.experts.gate_up_proj", "mlp.experts.down_proj"):
             W[k] = mx.array(big.pop(k))  # bf16 bits on the device; one expert widened at a time
+            if self.fq:
+                W[k] = fake_quant(W[k], 64)  # the whole stack in fp32 (3.2 GB a layer)
             mx.eval(W[k])
         if "ngram_rows" in big:
             W["ngram_rows"] = mx.array(bf16_to_f32_np(big.pop("ngram_rows")))
+            if self.fq:
+                W["ngram_rows"] = fake_quant(W["ngram_rows"], 32)
             mx.eval(W["ngram_rows"])
         return W
 
@@ -760,9 +787,9 @@ class Model:
                 continue
             rows, we = rows_all[off:off + cnt], w_all[off:off + cnt]
             off += cnt
-            gu = x2[rows] @ bf16_to_f32_mx(Wgu[e]).T
+            gu = x2[rows] @ self.wx(Wgu[e]).T
             hmid = silu(gu[:, :c.I]) * gu[:, c.I:]
-            Y = Y.at[rows].add((hmid @ bf16_to_f32_mx(Wdn[e]).T) * we[:, None])
+            Y = Y.at[rows].add((hmid @ self.wx(Wdn[e]).T) * we[:, None])
             done += 1
             if done % 32 == 0:
                 mx.eval(Y)
@@ -805,6 +832,8 @@ class Model:
 
     # ---- the layer-major forward
     def embed_rows(self, ids, emb):
+        if self.fq:
+            return np.array(fake_quant(mx.array(emb[np.asarray(ids)]), 64))
         return bf16_to_f32_np(emb[np.asarray(ids)])
 
     def run(self, ids, cs, nl, batch, dump=None):
@@ -873,7 +902,7 @@ class Model:
 
     def mixer_weights(self, prefix):
         names = [k for k in self.sh.loc if k.startswith(prefix + "hyper_connection_mixer.")]
-        return {k[len(prefix):]: mx.array(self.sh.f32(k)) for k in names}
+        return {k[len(prefix):]: self.wq(mx.array(self.sh.f32(k))) for k in names}
 
     def final(self, h, Wm=None):
         """The mixer (use_combine=False): [.., 4 D] -> [.., D], the LM head's input."""
@@ -881,7 +910,7 @@ class Model:
         return self.hc(h, Wm, "hyper_connection_mixer.", combine=False)
 
     def head(self):
-        return bf16_to_f32_mx(mx.array(self.sh.u16(self.head_name)))
+        return self.wq(bf16_to_f32_mx(mx.array(self.sh.u16(self.head_name))))
 
     # ---- MTP head (transformers 5.26 MtpLayerHC; mlx-vlm's Qwen4ExpMTPDraftModel with --mtp-norm global)
     def mtp(self, Hlast, ids_next, cs, head):
@@ -897,14 +926,14 @@ class Model:
         Wm = self.mixer_weights(p)
         T = Hlast.shape[1]
         e = mx.array(self.embed_rows(ids_next, self.sh.u16(self.pre + "embed_tokens.weight")))
-        E = (rms(e, c.eps) * (1.0 + mx.array(self.sh.f32(p + "pre_fc_norm_embedding.weight")))) @ mx.array(self.sh.f32(p + "fc_embedding.weight")).T
+        E = (rms(e, c.eps) * (1.0 + mx.array(self.sh.f32(p + "pre_fc_norm_embedding.weight")))) @ self.wq(mx.array(self.sh.f32(p + "fc_embedding.weight"))).T
         w1 = 1.0 + mx.array(self.sh.f32(p + "pre_fc_norm_hidden.weight"))
         h2 = Hlast.reshape(T, c.W)
         if self.mtp_norm == "grouped":  # transformers MtpLayerHC.hnorm: group_size = hidden_size
             Hn = rms_grouped(h2, w1, c.S, c.D, c.eps)
         else:  # mlx-vlm: one RMS over all streams
             Hn = rms(h2, c.eps) * w1
-        U = Hn.reshape(T, c.S, c.D) @ mx.array(self.sh.f32(p + "fc_hidden.weight")).T + E[:, None, :]
+        U = Hn.reshape(T, c.S, c.D) @ self.wq(mx.array(self.sh.f32(p + "fc_hidden.weight"))).T + E[:, None, :]
         hm, _, _, _, _ = self.layer(U.reshape(1, T, c.W), W, True, cs)
         x = self.final(hm, Wm)[0]
         logits = x @ head.T
@@ -984,7 +1013,8 @@ def write_ref_json(path, model, label, ids, last):
 
 
 def validate(a):
-    m = Model(a.model, gdn_every=a.gdn_every, prefetch=not a.no_prefetch, qsa_bf16=a.qsa_bf16, mtp_norm=a.mtp_norm)
+    m = Model(a.model, gdn_every=a.gdn_every, prefetch=not a.no_prefetch, qsa_bf16=a.qsa_bf16, mtp_norm=a.mtp_norm,
+              fake_q8=a.fake_q8)
     c = m.c
     os.makedirs(a.out, exist_ok=True)
     if a.text is not None:
@@ -1045,11 +1075,12 @@ def validate(a):
                "qsa": {"budget": c.budget, "ratio": c.ratio, "blocks": c.topb, "first_sparse_row": c.t_sparse,
                        "sparse_rows": sparse_rows, "sel_layers": dump.sel_layers, "ties": "lowest block index",
                        "threshold_tie_rows": {str(l): v for l, v in dump.ties.items()},
-                       "indexer_bf16_rounding": a.qsa_bf16},
+                       "indexer_bf16_rounding": a.qsa_bf16, "fake_q8": a.fake_q8},
                "ngram": {str(l): {"rows": pl["rows"], "width": pl["width"], "multipliers": pl["mult"],
                                   "buffers_match": pl["buffers_checked"]} for l, pl in m.ple.items()},
                "logits": a.logits if nl == c.L else None, "pos3": a.pos3, "text": a.text,
-               "engine": "qwen4_mlx_ref (MLX fp32 activations, BF16 weights widened exactly)",
+               "engine": "qwen4_mlx_ref (MLX fp32 activations, " + ("q8 weights: --fake-q8)" if a.fake_q8 else
+                                                                     "BF16 weights widened exactly)"),
                "device": str(mx.default_device()), "seconds": round(time.time() - t0, 1), **info, **tool_info()},
               open(os.path.join(a.out, "case.json"), "w"), indent=1)
     log(f"[qwen4ref] done in {time.time() - t0:.0f} s: {a.out}")
@@ -1097,7 +1128,7 @@ def kld_ref(a):
     from numpy.lib.format import open_memmap
     vault_guard(a.save_ref)
     t0 = time.time()
-    m = Model(a.model, gdn_every=a.gdn_every, prefetch=not a.no_prefetch, qsa_bf16=a.qsa_bf16)
+    m = Model(a.model, gdn_every=a.gdn_every, prefetch=not a.no_prefetch, qsa_bf16=a.qsa_bf16, fake_q8=a.fake_q8)
     c = m.c
     tok = Tokenizer.from_file(tokenizer_path(a.model, a.tokenizer))
     ev, info = windows_from(tok, a.data, a.ctx, a.windows)
@@ -1125,7 +1156,7 @@ def kld_ref(a):
     nll = open_memmap(os.path.join(d, "nll.npy"), "w+", np.float32, (n, T))
     hw = mx.array(m.sh.u16(m.head_name))
     mx.save_safetensors(os.path.join(d, "lm_head.safetensors"), {"weight": hw.view(mx.bfloat16)})
-    head = bf16_to_f32_mx(hw)
+    head = m.wq(bf16_to_f32_mx(hw))
     Wm = m.mixer_weights(m.pre)
     mx.eval(head)
     del hw
@@ -1692,6 +1723,9 @@ def build_parser():
     ap.add_argument("--layers", type=int, default=0, help="stop after N layers (default: all)")
     ap.add_argument("--qsa-bf16", action="store_true", help="round the indexer's projections, normed / roped queries, "
                     "pooled means and keys to bf16 where Espetero's qsa kernels do (default: fp32 throughout)")
+    ap.add_argument("--fake-q8", action="store_true", help="quantize every matrix as Espetero's q8 does (affine 8-bit, "
+                    "groups of 64; the n-gram table in groups of 32) and compute with the dequantized fp32 values: "
+                    "the reference for telling engine error from quantization error")
     ap.add_argument("--gdn-every", type=int, default=64, help="GDN recurrence: evaluate every N steps")
     ap.add_argument("--no-prefetch", action="store_true", help="do not read the next layer while this one runs")
     ap.add_argument("--cpu", action="store_true", help="run on the CPU (debugging)")
