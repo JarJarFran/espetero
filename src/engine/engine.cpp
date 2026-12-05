@@ -568,6 +568,11 @@ void Engine::calibrate_drafts() {
   for (size_t i = 0; i < ctx.size(); ++i) ctx[i] = int32_t(1000 + 37 * i);
   int32_t arg = 0;
   const int base = model_->slot_alloc(), work = model_->slot_alloc();
+  if (base < 0 || work < 0) {  // --slots 2 beside the pinned decision header: no load-time costs (as with streamed experts)
+    if (work >= 0) model_->slot_free(work);
+    if (base >= 0) model_->slot_free(base);
+    return;
+  }
   {
     TreeSpec t;
     t.root = ctx.data();
