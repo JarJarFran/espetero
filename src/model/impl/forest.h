@@ -2022,19 +2022,25 @@ inline void q4_norm_rows(Model& m, Enc& E, const Buf& X, const Buf& w, const Buf
 // The Qwen4-Exp MTP layer's input streams (docs/qwen4_exp.md 7) for R rows:
 // U_s = fc_emb . norm_e(emb) + fc_hid . norm_h(H)_s with norm_h one RMS over all
 // W values (Flash-Next, mlx-vlm's drafter) or one per stream of D values
-// (Qwen4-35B-A3B, transformers 5.26: Config::mtp_hnorm_streams; ESPETERO_MTP_HNORM
-// streams|global overrides). emb [R][D] fp32, hin [R][W] fp32 -> streams [R][W] fp32.
+// (Qwen4-35B-A3B, transformers 5.26: Config::mtp_hnorm_streams). `own`: H is the
+// MTP layer's own output (draft steps after the first) rather than the trunk's.
+// ESPETERO_MTP_HNORM overrides: global, streams, or hybrid (per stream on the
+// trunk's hidden states, global on the layer's own). emb [R][D] fp32, hin [R][W]
+// fp32 -> streams [R][W] fp32.
 // Scratch: e16 [R][D] fp16, h16 [R][W] fp16, eproj [R][D] fp32, ones [R][hc] (1.0).
 inline void q4_mtp_streams(Model& m, Enc& E, const Buf& emb, const Buf& hin, const Buf& streams, const Buf& e16,
-                           const Buf& h16, const Buf& eproj, const Buf& ones, int R) {
+                           const Buf& h16, const Buf& eproj, const Buf& ones, int R, bool own = false) {
   const Config& c = m.cfg;
   const Mtp& MT = m.mtp;
   q4_norm_rows(m, E, emb, MT.enorm, e16, c.D, R);
   static const int env_hnorm = [] {
     const char* v = std::getenv("ESPETERO_MTP_HNORM");
-    return !v ? -1 : std::string(v) == "streams" ? 1 : std::string(v) == "global" ? 0 : -1;
+    if (!v) return -1;
+    const std::string s(v);
+    return s == "global" ? 0 : s == "streams" ? 1 : s == "hybrid" ? 2 : -1;
   }();
-  if (env_hnorm < 0 ? c.mtp_hnorm_streams : env_hnorm == 1) {  // one RMS per stream: grid (hc, R), D wide each
+  const int mode = env_hnorm >= 0 ? env_hnorm : c.mtp_hnorm_streams ? 1 : 0;
+  if (mode == 1 || (mode == 2 && !own)) {  // one RMS per stream: grid (hc, R), D wide each
     E.pipe("q4_stream_norm");
     E.set(0, hin);
     E.set(1, MT.hnorm);
@@ -5551,7 +5557,8 @@ inline void run_draft_q4(Model& m, PassMeta& meta, const std::vector<DraftReques
   };
   // The MTP layer over R rows (tokens at tok_b + tok_off, positions at pos_off,
   // hidden streams in m_hin): output streams in m_x.
-  auto layer = [&](int R, const Buf& tok_b, size_t tok_off, size_t pos_off, AttnPlan& plan, const std::vector<KVSaveRec>& saves) {
+  auto layer = [&](int R, const Buf& tok_b, size_t tok_off, size_t pos_off, AttnPlan& plan, const std::vector<KVSaveRec>& saves,
+                   bool own) {
     static const char* names[3] = {"embed_q4", "embed_q8", "embed_f16"};
     const Embed& T = m.embed;
     E.pipe(names[T.kind]);
@@ -5568,7 +5575,7 @@ inline void run_draft_q4(Model& m, PassMeta& meta, const std::vector<DraftReques
     E.wr(meta.m_emb.buf, meta.m_emb.bytes);
     E.threads(MTLSizeMake(size_t(c.D / 8), size_t(R), 1), MTLSizeMake(size_t(std::min(c.D / 8, 256)), 1, 1));
     q4_mtp_streams(m, E, meta.m_emb.buf, meta.m_hin.buf, meta.m_x.buf, Buf(s.xn), meta.m_hn.buf, Buf(m.q4s.y),
-                   meta.m_logits.buf, R);
+                   meta.m_logits.buf, R, own);
     q4_hc_read(m, E, L.hca, true, meta.m_x.buf, R, Buf(s.xn));
     gemm_runs(E, m.tune, L.in_proj, s.xn, 0, c.D, s.proj, 0, ldf, R, 0);
     E.pipe("attn_prep");
@@ -5759,7 +5766,7 @@ inline void run_draft_q4(Model& m, PassMeta& meta, const std::vector<DraftReques
         saves.push_back({r0[size_t(i)] + j, sl.blocks[size_t(p / bt)], p % bt, 0});
       }
     }
-    layer(rows0, meta.m_tok.buf, 0, 0, plan, saves);
+    layer(rows0, meta.m_tok.buf, 0, 0, plan, saves, false);
     std::vector<int32_t> lastrows;
     for (int i = 0; i < nq; ++i) lastrows.push_back(r0[size_t(i)] + reqs[size_t(i)].n_tokens - 1);
     head_step(lastrows, 0);
@@ -5776,7 +5783,7 @@ inline void run_draft_q4(Model& m, PassMeta& meta, const std::vector<DraftReques
       saves.push_back({i, sl.blocks[size_t(Pk / bt)], Pk % bt, 0});
     }
     layer(nq, meta.m_arg.buf, sizeof(int32_t) * size_t(k - 1) * size_t(nq),
-          sizeof(int32_t) * 4 * (size_t(Rmax) + size_t(k - 1) * size_t(nq)), plan, saves);
+          sizeof(int32_t) * 4 * (size_t(Rmax) + size_t(k - 1) * size_t(nq)), plan, saves, true);
     std::vector<int32_t> rows(static_cast<size_t>(nq));
     for (int i = 0; i < nq; ++i) rows[size_t(i)] = i;
     head_step(rows, k);
