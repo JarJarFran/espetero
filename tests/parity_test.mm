@@ -198,18 +198,24 @@ static double mtp_state_check(NativeModel& nm, int slot_on, int slot_off, std::m
 // leaves and MTP state, greedy acceptance, accepted tokens re-fed as the next
 // root), slot B decodes the same roots without MTP state or leaves. The
 // logits of every root readout must agree up to summation order.
-static double mtp_loop_check(NativeModel& nm, int slot_a, int slot_b, std::mt19937& rng, int V, int* accepted_out) {
+// With slot_c >= 0, slot C runs A's very trees (the same root and draft leaves,
+// so the same rows and summation order) without MTP state, and the check is A
+// against C: what the MTP state does to the decoder, exactly. A against B is
+// then plain decoding's noise floor for these row counts (*plain_out; Qwen4's
+// top-k routing turns summation order into logit flips of several units).
+static double mtp_loop_check(NativeModel& nm, int slot_a, int slot_b, std::mt19937& rng, int V, int* accepted_out,
+                             int slot_c = -1, double* plain_out = nullptr) {
   const int Vn = nm.info().vocab;
   std::vector<int32_t> prompt(59);
   for (auto& t : prompt) t = int32_t(rng() % uint32_t(V));
   std::vector<float> la(static_cast<size_t>(Vn));
-  double worst = 0;
+  double worst = 0, worst_c = 0;
   int accepted = 0;
-  // prefill both
+  // prefill A, B (and C)
   int32_t next = -1;
-  for (int k = 0; k < 2; ++k) {
+  for (int k = 0; k < (slot_c >= 0 ? 3 : 2); ++k) {
     TreeSpec t;
-    t.save = k == 0 ? slot_a : slot_b;
+    t.save = k == 0 ? slot_a : k == 1 ? slot_b : slot_c;
     t.root = prompt.data();
     t.root_len = int(prompt.size());
     t.score_root = true;
@@ -265,6 +271,17 @@ static double mtp_loop_check(NativeModel& nm, int slot_a, int slot_b, std::mt199
     nm.run({b});
     lg = nm.logits(0, 0);
     for (int v = 0; v < Vn; ++v) worst = std::max(worst, double(std::fabs(lg[v] - la[size_t(v)])));
+    if (slot_c >= 0) {  // C: A's tree, no MTP state
+      int32_t arg_c[4];
+      TreeSpec c = a;
+      c.parent = slot_c;
+      c.save = slot_c;
+      c.mtp = false;
+      c.out_argmax = arg_c;
+      nm.run({c});
+      lg = nm.logits(0, 3);
+      for (int v = 0; v < Vn; ++v) worst_c = std::max(worst_c, double(std::fabs(lg[v] - la[size_t(v)])));
+    }
     // greedy acceptance on A's readouts (leaf i after draft i, the root last)
     std::vector<int32_t> out;
     int32_t tok = arg_a[3];
@@ -278,7 +295,9 @@ static double mtp_loop_check(NativeModel& nm, int slot_a, int slot_b, std::mt199
     pending = out;
   }
   if (accepted_out) *accepted_out = accepted;
-  return worst;
+  if (slot_c < 0) return worst;
+  if (plain_out) *plain_out = worst;
+  return worst_c;
 }
 
 // Verify-commit: slot A runs the engine's commit loop (k MTP drafts
@@ -600,7 +619,7 @@ int main(int argc, char** argv) {
   if (argc > 2 && std::string(argv[2]) == "--mtp-state") {
     // A model with an MTP head (e.g. a GGUF with its nextn block); no reference engine needed.
     LoadOptions o;
-    o.slots = 10;
+    o.slots = 11;
     o.max_ctx = 4096;
     o.kv_gb = 2.0;
     auto nm = NativeModel::load(argv[1], o);
@@ -611,9 +630,12 @@ int main(int argc, char** argv) {
     std::mt19937 rng(99);
     const int a = nm->slot_alloc(), b = nm->slot_alloc();
     report("MTP state leaves the decoder unchanged", mtp_state_check(*nm, a, b, rng, std::min(nm->info().vocab, 150000)), 0.02);
-    const int c = nm->slot_alloc(), d = nm->slot_alloc();
+    const int c = nm->slot_alloc(), d = nm->slot_alloc(), c2 = nm->slot_alloc();
     int acc = 0;
-    report("MTP drafting loop leaves the decoder unchanged", mtp_loop_check(*nm, c, d, rng, std::min(nm->info().vocab, 150000), &acc), 0.02);
+    double plain = 0;
+    report("MTP drafting loop leaves the decoder unchanged",
+           mtp_loop_check(*nm, c, d, rng, std::min(nm->info().vocab, 150000), &acc, c2, &plain), 0.02);
+    std::printf("   (the same trees without MTP state; against plain one-row decoding: worst %.4f, the noise floor)\n", plain);
     std::printf("   drafts accepted: %d of 180\n", acc);
     if (nm->info().commit) {
       const int e = nm->slot_alloc(), f = nm->slot_alloc(), g = nm->slot_alloc(), h = nm->slot_alloc();
