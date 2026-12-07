@@ -83,6 +83,8 @@ struct Stats {
   int nexp = 0;
   const float* Hshared = nullptr;  // [C][C] the router input's (stacked experts' gate/up)
   const float* Hpacked = nullptr;  // [C (C + 1) / 2] E[x x^T]'s upper triangle by rows, when H is not stored whole
+  const float* cnt = nullptr;      // [E] routed rows per expert (calibration "N:"), when captured
+  int cnt_rows = 0;
   int C = 0;
 };
 

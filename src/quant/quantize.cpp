@@ -723,6 +723,7 @@ const Stats* slice_stats(const Stats* st, int E, const std::vector<int>* keep, S
                          std::vector<float>& x) {
   if (!st || !keep) return st;
   tmp = *st;
+  tmp.cnt = nullptr, tmp.cnt_rows = 0;  // (the counts only steer +gptq's shrinkage)
   const size_t C = size_t(st->C);
   if (st->diag && st->diag_rows == E) {
     d.resize(keep->size() * C);

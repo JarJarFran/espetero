@@ -17,7 +17,9 @@
 #include <arm_neon.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <string>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -1020,6 +1022,107 @@ std::vector<uint32_t> pack_codes(const uint8_t* q, int64_t R, int C, int bits) {
   return out;
 }
 
+// ---------------------------------------------------------------- per-expert GPTQ
+
+namespace {
+
+// GPTQ factors of the experts of a stack (+gptq on stacked experts), columns in the encoder's order:
+//   own     the expert's E[x x^T] (calibration "X:", inputs up to --expert-hessian-max: down_proj),
+//           its off-diagonal shrunk by a = (C / 8) / (n + C / 8) for an expert that saw n routed rows
+//           (the sample E[x x^T] of n < C rows is singular; C / 8 was the best of C / 16 .. C on
+//           tests/expert_gptq_test.cpp, n 64-4096; without counts a = 0); a never-routed expert gets its
+//           imatrix diagonal, or the identity
+//   shared  the router input's Hs scaled per expert, H_e = S_e Hs S_e with S_e = sqrt(imatrix_e / diag Hs)
+//           (gate/up, wider than --expert-hessian-max): U_e = U_s S_e^-1 from one factorization per
+//           matrix, as EQV's LDLQ (vq.cpp)
+// imp: diag H_e over its mean, + 1e-3 (the imatrix path's floor).
+class ExpertGptq {
+ public:
+  ExpertGptq(const Stats* st, int E, int C, const std::vector<int>& perm) : st_(st), E_(E), C_(C), perm_(perm) {
+    own_ = st && st->Hexp && st->nexp == E && st->C == C;
+    shared_ = !own_ && st && st->Hshared && st->diag && st->diag_rows == E;
+    if (shared_) {
+      std::vector<float> Hp(static_cast<size_t>(C) * C);
+      for (int i = 0; i < C; ++i)
+        for (int j = 0; j < C; ++j) Hp[size_t(i) * C + j] = st->Hshared[size_t(perm[size_t(i)]) * C + perm[size_t(j)]];
+      Us_ = hinv_upper(Hp.data(), C, dead_);
+      hd_.resize(size_t(C));
+      for (int i = 0; i < C; ++i) hd_[size_t(i)] = Hp[size_t(i) * C + i];
+    }
+  }
+  bool ok() const { return own_ || shared_; }
+  const char* kind() const { return own_ ? "own" : "shared"; }
+
+  void factor(int e, std::vector<float>& U, std::vector<uint8_t>& dead, std::vector<float>& imp) const {
+    const int C = C_;
+    imp.assign(size_t(C), 0.0f);
+    if (own_) {
+      const float* X = st_->Hexp + size_t(e) * C * C;
+      std::vector<float> Hp(static_cast<size_t>(C) * C, 0.0f);
+      double tr = 0;
+      for (int i = 0; i < C; ++i) tr += X[size_t(perm_[size_t(i)]) * C + perm_[size_t(i)]];
+      if (!(tr > 0)) {
+        const float* d = st_->diag && st_->diag_rows == E_ ? st_->diag + size_t(e) * C : nullptr;
+        double dm = 0;
+        for (int i = 0; i < C; ++i) dm += d ? std::max(d[perm_[size_t(i)]], 0.0f) : 0.0f;
+        for (int i = 0; i < C; ++i) Hp[size_t(i) * C + i] = dm > 0 ? std::max(d[perm_[size_t(i)]], 0.0f) : 1.0f;
+      } else {
+        const double n = st_->cnt && st_->cnt_rows == E_ ? std::max(double(st_->cnt[e]), 0.0) : -1.0;
+        const float keep = n < 0 ? 1.0f : float(n / (n + C / 8.0));
+        for (int i = 0; i < C; ++i)
+          for (int j = 0; j < C; ++j) {
+            const float v = X[size_t(perm_[size_t(i)]) * C + perm_[size_t(j)]];
+            Hp[size_t(i) * C + j] = i == j ? v : keep * v;
+          }
+      }
+      U = hinv_upper(Hp.data(), C, dead);
+      double m = 0;
+      for (int i = 0; i < C; ++i) m += Hp[size_t(i) * C + i];
+      m /= C;
+      for (int i = 0; i < C; ++i) imp[size_t(i)] = (m > 0 ? float(Hp[size_t(i) * C + i] / m) : 1.0f) + 1e-3f;
+      return;
+    }
+    const float* d = st_->diag + size_t(e) * C;
+    std::vector<float> s(static_cast<size_t>(C));
+    double sum = 0;
+    for (int i = 0; i < C; ++i) {
+      const double hd = std::max(double(hd_[size_t(i)]), 1e-30);
+      s[size_t(i)] = float(std::sqrt(std::max(double(d[perm_[size_t(i)]]), 0.0) / hd));
+      sum += s[size_t(i)];
+    }
+    if (!(sum > 0)) std::fill(s.begin(), s.end(), 1.0f), sum = C;
+    const float lo = float(1e-3 * sum / C);
+    for (float& x : s) x = std::max(x, lo);
+    U.resize(size_t(C) * C);
+    for (int j = 0; j < C; ++j)
+      for (int k = 0; k < C; ++k) U[size_t(j) * C + k] = Us_[size_t(j) * C + k] / s[size_t(k)];
+    dead = dead_;
+    double m = 0;
+    for (int i = 0; i < C; ++i) m += imp[size_t(i)] = s[size_t(i)] * s[size_t(i)] * hd_[size_t(i)];
+    m /= C;
+    for (int i = 0; i < C; ++i) imp[size_t(i)] = (m > 0 ? float(imp[size_t(i)] / m) : 1.0f) + 1e-3f;
+  }
+
+ private:
+  const Stats* st_;
+  int E_, C_;
+  const std::vector<int>& perm_;
+  bool own_ = false, shared_ = false;
+  std::vector<float> Us_, hd_;
+  std::vector<uint8_t> dead_;
+};
+
+std::atomic<int> g_expert_gptq_notes{0};
+
+void expert_gptq_note(const char* what, int C, int E, const ExpertGptq* eg) {
+  if (g_expert_gptq_notes.fetch_add(1) < 4)
+    std::fprintf(stderr, "\n[quantize] %s + gptq on %d stacked experts (%d inputs): %s\n", what, E, C,
+                 eg && eg->ok() ? (std::string("per-expert GPTQ, ") + eg->kind() + " E[x x^T]").c_str()
+                                : "no per-expert or router-input E[x x^T]: encoded with +imat");
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------- EQ / EQC
 
 EqOut encode_eq(const float* W, int64_t R, int C, int nexp, const Fmt& f, const Stats* st) {
@@ -1095,6 +1198,55 @@ EqOut encode_eq(const float* W, int64_t R, int C, int nexp, const Fmt& f, const 
     } else {
       eqc_fit(Xp.data(), R, C, imp_row, [&](int64_t r) { return int(r / rows); }, ng, 8, cb, qp.data(), out.d.data(),
               out.sc.data(), L);
+    }
+    if (f.enc == Fmt::GPTQ && nexp > 0 && ng == nexp && !std::getenv("EQC_NO_GPTQ")) {
+      // GPTQ per expert with the expert's fitted codebook (ExpertGptq's factors; the scale searches weigh
+      // inputs by the imatrix importances above, as the dense path below)
+      const ExpertGptq eg(st, nexp, C, perm);
+      expert_gptq_note("EQC", C, nexp, &eg);
+      if (eg.ok()) {
+        std::vector<float> U, eimp, Wr(static_cast<size_t>(O) * C), s2(static_cast<size_t>(O) * 16), mids(size_t(L - 1));
+        std::vector<uint8_t> dead;
+        for (int e = 0; e < nexp; ++e) {
+          eg.factor(e, U, dead, eimp);
+          const int64_t r0 = int64_t(e) * O;
+          const float* cbe = cb.data() + size_t(e) * L;
+          for (int j = 0; j < L - 1; ++j) mids[size_t(j)] = (cbe[j + 1] + cbe[j]) / 2;
+          const float* wimp = imp_row(r0);
+          for_row_blocks(O, 64, [&](int64_t a, int64_t b) {
+            for (int64_t r = a; r < b; ++r)
+              for (int i = 0; i < C; ++i) Wr[size_t(r) * C + i] = dead[size_t(i)] ? 0.0f : Xp[size_t(r0 + r) * C + i];
+          });
+          gptq(
+              Wr.data(), O, C, U.data(), kSuper,
+              [&](int64_t r, int i, const float* w) {
+                const int nt = super_width(C, i / kSuper) / 16;
+                float s[16];
+                if (L > 16)
+                  for (int t = 0; t < nt; ++t) s[t] = cb_scale(w + 16 * t, wimp + i + 16 * t, cbe, mids.data(), L);
+                else
+                  for (int t = 0; t < nt; t += 4) cb_scale4(w + 16 * t, wimp + i + 16 * t, cbe, mids.data(), L, s + t);
+                float amax = 0;
+                for (int t = 0; t < nt; ++t) amax = std::max(amax, std::fabs(s[t]));
+                const float d = f16_round(amax / 127.0f);
+                const float dv = d > 0 ? d : 1.0f;
+                for (int t = 0; t < nt; ++t) {
+                  const float sc = std::clamp(rint_even(s[t] / dv), -127.0f, 127.0f);
+                  float v = f16_round(sc * d);
+                  if (v == 0) v = 1e-8f;
+                  s2[size_t(r) * 16 + t] = v;
+                  out.sc[size_t(r0 + r) * (C / 16) + i / 16 + t] = int8_t(sc);
+                }
+                out.d[size_t(r0 + r) * size_t(nsup) + i / kSuper] = f16_bits(d);
+              },
+              [&](int64_t r, int i, int k, float w) {
+                const float sk = s2[size_t(r) * 16 + k / 16];
+                const int q = cb_nearest(w / sk, mids.data(), L);
+                qp[size_t(r0 + r) * C + i + k] = uint8_t(q);
+                return sk * cbe[size_t(q)];
+              });
+        }
+      }
     }
     if (f.enc == Fmt::GPTQ && nexp == 0 && ng == 1 && st && st->H && !std::getenv("EQC_NO_GPTQ")) {
       // GPTQ with the fitted codebook (dense matrices): at each super-block the 16 sub-block scales are
@@ -1180,11 +1332,46 @@ EqOut encode_eq(const float* W, int64_t R, int C, int nexp, const Fmt& f, const 
   }
 
   const int nmax = 1 << (f.bits - 1);
-  // GPTQ: dense matrices with a full Hessian; stacked experts are refused
-  // (the reference's EQ path cannot store them either); without a Hessian the
-  // imatrix search, without statistics the plain one.
+  // GPTQ: dense matrices with a full Hessian; stacked experts per expert (ExpertGptq) when the capture
+  // has their E[x x^T] or the router input's; without a Hessian the imatrix search, without statistics
+  // the plain one.
   Fmt fe = f;
-  if (fe.enc == Fmt::GPTQ && nexp) fail("EQ + gptq on stacked experts is not supported (use +imat)");
+  if (fe.enc == Fmt::GPTQ && nexp) {
+    const ExpertGptq eg(st, nexp, C, perm);
+    expert_gptq_note("EQ", C, nexp, &eg);
+    if (!eg.ok()) {
+      fe.enc = Fmt::IMAT;
+    } else {
+      const bool both = g_opts.sign;
+      std::vector<float> U, imp, Wr(static_cast<size_t>(O) * C), s2(static_cast<size_t>(O) * 16);
+      std::vector<uint8_t> dead;
+      for (int e = 0; e < nexp; ++e) {
+        eg.factor(e, U, dead, imp);
+        const int64_t r0 = int64_t(e) * O;
+        for_row_blocks(O, 64, [&](int64_t a, int64_t b) {
+          for (int64_t r = a; r < b; ++r)
+            for (int i = 0; i < C; ++i)
+              Wr[size_t(r) * C + i] = dead[size_t(i)] ? 0.0f : W[size_t(r0 + r) * C + perm[size_t(i)]];
+        });
+        gptq(
+            Wr.data(), O, C, U.data(), kSuper,
+            [&](int64_t r, int i, const float* w) {
+              const int nt = super_width(C, i / kSuper) / 16;
+              float s[16];
+              for (int t = 0; t < nt; ++t) s[t] = sym_search_opt(w + 16 * t, imp.data() + i + 16 * t, f.bits, false, both);
+              two_level(s, out.d[size_t(r0 + r) * size_t(nsup) + i / kSuper], &out.sc[size_t(r0 + r) * (C / 16) + i / 16],
+                        &s2[size_t(r) * 16], nt);
+            },
+            [&](int64_t r, int i, int k, float w) {
+              const float s = s2[size_t(r) * 16 + k / 16];
+              const float q = eq_code(w, s, f.bits);
+              out.q[size_t(r0 + r) * C + perm[size_t(i + k)]] = uint8_t(int(q) + nmax);
+              return q * s;
+            });
+      }
+      return out;
+    }
+  }
   if (fe.enc == Fmt::GPTQ && !(st && st->H)) fe.enc = Fmt::IMAT;
   if (fe.enc == Fmt::IMAT && !(st && (st->H || st->diag))) fe.enc = Fmt::MSE;
 

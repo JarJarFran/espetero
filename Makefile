@@ -182,6 +182,10 @@ $(BUILD)/gguf_iq_test: tests/gguf_iq_test.mm $(BUILD)/json.o
 $(BUILD)/quant_lora_test: tests/quant_lora_test.cpp $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# per-expert GPTQ (+gptq on stacked experts) against +imat on a synthetic stack of experts (CPU only, ~1 s)
+$(BUILD)/expert_gptq_test: tests/expert_gptq_test.cpp src/quant/encode.cpp src/quant/encode.h
+	$(CXX) $(CXXFLAGS) -I src tests/expert_gptq_test.cpp src/quant/encode.cpp $(FRAMEWORKS) -framework Accelerate -o $@
+
 # bitsandbytes NF4 matrices against numpy (python3 tests/ref/bnb_nf4_ref.py DIR; CPU only)
 $(BUILD)/bnb_nf4_test: tests/bnb_nf4_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
@@ -314,7 +318,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
       $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test $(BUILD)/quant_lora_test $(BUILD)/lora_mlx_test \
-      $(BUILD)/pass_cost_test
+      $(BUILD)/pass_cost_test $(BUILD)/expert_gptq_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -341,6 +345,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
 	rm -rf $(BUILD)/calib_mix && mkdir -p $(BUILD)/calib_mix && $(BUILD)/calib_mix_test $(BUILD)/calib_mix && \
 	  python3 tests/ref/calib_mix_check.py $(BUILD)/calib_mix
 	$(BUILD)/quant_lora_test
+	$(BUILD)/expert_gptq_test
 	$(BUILD)/lora_mlx_test
 	$(BUILD)/pass_cost_test
 

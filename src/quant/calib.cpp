@@ -37,7 +37,13 @@ CalibFile::CalibFile(const std::string& paths) {
     }
     for (const auto& [k, e] : f.entries()) {
       if (k.size() < 3 || k[1] != ':') continue;
-      if (k[0] == 'N') continue;  // per-expert routing counts (not an input statistic)
+      if (k[0] == 'N') {  // per-expert routing counts (not an input statistic): +gptq's shrinkage of an expert's E[x x^T]
+        if (e.dtype == "F32" && e.shape.size() == 1) {
+          Stats& s = stats_[k.substr(2)];
+          s.cnt = reinterpret_cast<const float*>(e.data), s.cnt_rows = int(e.shape[0]);
+        }
+        continue;
+      }
       if (e.dtype != "F32") fail(path + ": " + k + " is not float32");
       if (auto [it, fresh] = owner.emplace(k, path); !fresh) fail(path + ": " + k + " also in " + it->second);
       const std::string mod = k.substr(2);
