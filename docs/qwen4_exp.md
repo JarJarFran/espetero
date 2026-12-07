@@ -757,7 +757,9 @@ default text). What the table says:
 Ladder, by the memory the weights take (plus KV and runtime): eq6h-ple8
 (30.2 GB), eq5dh-ple8 (27.4 GB), eq4dhb-ple8 (23.5 GB, the default),
 eq3dhb-ple8 (19.8 GB, KLD doubles). At equal KLD the EQ presets are ~1.8 GB
-smaller than q5m / q4m.
+smaller than q5m / q4m. (These are the first encodes; the presets now encode
+the routed experts with per-expert GPTQ, 5-7 % less KLD at the same sizes:
+§11.9.)
 
 ### 11.7 MTP drafts: `pre_fc_norm_hidden`
 
@@ -817,6 +819,67 @@ active weights are ~2.2 GB at eq4dhb's widths (~4 ms at 546 GB/s), and q8's
 ~1.4 GB more cost only 0.8 ms: launches and latency bound the step more than
 weight reads do. An MTP
 draft of 3 tokens costs 2.4 ms and a verify pass of 1 + 3 rows 16-17 ms.
+
+### 11.9 LaneQuant v2: lower KLD at the same size (commit b50214c + presets)
+
+Asked: less KLD from the same files, not smaller ones. Three levers were
+measured, all with the c64 set of §11.6 (fp32 BF16 reference, 258,048
+tokens), each against the file it changes:
+
+| Lever | Change | KLD | R (95 %) |
+|:--|:--|--:|:--|
+| Calibration | eq4dhb on 262,144 tokens of a code / prose / chat mix (no text of the KLD set) instead of calibration_v5's 112,640 | 0.02669 vs 0.02673 | 1.001 [0.991, 1.011]: none |
+| Per-expert GPTQ | eq4dhb's routed experts `+gptq` instead of `+imat` | 0.02599 vs 0.02673 | 1.029 [1.016, 1.041] |
+| Block swap | then down_proj EQ5 in layers 24-31 and EQ4cb in 32-39 (eq4dhb: the opposite) | 0.02533 vs 0.02599 | 1.026 [1.017, 1.036] |
+
+**Per-expert GPTQ.** The encoders refused `+gptq` on stacked experts, so
+every preset encoded them with the imatrix search (a per-input weight, no
+error feedback). `ExpertGptq` (encode.cpp) gives each expert its own GPTQ
+factor: down_proj from the expert's own E[x x^T] (the capture's `X:`
+tensors, inputs up to `--expert-hessian-max` 1024), its off-diagonal shrunk
+by (C/8) / (n + C/8) for an expert that saw n routed rows; gate/up (2048
+inputs) from the router input's E[x x^T] scaled per expert, H_e = S_e Hs S_e
+with S_e = sqrt(imatrix_e / diag Hs), whose factor is U_s S_e^-1 (one
+Cholesky per matrix, as EQV's LDLQ). On a synthetic stack
+(`tests/expert_gptq_test.cpp`, in `make test`) it cuts each expert's error
+under its true input covariance to 0.12-0.68 of `+imat`; on this model the
+gain is smaller because the 16-input sub-scales already follow the weights
+closely. Encode time +0-9 %.
+
+**Block swap.** q8's 8-bit experts laid over eq4dhb-ple8 one 8-layer block
+at a time (symlink views, nothing re-encoded) give each block's share of
+the KLD:
+
+| Layers | gate/up | down |
+|:--|--:|--:|
+| 0-7 | 0.00070 (EQ5) | 0.00065 (EQ5) |
+| 8-15 | 0.00183 (EQ4cb) | 0.00046 (EQ5) |
+| 16-23 | 0.00176 (EQ4cb) | 0.00133 (EQ4cb) |
+| 24-31 | 0.00231 (EQ4cb) | 0.00184 (EQ4cb) |
+| 32-39 | 0.00141 (EQ4cb, 36-39 EQ5) | 0.00027 (EQ5) |
+
+Every routed expert at 8 bits: 0.01199, so the experts carry ~0.015 of
+eq4dhb's 0.0267. Taking an EQ4cb → EQ5 step as two thirds of a block's
+share, the only same-size move that pays is down_proj's EQ5 from layers
+32-39 to 24-31: predicted -0.0007, measured -0.00066. eq4dhb's other moves,
+fitted on Qwen3.6-35B-A3B, are already right for this model.
+
+**Presets.** For `qwen4_moe` checkpoints `quantize --preset` now encodes the
+routed experts with per-expert GPTQ, and eq4dhb takes the swap
+(`model_preset` in quantize.cpp; `--print-rules --model DIR` shows the
+result). Other models keep their rules. Same formats, so the same sizes and
+kernels:
+
+| File | Weights in memory | KLD before | KLD now | R (95 %) |
+|:--|--:|--:|--:|:--|
+| eq6h-ple8 | 30.2 GB | 0.01363 | 0.01349 | 1.010 [0.996, 1.025] |
+| eq5dh-ple8 | 27.4 GB | 0.01701 | 0.01615 | 1.053 [1.038, 1.069] |
+| eq4dhb-ple8 | 23.5 GB | 0.02673 | 0.02533 | 1.055 |
+| eq3dhb-ple8 | 19.8 GB | 0.05463 | 0.05094 | 1.073 [1.060, 1.086] |
+
+The gain is on prose and Wikipedia text (5-10 %); code moves less. Below
+this, the KLD at a given size is bound by the bits: the engine's own
+numerics do not add to it (§11.6), and a larger calibration buys nothing.
 
 ## Appendix A. Tensor inventory (oQ4e names; logical shapes `[out, in]`)
 

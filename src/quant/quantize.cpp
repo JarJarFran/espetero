@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <regex>
@@ -301,6 +302,38 @@ bool known_preset(const std::string& p) {
     return true;
   const std::string b = p.substr(0, p.size() - 1);
   return ends_with(p, "c") && b.find('4') != std::string::npos && std::find(kPresets.begin(), kPresets.end(), b) != kPresets.end();
+}
+
+bool qwen4_moe_model(const std::string& dir) {
+  if (dir.empty() || !std::filesystem::exists(dir + "/config.json")) return false;
+  const json::Value c = json::parse(native::read_file(dir + "/config.json"));
+  const json::Value* t = c.get("text_config");
+  auto is = [](const std::string& m) { return m.rfind("qwen4_moe", 0) == 0; };
+  return is(c.get_string("model_type", "")) || (t && t->is_object() && is(t->get_string("model_type", "")));
+}
+
+// A preset's rules for the model in `dir` ("": none). Qwen4-35B-A3B (qwen4_moe): the routed experts take
+// per-expert GPTQ (+gptq for +imat; encode.cpp ExpertGptq), and eq4dhb moves down_proj's EQ5 from layers
+// 32-39 to 24-31 (a block probe on this model: q8 experts laid over eq4dhb one 8-layer block at a time).
+// KLD against the fp32 BF16 reference, same sizes: eq4dhb-ple8 0.02673 -> 0.02533, eq3dhb-ple8 0.05463 ->
+// 0.05094 (docs/qwen4_exp.md 11.9). Other models: as preset() / dense_preset() (not measured there).
+std::string model_preset(const std::string& name, const std::string& dir, int layers) {
+  if (is_dense_preset(name)) return dense_preset(name, layers);
+  std::string r = preset(name);
+  if (name.rfind("fnx", 0) == 0 || !qwen4_moe_model(dir)) return r;
+  std::vector<std::string> v = split(r, ';');
+  for (std::string& x : v)
+    if (x.find("switch_mlp") != std::string::npos && x.find("=eql:") != std::string::npos && ends_with(x, "+imat"))
+      x = x.substr(0, x.size() - 5) + "+gptq";
+  if (name == "eq4dhb") {
+    size_t nrout = 0;
+    for (const std::string& x : v) nrout += ends_with(x, "=bf16") ? 1 : 0;
+    std::vector<std::string> mine;
+    for (int l = 24; l < 40; ++l)
+      mine.push_back("*layers." + std::to_string(l) + ".mlp.switch_mlp.down_proj=" + (l < 32 ? "eql:5:16+gptq" : "eql:4:16:cb+gptq"));
+    v.insert(v.begin() + long(nrout), mine.begin(), mine.end());
+  }
+  return join(v, ";");
 }
 
 struct Rule {
@@ -1116,11 +1149,14 @@ int cmd_quantize(int argc, char** argv) {
   if (a.has("print-rules")) {  // a preset's rules (or --fmt's), one per line
     const std::string p = a.get("preset", "eq4");
     if (!a.has("fmt") && !known_preset(p)) fail("unknown preset " + p);
-    if (!a.has("fmt") && is_dense_preset(p)) {  // the layer count from --model, else --layers (default 32)
-      std::puts(dense_preset(p, a.has("model") ? text_layers(a.get("model")) : std::stoi(a.get("layers", "32"))).c_str());
+    if (a.has("fmt")) {
+      std::puts(a.get("fmt").c_str());
       return 0;
     }
-    std::puts((a.has("fmt") ? a.get("fmt") : preset(p)).c_str());
+    // the layer count (dense presets) and the model's own adjustments from --model, else --layers (default 32)
+    const std::string md = a.get("model", "");
+    const int nl = is_dense_preset(p) ? (md.empty() ? std::stoi(a.get("layers", "32")) : text_layers(md)) : 0;
+    std::puts(model_preset(p, md, nl).c_str());
     return 0;
   }
   if (a.has("help") || !a.has("model") || (!a.has("out") && !a.has("calib-only") && !a.has("plan"))) {
@@ -1141,9 +1177,8 @@ int cmd_quantize(int argc, char** argv) {
   if (!a.has("fmt") && !known_preset(pname)) fail("unknown preset " + pname);
   if (a.has("fmt")) parse_rules(a.get("fmt"));  // a mistyped rule before a repo id's download
   model = source_dir(model, "--model");
-  const std::string rules_spec = a.has("fmt")              ? a.get("fmt")
-                                 : is_dense_preset(pname) ? dense_preset(pname, text_layers(model))
-                                                          : preset(pname);
+  const std::string rules_spec =
+      a.has("fmt") ? a.get("fmt") : model_preset(pname, model, is_dense_preset(pname) ? text_layers(model) : 0);
   const std::vector<Rule> rules = parse_rules(rules_spec);
   set_enc_opts(parse_enc_opts(a.get("enc-opts", "")));
   for (const Rule& r : rules)
