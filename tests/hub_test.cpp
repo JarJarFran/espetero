@@ -700,6 +700,16 @@ static void test_recommend() {
         p->with_vision->id == "mlx-community/Qwen3.6-35B-A3B-6bit");
   p = pick(36, "Qwen3.8-27B");
   CHECK(p && p->entry->id == "Franjarjar/Qwen3.8-27B-EQD6" && p->context == 16384 && p->with_vision);
+  // Qwen4-35B-A3B: EQ4DHB wherever it fits (the table leaves out its wider EQ files), EQ3DHB on 36 GB; the
+  // n-gram table read from the SSD; no file with images in the table.
+  p = pick(48, "Qwen4-35B-A3B");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen4-35B-A3B-EQ4DHB" && p->entry->footprint.has_mtp && p->context == 0 &&
+        p->entry->footprint.streamed == int64_t(23.04e9) && p->entry->footprint.geo.hc == 4 && !p->with_vision);
+  p = pick(128, "Qwen4-35B-A3B");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen4-35B-A3B-EQ4DHB");
+  p = pick(36, "Qwen4-35B-A3B");
+  CHECK(p && p->entry->id == "Franjarjar/Qwen4-35B-A3B-EQ3DHB" && p->context == 0 && !pick(32, "Qwen4-35B-A3B"));
+  CHECK(models::catalog_alternatives("Franjarjar/Qwen4-35B-A3B-EQ4DHB").size() == 1);
   // Flash-Next EQ: experts in memory, the n-gram table on the SSD.
   p = pick(128, "Qwen3.8-Flash-Next");
   CHECK(p && p->entry->id == "Franjarjar/Qwen3.8-Flash-Next-EQ-FNX4H" && p->entry->footprint.streamed == int64_t(32e9) &&
@@ -1111,6 +1121,19 @@ static void test_native_download(FakeHub& hub) {
   CHECK(contains(e, "acme/Llama-MLX: model_type 'llama4' is not supported by Espetero"));
   CHECK(is_regular(cache + "/models--acme--Llama-MLX/snapshots/" + std::string(40, 'c') + "/config.json") &&
         !is_regular(cache + "/models--acme--Llama-MLX/blobs/" + w_id));
+
+  // Qwen4 keeps its tokenizer and chat template under tokenizer-compat/: they come along (one more ../ in
+  // their links), other subdirectories still do not.
+  const std::string ctok(5000, 'k');
+  hub.repos["acme/Compat-MLX"] = small_repo(std::string(40, '9'), {{"config.json", cfg}, {"model.safetensors", weights},
+      {"tokenizer-compat/tokenizer.json", ctok}, {"tokenizer-compat/chat_template.jinja", "{{ messages }}"},
+      {"extra/more.safetensors", weights}});
+  const std::string csnap = cache + "/models--acme--Compat-MLX/snapshots/" + std::string(40, '9');
+  CHECK(hub::resolve(ref("acme/Compat-MLX"), hub::ResolveOptions{}).path == csnap);
+  CHECK(read(csnap + "/tokenizer-compat/tokenizer.json") == ctok &&
+        readlink_of(csnap + "/tokenizer-compat/tokenizer.json") == "../../../blobs/" + sha256_hex(ctok));
+  CHECK(read(csnap + "/tokenizer-compat/chat_template.jinja") == "{{ messages }}" &&
+        !is_regular(csnap + "/extra/more.safetensors"));
 
   // GGUF: the selected model, one projector (F16 first) and the MTP head in its directory.
   const std::string g4 = gguf({{"general.architecture", "qwen35"}}, gguf_4b(), {{"token_embd.weight", {2560, 248320}, 12}});

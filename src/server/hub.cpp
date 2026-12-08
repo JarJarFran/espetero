@@ -350,8 +350,9 @@ std::map<std::string, std::string> prefetch(const RepoInfo& info, const std::vec
 // (a selector, or a repository without an MLX model): the selected model,
 // one projector and the MTP head. MLX: the configuration, tokenizer and
 // weight files at the repository's top level (*.json, *.safetensors,
-// *.jinja, *.txt, tokenizer.model, *.tiktoken: what mlx-lm fetches), not
-// its README, images or files of other formats.
+// *.jinja, *.txt, tokenizer.model, *.tiktoken: what mlx-lm fetches) and
+// under tokenizer-compat/ (Qwen4's tokenizer), not its README, images or
+// files of other formats.
 struct Selection {
   bool gguf = false;
   GgufPick pick;
@@ -389,7 +390,8 @@ Selection select_files(const Ref& ref, const RepoInfo& info) {
     return sel;
   }
   for (const std::string& p : paths) {
-    if (p.find('/') != std::string::npos) continue;
+    // Top-level files, and Qwen4's tokenizer-compat/ (tok/load_hf.cpp reads its tokenizer and template there).
+    if (p.find('/') != std::string::npos && p.rfind("tokenizer-compat/", 0) != 0) continue;
     const std::string l = lower(p);
     for (const char* ext : {".json", ".safetensors", ".jinja", ".txt", ".tiktoken"})
       if (ends_with(l, ext) && l != "requirements.txt") {

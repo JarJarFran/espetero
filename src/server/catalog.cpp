@@ -3,12 +3,12 @@
 
 // Which models fit this Mac (models.h): a curated table of public
 // repositories of the families Espetero runs, with their sizes on the Hub
-// (2026-10-09; EQ files 2026-11-05), and the best file of each model that fits.
+// (2026-10-09; EQ files 2026-11-05, Qwen4's 2026-12-08), and the best file of each model that fits.
 //
 // Models are ranked by quality, the newest generation and the largest first:
 // Qwen3.8-Flash-Next (125B-A6B; only where its experts mostly fit in memory,
-// as they stream from the SSD), Qwen3.8-27B, Qwen3.6-35B-A3B (a MoE: lower
-// quality than the 27B, several times its speed), then the small Qwen3.5
+// as they stream from the SSD), Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.6-35B-A3B
+// (MoE: lower quality than the 27B, several times its speed), then the small Qwen3.5
 // models. A model's files go 8-bit, 6-bit, 4-bit (4-bit
 // only when memory forces it); at one width a GGUF file with an MTP head
 // (faster decoding, the same replies) comes before an MLX file without one,
@@ -51,6 +51,8 @@ Geometry geometry(int D, int I, int L, int n_full, int H, int Hkv, int Hv, int E
 const Base kFlashNext = {"Qwen3.8-Flash-Next", "MoE 125B-A6B, experts read from the SSD",
                          geometry(2560, 0, 48, 12, 24, 2, 48, 512, 10, 640, 4, 320), false};
 const Base k27B = {"Qwen3.8-27B", "dense", geometry(5120, 17408, 64, 16, 24, 4, 48), false};
+const Base kQwen4 = {"Qwen4-35B-A3B", "MoE, its n-gram table read from the SSD",
+                     geometry(2048, 0, 40, 10, 16, 2, 32, 256, 8, 512, 4, 256), false};
 const Base k35B = {"Qwen3.6-35B-A3B", "MoE: several times faster than the 27B, a little below it",
                    geometry(2048, 0, 40, 10, 16, 2, 32, 256, 8, 512), false};
 const Base k9B = {"Qwen3.5-9B", "dense", geometry(4096, 12288, 32, 8, 16, 4, 32), false};
@@ -103,19 +105,25 @@ CatalogEntry eq(const Base& b, const std::string& id, int bits, const std::strin
   return e;
 }
 
-// A Flash-Next EQ repository: its routed experts load resident (an EQ
+// A Qwen4-family EQ repository: its routed experts load resident (an EQ
 // expert format has no streamed form), the n-gram table stays on the SSD;
-// `mtp_gb`: the file's own mtp.* head (0: none).
-CatalogEntry eq_flash(const std::string& id, const std::string& quant, double resident_gb, double mtp_gb,
-                      double ngram_gb, double disk_gb) {
-  CatalogEntry e = eq(kFlashNext, id, 4, quant, resident_gb);
-  e.kind = "MoE 125B-A6B, experts in memory";
+// `mtp_gb`: the file's own mtp.* head (0: none). Sizes from the safetensors headers.
+CatalogEntry eq_ngram(const Base& b, const std::string& id, int bits, const std::string& quant, double resident_gb,
+                      double mtp_gb, double ngram_gb, double disk_gb) {
+  CatalogEntry e = eq(b, id, bits, quant, resident_gb);
   Footprint& f = e.footprint;
   f.disk = bytes(disk_gb);
   f.streamed = bytes(ngram_gb);
   f.has_mtp = mtp_gb > 0;
   f.mtp = bytes(mtp_gb);
   f.weights = f.base + f.mtp;
+  return e;
+}
+
+CatalogEntry eq_flash(const std::string& id, const std::string& quant, double resident_gb, double mtp_gb,
+                      double ngram_gb, double disk_gb) {
+  CatalogEntry e = eq_ngram(kFlashNext, id, 4, quant, resident_gb, mtp_gb, ngram_gb, disk_gb);
+  e.kind = "MoE 125B-A6B, experts in memory";
   return e;
 }
 
@@ -168,6 +176,11 @@ std::vector<CatalogEntry> build() {
   c.push_back(mlx(k27B, "lmstudio-community/Qwen3.8-27B-MLX-6bit", 6, 22.78));
   c.push_back(gguf(k27B, u27, "UD-Q4_K_XL", 4, 17.56, 0.93, false, 1.37, 0.35));
   c.push_back(mlx(k27B, "mlx-community/Qwen3.8-27B-4bit", 4, 16.05));
+  // Qwen4-35B-A3B (--ple-bits 8): the EQ files hold their MTP heads; the n-gram table (23.0 GB) is read from the
+  // SSD. EQ4DHB is the model's pick wherever it fits, EQ3DHB below it. EQ6H and EQ5DH (the same repositories'
+  // -EQ6H and -EQ5DH: lower KLD, 30.2 and 27.4 GB in memory) are left out of the table so that it stays so.
+  c.push_back(eq_ngram(kQwen4, "Franjarjar/Qwen4-35B-A3B-EQ4DHB", 4, "EQ4DHB", 22.88, 0.62, 23.04, 46.54));
+  c.push_back(eq_ngram(kQwen4, "Franjarjar/Qwen4-35B-A3B-EQ3DHB", 4, "EQ3DHB", 19.26, 0.52, 23.04, 42.82));
   // Qwen3.6-35B-A3B: the EQ files hold their MTP heads.
   const std::string u35 = "unsloth/Qwen3.6-35B-A3B-GGUF";
   c.push_back(eq(k35B, "Franjarjar/Qwen3.6-35B-A3B-EQ6H", 6, "EQ6H", 29.57, true));

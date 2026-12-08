@@ -80,6 +80,7 @@ The files of the table are on Hugging Face ([Franjarjar](https://huggingface.co/
 
 | Model | EQ files (`--model`) |
 |:--|:--|
+| Qwen4-35B-A3B (with MTP head; the 23 GB n-gram table read from the SSD) | `Franjarjar/Qwen4-35B-A3B-EQ3DHB`, `Franjarjar/Qwen4-35B-A3B-EQ4DHB` (`recommend`'s pick from 48 GB), `Franjarjar/Qwen4-35B-A3B-EQ5DH`, `Franjarjar/Qwen4-35B-A3B-EQ6H` (these two: lower KLD, not proposed by `recommend`) |
 | Qwen3.6-35B-A3B (with MTP head) | `Franjarjar/Qwen3.6-35B-A3B-EQ3DHB`, `Franjarjar/Qwen3.6-35B-A3B-EQ4DHB`, `Franjarjar/Qwen3.6-35B-A3B-EQ6H` |
 | Qwen3.8-27B | `Franjarjar/Qwen3.8-27B-EQD6` |
 | Qwen3.5-9B | `Franjarjar/Qwen3.5-9B-EQD4M`, `Franjarjar/Qwen3.5-9B-EQD4L`, `Franjarjar/Qwen3.5-9B-EQD5`, `Franjarjar/Qwen3.5-9B-EQD6` |
@@ -133,9 +134,9 @@ Before downloading or loading a model, Espetero checks that it fits this Mac: on
 | 16 GB | `Franjarjar/Qwen3.5-9B-EQD6 --context 16384` (text only) | `unsloth/Qwen3.5-4B-MTP-GGUF:Q8_0` |
 | 24 GB | `unsloth/Qwen3.5-9B-MTP-GGUF:Q8_0` | |
 | 32 GB | `mlx-community/Qwen3.8-27B-4bit --context 16384` | `Franjarjar/Qwen3.6-35B-A3B-EQ3DHB --context 16384` (MoE, several times faster), `unsloth/Qwen3.5-9B-MTP-GGUF:Q8_0` |
-| 36 GB | `Franjarjar/Qwen3.8-27B-EQD6 --context 16384` | `Franjarjar/Qwen3.6-35B-A3B-EQ4DHB` |
-| 48 GB | `unsloth/Qwen3.8-27B-GGUF:Q8_0 --context 16384` | `Franjarjar/Qwen3.6-35B-A3B-EQ6H` |
-| 64 GB | `Jundot/Qwen3.8-Flash-Next-oQ4e-mtp` (125B-A6B; 106 GB on the SSD, the experts that do not fit memory read from it) | `unsloth/Qwen3.8-27B-GGUF:Q8_0`, `mlx-community/Qwen3.6-35B-A3B-8bit` |
+| 36 GB | `Franjarjar/Qwen3.8-27B-EQD6 --context 16384` | `Franjarjar/Qwen4-35B-A3B-EQ3DHB`, `Franjarjar/Qwen3.6-35B-A3B-EQ4DHB` |
+| 48 GB | `unsloth/Qwen3.8-27B-GGUF:Q8_0 --context 16384` | `Franjarjar/Qwen4-35B-A3B-EQ4DHB`, `Franjarjar/Qwen3.6-35B-A3B-EQ6H` |
+| 64 GB | `Jundot/Qwen3.8-Flash-Next-oQ4e-mtp` (125B-A6B; 106 GB on the SSD, the experts that do not fit memory read from it) | `unsloth/Qwen3.8-27B-GGUF:Q8_0`, `Franjarjar/Qwen4-35B-A3B-EQ4DHB`, `mlx-community/Qwen3.6-35B-A3B-8bit` |
 | 96 GB | `Franjarjar/Qwen3.8-Flash-Next-EQ-MIX408` (its experts in memory) | the same |
 | 128 GB and more | `Franjarjar/Qwen3.8-Flash-Next-EQ-FNX4H` | the same |
 

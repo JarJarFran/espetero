@@ -874,12 +874,35 @@ kernels:
 |:--|--:|--:|--:|:--|
 | eq6h-ple8 | 30.2 GB | 0.01363 | 0.01349 | 1.010 [0.996, 1.025] |
 | eq5dh-ple8 | 27.4 GB | 0.01701 | 0.01615 | 1.053 [1.038, 1.069] |
-| eq4dhb-ple8 | 23.5 GB | 0.02673 | 0.02533 | 1.055 |
+| eq4dhb-ple8 | 23.5 GB | 0.02673 | 0.02533 | 1.055 [1.041, 1.070] |
 | eq3dhb-ple8 | 19.8 GB | 0.05463 | 0.05094 | 1.073 [1.060, 1.086] |
 
 The gain is on prose and Wikipedia text (5-10 %); code moves less. Below
 this, the KLD at a given size is bound by the bits: the engine's own
 numerics do not add to it (§11.6), and a larger calibration buys nothing.
+
+### 11.10 On Hugging Face (2026-12-08)
+
+The four files of §11.9 are on Hugging Face as
+`Franjarjar/Qwen4-35B-A3B-EQ6H`, `-EQ5DH`, `-EQ4DHB` and `-EQ3DHB`, each
+with a model card giving its KLD (§11.9) and its speed on the M4 Max
+(commit f8409b4, one exclusive run per file; decode in tokens/s, one
+sequence; served: `espetero batch` over the 16 prompts of §11.7, one at a time,
+MTP drafts on):
+
+| File | On disk | In memory | Decode, 128 | Decode, 32K | 32K prompt | Served | Draft acceptance |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| EQ6H | 53.2 GB | 30.2 GB | 90 | 78.8 | 21.6 s | 117 | 0.448 |
+| EQ5DH | 50.5 GB | 27.4 GB | 90 | 80.3 | 21.6 s | 119 | 0.454 |
+| EQ4DHB | 46.5 GB | 23.5 GB | 92 | 84.0 | 21.7 s | 120 | 0.448 |
+| EQ3DHB | 42.8 GB | 19.8 GB | 93 | 82.6 | 22.0 s | 117 | 0.450 |
+
+`espetero recommend` proposes EQ4DHB from 48 GB and EQ3DHB on 36 GB. EQ6H
+and EQ5DH are not in the catalog: it takes the widest bits that fit, so
+with them listed EQ6H would be the pick from 64 GB. The repositories keep
+the tokenizer under `tokenizer-compat/`, which `--model` and `espetero pull`
+skipped (they took top-level files only); `select_files` (hub.cpp) now takes
+it too (`tests/hub_test`).
 
 ## Appendix A. Tensor inventory (oQ4e names; logical shapes `[out, in]`)
 
