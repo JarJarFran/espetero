@@ -72,6 +72,16 @@ std::string kernel_source_text() {
   return std::string(espetero_kernels_metal, espetero_kernels_metal_len);
 }
 
+// The load-time repack kernels alone (00_common + 08_repack), compiled before the full library.
+std::string kernel_load_source_text() {
+  if (const char* dir = std::getenv("ESPETERO_KERNELS")) {
+    const std::string d = dir;
+    if (::access((d + "/08_repack.metal").c_str(), R_OK) != 0) return std::string();
+    return read_file(d + "/00_common.metal") + "\n" + read_file(d + "/08_repack.metal") + "\n";
+  }
+  return std::string(espetero_kernels_load_metal, espetero_kernels_load_metal_len);
+}
+
 class MetalModel final : public NativeModel {
  public:
   MetalModel(const std::string& path, const LoadOptions& o) {
@@ -118,13 +128,8 @@ class MetalModel final : public NativeModel {
       a = b + 1;
     }
     std::string src = kernel_source();
-    const auto tk = Clock::now();
-    m.init(src);
-    // The first start of a newly installed binary compiles the kernels (~5 s on
-    // an M1 Max); later starts take them from the system's shader cache (<0.1 s).
-    if (const double s = std::chrono::duration<double>(Clock::now() - tk).count(); s > 1.5)
-      std::fprintf(stderr, "[espetero] GPU kernels compiled in %.1f s (first start of this build; later starts reuse them)\n", s);
-    mark("kernels (compile)");
+    m.init(src, kernel_load_source_text());  // starts the kernel compile; the weights load meanwhile
+    mark("kernels (start)");
     {  // checkpoint files are valid for this build only (kernels + host code)
       uint64_t h = 1469598103934665603ull;
       for (unsigned char ch : src + "|" __DATE__ " " __TIME__) h = (h ^ ch) * 1099511628211ull;
@@ -153,6 +158,17 @@ class MetalModel final : public NativeModel {
     if (looped) apply_loop(m, o.loop);  // virtual layers, before the pools are sized
     m.weight_bytes = m.arena->total() + (m.tiles ? m.tiles->bytes : 0);
     mark("weights");
+    {
+      // The first start of a newly installed binary compiles the kernels (~5 s on an M1 Max, ~8 s on an
+      // M4 Max); later starts take them from the system's shader cache (<0.1 s) unless it was evicted.
+      const auto tw = Clock::now();
+      m.wait_lib();
+      const double waited = std::chrono::duration<double>(Clock::now() - tw).count();
+      if (m.compile_s > 1.5)
+        std::fprintf(stderr, "[espetero] GPU kernels compiled in %.1f s, %.1f s of it while the weights loaded "
+                             "(first start of this build; later starts reuse them)\n", m.compile_s, m.compile_s - waited);
+      mark("kernels (wait)");
+    }
 
     const Config& c = m.cfg;
     // ---- Qwen4-Exp expert cache, sized before the slot/KV pools:
@@ -280,6 +296,18 @@ class MetalModel final : public NativeModel {
     }
     int slots = o.slots;
     size_t kv_tokens = o.kv_gb > 0 ? size_t(o.kv_gb * 1e9 / double(tok_bytes)) : 0;
+    // --users and --context both given (decision 111, 1 Dec 2026): the pools hold what that workload needs, the KV
+    // of users x context and users + 10 slot states (the running requests, the shared prefix they continue, a
+    // spare and a few saved conversations), when that is less than the default budget. The default budget's
+    // extra room is prefix cache (on Qwen3.6-35B-A3B with --users 8 --context 40960: 217 slot states and 1.3M
+    // KV tokens, a 60 GB footprint, against ~30 GB sized to the workload). --memory-gb, --kv-gb and --slots
+    // keep their meaning.
+    if (o.size_to_users && o.users > 0 && o.memory_gb <= 0 && !c.q4 && slots <= 0 && !kv_tokens) {
+      const int want = o.users + 10;
+      const size_t kv_need = std::max(size_t(o.users), size_t(2)) * size_t(m.max_ctx);
+      const double need = double(want) * double(slot_bytes) + double(kv_need) * double(tok_bytes);
+      if (need < budget) slots = std::min(want, 256), kv_tokens = kv_need, budget = need;
+    }
     if (slots <= 0) {
       const double for_slots = kv_tokens ? budget - double(kv_tokens) * double(tok_bytes) : budget * 0.35;
       slots = int(std::clamp(for_slots / double(slot_bytes), 8.0, 256.0));
@@ -326,6 +354,9 @@ class MetalModel final : public NativeModel {
     if (const char* v = std::getenv("ESPETERO_ROUTE_FIN1")) m.route_fin1 = *v == '1';
     if (const char* v = std::getenv("ESPETERO_ATTN_VEC")) m.attn_vec = *v == '1';
     if (const char* v = std::getenv("ESPETERO_ATTN_GQA")) m.attn_gqa = *v == '1';
+    if (const char* v = std::getenv("ESPETERO_ATTN_SPLIT"); v && *v) m.attn_split_rk = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("ESPETERO_ATTN_PF"); v && *v) m.attn_pf = std::max(0, std::min(2, std::atoi(v)));
+    if (const char* v = std::getenv("ESPETERO_ATTN_ASYNC"); v && *v) m.attn_split_async = *v != '0';
     if (const char* v = std::getenv("ESPETERO_G4_BIDI"))
       m.g4_bidi = std::string(v) == "all" ? 2 : std::string(v) == "none" ? 0 : 1;
     if (const char* v = std::getenv("ESPETERO_QSA")) m.qsa = *v == '1';
@@ -953,6 +984,9 @@ class MetalModel final : public NativeModel {
     else if (name == "route_fin1") m_.route_fin1 = value != 0;
     else if (name == "attn_vec") m_.attn_vec = value != 0;
     else if (name == "attn_gqa") m_.attn_gqa = value != 0;
+    else if (name == "attn_split_rk") m_.attn_split_rk = std::max(0, value);
+    else if (name == "attn_pf") m_.attn_pf = std::max(0, std::min(2, value));
+    else if (name == "attn_split_async") m_.attn_split_async = value != 0;
     else if (name == "g4_bidi") m_.g4_bidi = std::max(0, std::min(2, value));
     else if (name == "attn_dec") m_.attn_vec = value == 1, m_.attn_gqa = value == 2;  // single-row attention: 0 MMA tiles, 1 vec, 2 gqa
     else if (name == "route_in_gemv") m_.route_in_gemv = value != 0;

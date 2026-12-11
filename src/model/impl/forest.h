@@ -3069,13 +3069,15 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     // Long prompt passes at long contexts: a dense attention layer over
     // 4096 rows at about 40K keys (Qwen3.8-Flash-Next) is ~1.5 s
     // of GPU in one command buffer, which macOS aborts while the display is in
-    // use (518 rows: 185 ms). Above 16M row-keys the tiles go in groups, each
+    // use (518 rows: 185 ms). Above the budget the tiles go in groups, each
     // committed on its own: same tiles, same order (bit-identical).
-    // ESPETERO_ATTN_SPLIT=M (million row-keys per command buffer; 0 = one dispatch).
-    static const size_t split_rk = [] {
-      const char* e = std::getenv("ESPETERO_ATTN_SPLIT");
-      return size_t(e && *e ? std::atoi(e) : 16) << 20;
-    }();
+    // ESPETERO_ATTN_SPLIT=M (million row-keys per command buffer at 16 query
+    // heads, scaled by 16 / H; 0 = one dispatch). The budget was 16M flat: on
+    // Qwen3.6-35B-A3B at 32K that cut each layer into 8 groups of ~128
+    // threadgroups (3.2 waves on 40 cores, the last mostly idle) and its 32K
+    // prefill took 24.8 s; one dispatch took 22.9 s (M4 Max). 64M at 16 heads
+    // keeps ~0.15 s per command buffer there (~0.4 s on Flash-Next, 42M).
+    const size_t split_rk = (size_t(m.attn_split_rk) << 20) * 16 / size_t(std::max(1, c.H));
     std::vector<size_t> cut{0};
     // Prompt passes only (64 rows or more): decode-sized qwen4 passes may keep
     // their routing handshakes as GPU events inside one command buffer, served
@@ -3092,9 +3094,34 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       }
     }
     cut.push_back(plan.tiles.size());
-    for (size_t g = 0; g + 1 < cut.size(); ++g) {
-      if (g > 0) E.flush();
-      const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : (qsa ? "flash_attention_qsa_g" : "flash_attention_g")) +
+    // attn_split_async: the groups' command buffers are committed without
+    // waiting, so they may overlap on the GPU (the next group fills the cores
+    // the last threadgroups of this one leave idle). Each group gets its own
+    // command buffer; event values, reserved per layer: pre (signalled by the
+    // command buffer of everything before: Q/K/V; every group's command buffer
+    // waits for it first), then one per group, each signalled after the
+    // previous group's (so reaching it means every earlier group is done); the
+    // layer's work after its last group waits for the last of them.
+    const size_t ngroups = cut.size() - 1;
+    const bool async = ngroups > 1 && m.attn_split_async && !m.profile && !E.before_commit;
+    uint64_t v_pre = 0, v_prev = 0, v_end = 0;
+    if (async) {
+      if (!m.split_ev) m.split_ev = [m.dev newSharedEvent];
+      v_pre = m.split_evv + 1;
+      v_end = m.split_evv += uint64_t(ngroups) + 1;
+      E.submit_signal(m.split_ev, 0, v_pre, v_end, v_pre);
+    }
+    for (size_t g = 0; g < ngroups; ++g) {
+      if (g > 0 && async) {  // commit group g - 1
+        const uint64_t v = v_pre + uint64_t(g);
+        E.submit_signal(m.split_ev, v_prev, v, v_end, v_pre);
+        v_prev = v;
+      } else if (g > 0)
+        E.flush();
+      const bool pf = !gqa && !vec && !qsa && hsplit == 1 &&
+                      (m.attn_pf == 2 ? (Gk == 4 || Gk == 6 || Gk == 8) : m.attn_pf == 1 && Gk == 8);
+      const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : qsa ? "flash_attention_qsa_g"
+                                 : pf ? "flash_attention_pf_g" : "flash_attention_g") +
                                 std::to_string(Gk) + (hsplit > 1 ? "s" + std::to_string(hsplit) : "");
       if (qsa && [m.kernel(kname) maxTotalThreadsPerThreadgroup] < size_t(64 * Gk)) fail(kname + ": threadgroup too small");
       E.pipe(kname);
@@ -3119,6 +3146,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       if (plan.parts) E.wr(meta.parts.buf, meta.parts.bytes);
       E.groups(MTLSizeMake(size_t(c.Hkv * hsplit), cut[g + 1] - cut[g], 1), MTLSizeMake(size_t(vec || gqa ? 32 * nsg : 64 * Gk), 1, 1));
     }
+    if (async) E.submit_signal(m.split_ev, v_prev, v_end, v_end, v_end);  // the last group; the rest waits for all
     if (!plan.combine.empty()) {
       E.pipe("attention_combine");
       E.set(0, meta.parts.buf);

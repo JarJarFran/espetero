@@ -25,7 +25,10 @@ KERNELS := $(sort $(wildcard kernels/*.metal))
 $(BUILD)/kernels_src.h: $(KERNELS)
 	@mkdir -p $(BUILD)
 	@{ echo 'static const char espetero_kernels_metal[] = R"ESPETEROK('; cat $(KERNELS); echo ')ESPETEROK";'; \
-	   echo 'static const unsigned espetero_kernels_metal_len = sizeof(espetero_kernels_metal) - 1;'; } > $@
+	   echo 'static const unsigned espetero_kernels_metal_len = sizeof(espetero_kernels_metal) - 1;'; \
+	   echo '[[maybe_unused]] static const char espetero_kernels_load_metal[] = R"ESPETEROK('; \
+	   cat kernels/00_common.metal kernels/08_repack.metal; echo ')ESPETEROK";'; \
+	   echo '[[maybe_unused]] static const unsigned espetero_kernels_load_metal_len = sizeof(espetero_kernels_load_metal) - 1;'; } > $@
 
 $(BUILD)/json.o: src/util/json.cpp src/util/json.h
 	@mkdir -p $(BUILD)

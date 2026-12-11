@@ -7,11 +7,13 @@
 //
 //   build/bench_native <model> [--quick] [--load-only] [--profile] [--gap] [--encoders] [--sustain] [--batch 1,4,16,64] [--ctx 128]
 //   build/bench_native <model> --long 1024,8192,32768 [--long-ab OPTION V1,V2,...] [--long-seqs N] [--profile]
+//   build/bench_native <model> --prefill-long 8192,32768 [--plong-ab OPTION A B] [--plong-reps N] [--profile]
 //   build/bench_native <model> --loop SPEC ...: LoadOptions::loop (docs/loops.md), with any mode below
 //   build/bench_native <model> --tree-hash WIN.npy [--windows N]: tests/loop_nll.mm's tree passes (T = 128), its FNV-1a logit hash
 //   build/bench_native <model> --gen P --gen-ids IDS.json [--gen-steps 128]: one warm-up generation, then one timed:
 //                      prefill of the first P ids, then greedy decode steps; one JSON line
 #include <algorithm>
+#include <numeric>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -68,6 +70,10 @@ int main(int argc, char** argv) {
   int vr_iters = 16;             // --vr-iters N: timed rounds of --verify-rows (every R once per round)
   const char* mtp_path = nullptr;  // --mtp PATH|none: the MTP head (LoadOptions::mtp)
   const char* vrc = nullptr;       // --vr-check OPTION A B: --verify-rows passes under set_option A / B compared bit for bit
+  std::vector<int> plongs;         // --prefill-long P1,P2,...: fresh P-token prompts in passes of max_rows rows (as the server)
+  const char* plab = nullptr;      // --plong-ab OPTION A B: those prefills alternating under set_option A / B, logits compared
+  int plab_a = 0, plab_b = 1;
+  int plong_reps = 3;              // --plong-reps N: prefills per P (per variant with --plong-ab)
   int vrc_a = 0, vrc_b = 1;
   const char* loop_spec = "";      // --loop SPEC: layer repetition (LoadOptions::loop)
   const char* tree_hash = nullptr; // --tree-hash WIN.npy: loop_nll's tree passes and logit hash
@@ -107,8 +113,12 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--vr-iters") && i + 1 < argc) vr_iters = std::max(3, std::atoi(argv[++i]));
     else if (!std::strcmp(argv[i], "--mtp") && i + 1 < argc) mtp_path = argv[++i];
     else if (!std::strcmp(argv[i], "--vr-check") && i + 3 < argc) vrc = argv[++i], vrc_a = std::atoi(argv[++i]), vrc_b = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--prefill-long") && i + 1 < argc) plongs = parse_list(argv[++i]);
+    else if (!std::strcmp(argv[i], "--plong-ab") && i + 3 < argc) plab = argv[++i], plab_a = std::atoi(argv[++i]), plab_b = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--plong-reps") && i + 1 < argc) plong_reps = std::max(1, std::atoi(argv[++i]));
   }
   for (int P : longs) max_ctx = std::max(max_ctx, P + 1024);
+  for (int P : plongs) max_ctx = std::max(max_ctx, P + 1024);
   // The verify-pass anatomy needs the diagnostic GEMV instantiations.
   if (micro && !std::strcmp(micro, "gemv")) setenv("ESPETERO_DIAG", "1", 0);
   LoadOptions o;
@@ -596,6 +606,102 @@ int main(int argc, char** argv) {
       }
     m->slot_free(work);
     m->slot_free(base);
+    return 0;
+  }
+  if (!plongs.empty()) {
+    // Long prompts as the server runs a lone one: P random tokens (the same
+    // for every rep and variant) in passes of max_rows rows, each pass
+    // continuing the previous one's state; the last row is scored. Per P:
+    // the wall time of the whole prefill (median, min, max over reps; the
+    // scored last pass waits for the GPU; PassStats::gpu_ms does not add up
+    // over chained passes), and with --plong-ab the variants alternating and
+    // the last row's logits compared (first rep of each). --profile: the last
+    // pass once more, every dispatch timed on its own (per variant).
+    std::printf("\n## long prefill (one sequence, passes of %d rows)\n", I.max_rows);
+    std::vector<int> vals = plab ? std::vector<int>{plab_a, plab_b} : std::vector<int>{INT32_MIN};
+    for (int P : plongs) {
+      std::mt19937 rngp(31);
+      std::vector<int32_t> r(static_cast<size_t>(P));
+      for (auto& t : r) t = int32_t(rngp() % 100000u);
+      std::vector<int> starts;
+      for (int at = 0; at < P; at += I.max_rows) starts.push_back(at);
+      // passes [0, upto): returns the slot; the wall ms of all of them into ms (if given)
+      auto run_passes = [&](size_t upto, std::vector<double>* ms, std::vector<float>* keep, int32_t* arg) {
+        const int s = m->slot_alloc();
+        const auto t0 = Clock::now();
+        for (size_t k = 0; k < upto; ++k) {
+          const int at = starts[k], n = std::min(I.max_rows, P - at);
+          TreeSpec t;
+          t.parent = at > 0 ? s : -1;
+          t.save = s;
+          t.root = r.data() + at;
+          t.root_len = n;
+          const bool last = at + n == P;
+          t.score_root = last;
+          t.want_logits = last && keep != nullptr;
+          t.out_argmax = last ? arg : nullptr;
+          m->run({t});
+          if (last && keep) {
+            const float* L = m->logits(0, 0);
+            keep->assign(L, L + I.vocab);
+          }
+        }
+        if (ms) ms->push_back(ms_since(t0));
+        return s;
+      };
+      {  // warm-up (clock, pipelines)
+        int32_t a = 0;
+        m->slot_free(run_passes(starts.size(), nullptr, nullptr, &a));
+      }
+      std::vector<std::vector<std::vector<double>>> per(vals.size());  // [variant][rep][pass]
+      std::vector<std::vector<float>> logits(vals.size());
+      std::vector<int32_t> args(vals.size(), -1);
+      for (int rep = 0; rep < plong_reps; ++rep)
+        for (size_t v = 0; v < vals.size(); ++v) {
+          if (plab) m->set_option(plab, vals[v]);
+          std::vector<double> ms;
+          int32_t a = 0;
+          m->slot_free(run_passes(starts.size(), &ms, rep == 0 ? &logits[v] : nullptr, &a));
+          if (rep == 0) args[v] = a;
+          per[v].push_back(ms);
+        }
+      for (size_t v = 0; v < vals.size(); ++v) {
+        std::vector<double> tot;
+        for (auto& ms : per[v]) tot.push_back(ms.empty() ? 0.0 : ms[0]);
+        std::sort(tot.begin(), tot.end());
+        std::printf("P %6d %s=%d: prefill %.1f ms (min %.1f max %.1f, %d reps) = %.1f tok/s, %zu passes\n", P,
+                    plab ? plab : "-", vals[v] == INT32_MIN ? 0 : vals[v], tot[tot.size() / 2], tot.front(), tot.back(),
+                    plong_reps, 1000.0 * P / tot[tot.size() / 2], starts.size());
+      }
+      if (plab) {
+        double md = 0;
+        for (size_t i = 0; i < logits[0].size() && i < logits[1].size(); ++i)
+          md = std::max(md, double(std::fabs(logits[0][i] - logits[1][i])));
+        const bool same = logits[0] == logits[1];
+        std::printf("P %6d logits %s=%d vs %d: %s, max |diff| %.4g, argmax %d vs %d\n", P, plab, plab_a, plab_b,
+                    same ? "BIT-IDENTICAL" : "differ", md, args[0], args[1]);
+      }
+      if (profile)
+        for (size_t v = 0; v < vals.size(); ++v) {
+          if (plab) m->set_option(plab, vals[v]);
+          int32_t a = 0;
+          const int s = run_passes(starts.size() - 1, nullptr, nullptr, &a);
+          const int at = starts.back(), n = P - at;
+          TreeSpec t;
+          t.parent = at > 0 ? s : -1;
+          t.save = s;
+          t.root = r.data() + at;
+          t.root_len = n;
+          t.score_root = true;
+          t.out_argmax = &a;
+          m->set_profile(true);
+          m->run({t});
+          std::printf("plong profile P %d last pass (%d rows at %d) %s=%d: %s\n", P, n, at, plab ? plab : "-",
+                      vals[v] == INT32_MIN ? 0 : vals[v], m->profile_json().c_str());
+          m->set_profile(false);
+          m->slot_free(s);
+        }
+    }
     return 0;
   }
   if (pab) {
