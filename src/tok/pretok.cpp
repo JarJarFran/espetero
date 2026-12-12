@@ -74,6 +74,7 @@ std::string_view split_pattern_name(SplitPattern p) {
     case SplitPattern::kLfm2: return "lfm2";
     case SplitPattern::kSpark: return "spark";
     case SplitPattern::kO200k: return "o200k";
+    case SplitPattern::kMiniCPM5: return "minicpm5";
   }
   return "?";
 }

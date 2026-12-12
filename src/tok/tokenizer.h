@@ -107,7 +107,7 @@ class Tokenizer {
   std::vector<int32_t> with_bos(std::vector<int32_t> ids) const;
   const std::string& chat_template() const;            // "" if none
   std::vector<int32_t> special_ids() const;
-  std::string_view pre_tokenizer_name() const;         // "qwen35", "qwen2", "llama3", "lfm2" or "spm"
+  std::string_view pre_tokenizer_name() const;         // "qwen35", "qwen2", "llama3", "lfm2", "minicpm5", ... or "spm"
 
   struct Impl;
 

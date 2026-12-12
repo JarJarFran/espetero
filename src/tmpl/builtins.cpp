@@ -576,6 +576,35 @@ Val do_replace(const Val& self, std::string_view old, std::string_view repl, int
   return Val::str(std::move(out), markup);
 }
 
+// str.replace on a string with data (not Markup, a nonempty `old`): the same
+// result as do_replace, with exact data spans: the kept stretches of `self`
+// keep theirs and each copy of `repl` brings its own (MiniCPM5's template
+// replaces a mark in the system message with its tool definitions, template
+// text whose added tokens must stay tokens).
+Val replace_spans(const Val& self, std::string_view old, const Val& repl, int64_t count) {
+  const std::string_view s = self.sv(), r = repl.sv();
+  if (count < 0) count = INT64_MAX;
+  std::string out;
+  Spans sp;
+  size_t start = 0;
+  auto keep = [&](size_t b, size_t e) {
+    if (b >= e) return;
+    add_spans(sp, substr(self, b, e - b), out.size(), e - b);
+    out.append(s.substr(b, e - b));
+  };
+  while (count-- > 0) {
+    const size_t p = s.find(old, start);
+    if (p == std::string_view::npos) break;
+    keep(start, p);
+    add_spans(sp, repl, out.size(), r.size());
+    out.append(r);
+    start = p + old.size();
+  }
+  if (start == 0) return self;  // nothing replaced
+  keep(start, s.size());
+  return str_spans(std::move(out), std::move(sp));
+}
+
 // Code point range [b, e) of the optional start/end arguments (slice rules).
 void sub_range(std::string_view s, const Val& start, const Val& end, size_t* bb, size_t* eb) {
   const int64_t n = int64_t(uni::length(s));
@@ -797,6 +826,11 @@ Val call_method(Interp& in, const Val& self, int id, Args& a) {
     case S_removeprefix:
     case S_removesuffix:
     case S_join: opaque = false; break;
+    case S_replace:  // exact spans for replace(old, new) on a plain str, old a nonempty str, new a str (replace_spans)
+      if (a.pos.size() == 2 && a.kw.empty() && self.is_str() && !self.markup() && a.pos[0].is_str() &&
+          !a.pos[0].sv().empty() && a.pos[1].is_str() && !a.pos[1].markup() && (has_data(self) || has_data(a.pos[1])))
+        return replace_spans(self, a.pos[0].sv(), a.pos[1], -1);
+      break;
     default: break;
   }
   const bool data = opaque && (has_data(self) || args_have_data(a));

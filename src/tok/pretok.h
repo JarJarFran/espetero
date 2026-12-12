@@ -33,6 +33,12 @@
 // and characters no alternative matches (controls, format characters) are
 // pieces of their own runs (the gaps between matches).
 //
+// MiniCPM5 is a sequence: Split(\p{N}{1,3}), then Llama-3's pattern with \p{N}+
+// in 3, both Isolated. Digit runs of up to three are pieces of their own as in
+// Llama-3; the text between them is split with the end of the input where the
+// next digit is, so a whitespace run right before a digit is one piece (6 at
+// the end) instead of leaving its last character to the digits' side.
+//
 // o200k (GPT-4o's, Inkling 2) splits letter runs on case, with U =
 // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and W = [\p{Ll}\p{Lm}\p{Lo}\p{M}] (P = [^\r\n\p{L}\p{N}],
 // C = (?i:'s|'t|'re|'ve|'m|'ll|'d)):
@@ -53,7 +59,7 @@
 
 namespace espetero::tok {
 
-enum class SplitPattern : uint8_t { kQwen2, kQwen35, kLlama3, kDeepSeekV3, kLfm2, kSpark, kO200k };  // kLfm2 splits as kLlama3
+enum class SplitPattern : uint8_t { kQwen2, kQwen35, kLlama3, kDeepSeekV3, kLfm2, kSpark, kO200k, kMiniCPM5 };  // kLfm2 splits as kLlama3
 
 // Exact pattern strings as they appear in tokenizer.json.
 std::optional<SplitPattern> split_pattern_from_regex(std::string_view regex);
@@ -70,7 +76,11 @@ class PieceSplitter {
         marks_are_letters_(pat == SplitPattern::kQwen35),
         spark_(pat == SplitPattern::kSpark),
         o200k_(pat == SplitPattern::kO200k),
-        max_digits_(pat == SplitPattern::kLlama3 || pat == SplitPattern::kLfm2 || pat == SplitPattern::kO200k ? 3 : 1) {}
+        digit_ends_(pat == SplitPattern::kMiniCPM5),
+        max_digits_(pat == SplitPattern::kLlama3 || pat == SplitPattern::kLfm2 || pat == SplitPattern::kO200k ||
+                            pat == SplitPattern::kMiniCPM5
+                        ? 3
+                        : 1) {}
 
   // Yields the next piece as byte offsets [begin, end) into s; false at the end.
   bool next(size_t& begin, size_t& end) {
@@ -345,7 +355,8 @@ class PieceSplitter {
       if (crlf(d.cp)) last_nl_end = q;
     }
     if (last_nl_end) return last_nl_end;           // 5. \s*[\r\n]+
-    if (q == e_ || last_start == p) return q;       // 6. at end of text, or 7. single space
+    // 6. at end of text (MiniCPM5: or of the segment, before a digit), or 7. single space
+    if (q == e_ || (digit_ends_ && at(q).cls == ucd::kNumber) || last_start == p) return q;
     return last_start;                              // 6. leave the last space for the next piece
   }
 
@@ -355,6 +366,7 @@ class PieceSplitter {
   bool marks_are_letters_;
   bool spark_;
   bool o200k_;
+  bool digit_ends_;  // MiniCPM5: a digit ends the segment \s+(?!\S) looks at
   int max_digits_;
 };
 

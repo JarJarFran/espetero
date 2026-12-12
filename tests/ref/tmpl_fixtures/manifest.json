@@ -331,5 +331,19 @@
   "origin": "Qwen/Qwen4-35B-A3B (tokenizer-compat/chat_template.jinja, CRLF read as LF)",
   "license": "apache-2.0",
   "synthetic": false
+ },
+ {
+  "name": "openbmb__MiniCPM5-15B-A2.5B",
+  "file": "openbmb__MiniCPM5-15B-A2.5B.jinja",
+  "sha256": "f921403fdf57b3c8ee5bfef4c8ede0260a80c89e1e4f51b2bf13f5fbdf707a55",
+  "special_tokens": {
+   "bos_token": "<s>",
+   "eos_token": "</s>",
+   "unk_token": "<unk>",
+   "pad_token": "</s>"
+  },
+  "origin": "openbmb/MiniCPM5-15B-A2.5B",
+  "license": "apache-2.0",
+  "synthetic": false
  }
 ]

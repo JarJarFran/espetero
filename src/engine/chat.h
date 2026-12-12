@@ -141,6 +141,17 @@ std::string parse_gemma_tool_calls(const std::string& content, json::Value& call
 std::string parse_glm_tool_calls(const std::string& content, const json::Value& tools, json::Value& calls,
                                  const std::vector<size_t>* at = nullptr);
 bool glm_tool_call_body(const std::string& body);  // "NAME" or "NAME<arg_key>...": not Qwen's "\n<function="
+// Tool calls in MiniCPM5 format (minicpm_tools.cpp):
+//   <function name="NAME"><param name="P">VALUE</param>...</function>
+// several in a row; VALUE as written or inside <![CDATA[...]]>, JSON for the parameter's declared non-string
+// types (undeclared: JSON when it parses). Returns the text before the first call and fills `calls` (OpenAI
+// shape, arguments a JSON object string) when any parse. `at` as for parse_tool_calls, for "<function".
+std::string parse_minicpm_tool_calls(const std::string& content, const json::Value& tools, json::Value& calls,
+                                     const std::vector<size_t>* at = nullptr);
+// A chat template that writes MiniCPM5's calls (<function name="..."><param name="...">).
+bool minicpm_tool_template(const std::string& src);
+// The opening of a forced call: "<function name=\"NAME\">" for a named function, else "<function name=\"".
+std::string minicpm_forced_open(const std::string& name);
 // The first position in `text` (from `from`) where `marker` starts: the first of `at` (sorted) that
 // holds it, or any occurrence when `at` is null.
 inline size_t find_marker(const std::string& text, const std::string& marker, const std::vector<size_t>* at,
@@ -162,8 +173,11 @@ struct ChatMarkers {
   std::string turn, assistant, system;  // turn headers: turn + role
   bool gemma = false;
   bool inkling = false;  // Inkling 2: every part of a reply is "<|message_model|><|content_KIND|>...<|end_message|>"
+  bool minicpm = false;  // MiniCPM5: calls are <function name="...">...</function> (parse_minicpm_tool_calls); BOS first
 };
 const ChatMarkers& chat_markers(const Engine& engine);
+// MiniCPM5's: Qwen's reasoning block and turns, tool calls opened by its "<function" token.
+const ChatMarkers& minicpm_markers();
 
 // `s` with invalid UTF-8 replaced by U+FFFD (the text layer only emits whole characters).
 std::string sanitize_utf8(std::string_view s);
@@ -223,9 +237,9 @@ class ReplyText {
 
 // The special tokens a chat template sees, as transformers passes its
 // special_tokens_map (bos_token, eos_token, unk_token, pad_token). Gemma 4's
-// tokenizers and LFM2's (its templates start with {{ bos_token }}); null for
-// every other family (the Qwen3.5 family, DeepSeek, ...), whose templates
-// render exactly as before.
+// tokenizers, LFM2's and MiniCPM5's (their templates start with
+// {{ bos_token }}); null for every other family (the Qwen3.5 family,
+// DeepSeek, ...), whose templates render exactly as before.
 json::Value template_special_tokens(const Tokenizer& tok);
 
 }  // namespace espetero

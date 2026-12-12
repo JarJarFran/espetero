@@ -80,6 +80,9 @@ GGUF_GLM5 = os.environ.get("TOK_REF_GGUF_GLM5")  # the first shard of unsloth's 
 # LingSante (inclusionAI Ling 3.x: Qwen2's regex spelled with possessives, NFC): a directory with its tokenizer.json,
 # tokenizer_config.json and chat_template.jinja (the converted model dir); compared when given.
 HF_LING = os.environ.get("TOK_REF_LING")
+# MiniCPM5 (openbmb/MiniCPM5-15B-A2.5B: Split(\p{N}{1,3}) then Llama-3's regex with \p{N}+, no normalizer):
+# a directory with its tokenizer.json, tokenizer_config.json and chat_template.jinja; compared when given or cached.
+HF_MINICPM5 = os.environ.get("TOK_REF_MINICPM5") or _hub("openbmb/MiniCPM5-15B-A2.5B")
 LLAMA3_RE = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|"
              r"\s*[\r\n]+|\s+(?!\S)|\s+")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -478,6 +481,7 @@ def build_corpus():
                "".join(R.choice(LANG_SAMPLES) for _ in range(40)).replace(" ", ""),
                "Supercalifragilisticexpialidocious" * 100, "ـ" * 1000, C(0xFFFD) * 1000]
     corpus += pretok_boundaries()
+    corpus += digit_segments()
     return corpus
 
 
@@ -512,6 +516,43 @@ def pretok_boundaries():
             for e in E:
                 for d in D:
                     out.append(l + p + e + d + " " + p + l)
+    return out
+
+
+def digit_segments():
+    """Systematic strings around digit runs (no randomness, appended after pretok_boundaries): MiniCPM5 splits digit
+    runs of up to three out first, so whitespace right before a digit ends its segment. Runs of 1-7 digits (also
+    other scripts' digits and \\p{N} that are not decimal) with every kind of whitespace before and after them,
+    CJK, emoji, code, MiniCPM5's added tokens, and long whitespace runs."""
+    W = ["", " ", "  ", "   ", "\t", " \t", "\n", " \n", "\n ", "\n\n", "\r\n", " \r\n ", "\u00a0", "\u3000", " \u3000",
+         "\u2009 ", "\n\t ", "\f", "\v "]
+    D = ["1234567"[:n] for n in range(1, 8)] + ["\u0661\u0662\u0663\u0664", "\uff11\uff12\uff13\uff14\uff15", "\u00b2\u00b3",
+                                            "\u2167\u2168", "\u00bd1", "1\u00bd", "\u0e51\u0e52\u0e53\u0e54\u0e55\u0e56\u0e57"]
+    T = ["a", "Ab", "\u4e2d\u6587", "\u65e5\u672c\u8a9e", "\ud55c\uad6d", "\U0001F600", "\U0001F468\u200d\U0001F469", "!", "(", ".", "-",
+         "'s", "\u00e9", "x=", "$"]
+    out = []
+    for d in D:
+        for w in W:
+            out += [w + d, d + w, w + d + w, "a" + w + d, d + w + "b", "x" + w + d + w + "y", w + d + w + d + w]
+    for t in T:
+        for d in D[:7]:
+            for w in W[:8]:
+                out += [t + w + d, d + w + t, t + w + d + w + t]
+    for n in (8, 16, 64, 257):
+        for w in (" ", "\t", "\n", " \n", "\u3000"):
+            out += [w * n + "1", "a" + w * n + "12", "1" + w * n + "2", w * n + "123" + w * n]
+    out += ["v1.2.3-rc4 build 20261212 ", "for i in range(10):\n    x[i] = 2*i  + 1\n", "0x1F 0b101 1e-9 3.14159 1,234,567",
+            "\u4ef7\u683c\uff1a\uffe5199 \u5143\uff0c\u5171 3 \u4ef6", "\u7b2c 12 \u7ae0  2026\u5e7412\u670812\u65e5",
+            "\U0001F600 2 \U0001F44D\U0001F3FD 10", "tel: +34 600 123 456", "  12  34  \n  56  "]
+    toks = ["<function", "<param", "</function>", "</param>", "<think>", "</think>", "<|im_start|>", "<|im_end|>", "<s>",
+            "</s>", "<tool_call>", "<tools>", "<tool_response>", "<unused_token_3>", "<|fim_middle|>", "/think", "/no_think"]
+    for k in toks:
+        out += [k, " " + k, k + " ", "a" + k + "b", "1" + k + "2", " 1 " + k + " 2 ", k + k, k + "\n" + k]
+    out += ['<function name="get_weather"><param name="city">Paris</param><param name="days">3</param></function>',
+            '<|im_start|>assistant\n<think>\n\n</think>\n\n<function name="f"><param name="x"><![CDATA[a <b> & c\n1]]>'
+            '</param></function><|im_end|>',
+            "<s><|im_start|>system\nYou are MiniCPM.<|im_end|>\n<|im_start|>user\n12 + 30 = ?<|im_end|>\n<|im_start|>assistant\n"
+            "<think>\n"]
     return out
 
 
@@ -669,7 +710,11 @@ def main():
     ap.add_argument("out_dir")
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    llama_dir, flags_dir = make_variants(args.out_dir)
+    keep = os.environ.get("TOK_REF_ONLY", "").split(",") if os.environ.get("TOK_REF_ONLY") else None  # e.g. gemma4,qwen35
+    # The synthetic variants derive from the Qwen3 / Qwen3.5 files: made only when compared.
+    llama_dir = flags_dir = None
+    if keep is None or "llama3-regex" in keep or "flags" in keep:
+        llama_dir, flags_dir = make_variants(args.out_dir)
     makers = [("qwen35", lambda: hf_ref("qwen35", HF_QWEN35)), ("qwen3", lambda: hf_ref("qwen3", HF_QWEN3)),
               ("qwen38", lambda: hf_ref("qwen38", HF_QWEN38)),
               ("qwen35-gguf", lambda: gguf_ref("qwen35-gguf", GGUF_QWEN35, HF_QWEN35)),
@@ -686,9 +731,10 @@ def main():
             makers.append(("glm5-gguf", lambda: gguf_ref("glm5-gguf", GGUF_GLM5, HF_GLM5)))
     if HF_LING:
         makers.append(("lingsante", lambda: hf_ref("lingsante", HF_LING)))
+    if HF_MINICPM5 and os.path.exists(os.path.join(HF_MINICPM5, "tokenizer.json")):
+        makers.append(("minicpm5", lambda: hf_ref("minicpm5", HF_MINICPM5)))
     if HF_GEMMA4 and GGUF_GEMMA4:  # <eos> is a normal token in the GGUF; the engine keeps it special, as tokenizer.json does
         makers.append(("gemma4-gguf", lambda: gguf_ref("gemma4-gguf", GGUF_GEMMA4, HF_GEMMA4, special_extra=("<eos>",))))
-    keep = os.environ.get("TOK_REF_ONLY", "").split(",") if os.environ.get("TOK_REF_ONLY") else None  # e.g. gemma4,qwen35
     refs = [make() for name, make in makers if keep is None or name in keep]
     corpus = build_corpus()
     print(f"corpus: {len(corpus)} strings, {sum(len(s) for s in corpus)} code points", file=sys.stderr)

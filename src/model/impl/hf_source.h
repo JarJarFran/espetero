@@ -21,6 +21,9 @@
 //   no norm shift (the family's norm weights stay zero-centred, the loader
 //   adds 1), and the MTP head kept as mtp.* with its fused experts split
 //   into mtp.layers.0.mlp.switch_mlp.*.
+//   Spark 2.5 and MiniCPM5 (minicpm5_moe): HF's names kept, no norm shift;
+//   MiniCPM5's per-expert tensors (model.layers.N.mlp.experts.E.*) stacked
+//   as model.layers.N.mlp.switch_mlp.{gate,up,down}_proj.weight.
 // Tensors that need new bytes (shifted norms, split or stacked experts) are
 // materialized on first use; large ones are kept only while they are among
 // the last few asked for (a loader converts each matrix before it asks for
@@ -67,11 +70,13 @@ class HFSource : public WeightSource {
     const json::Value& t = tc && tc->is_object() ? *tc : cfg;
     tied_ = cfg.get_bool("tie_word_embeddings", t.get_bool("tie_word_embeddings", false));
     spark_ = cfg.get_string("model_type", "") == "spark2_5";
+    ident_ = spark_ || cfg.get_string("model_type", "") == "minicpm5_moe";  // HF's names are the engine's
     qwen4_ = family::qwen4_type(cfg.get_string("model_type", "")) || family::qwen4_type(t.get_string("model_type", ""));
     static const std::regex mtp_fused(R"(^mtp\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$)");
     static const std::regex fused(R"(^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$)");
     static const std::regex single(R"(^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$)");
     static const std::regex g4fused(R"(^model\.language_model\.layers\.(\d+)\.experts\.(gate_up_proj|down_proj)$)");
+    static const std::regex single_ident(R"(^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$)");
     for (const std::string& n : raw_.names()) {
       std::smatch mm;
       if (!nf4.empty() && bnb_part(n)) continue;
@@ -112,8 +117,11 @@ class HFSource : public WeightSource {
         }
         continue;
       }
-      if (std::regex_match(n, mm, single)) {
-        const std::string key = "language_model.model.layers." + mm[1].str() + ".mlp.switch_mlp." + mm[3].str() + ".weight";
+      if (ident_ && nf4.count(n) && std::regex_match(n, mm, single_ident))
+        fail(n + ": bitsandbytes 4-bit experts are not supported (the dense layers are)");
+      if (std::regex_match(n, mm, single) || (ident_ && std::regex_match(n, mm, single_ident))) {
+        // MiniCPM5 (ident_): model.layers.N.mlp.experts.E.* stacked into model.layers.N.mlp.switch_mlp.*
+        const std::string key = (ident_ ? "model.layers." : "language_model.model.layers.") + mm[1].str() + ".mlp.switch_mlp." + mm[3].str() + ".weight";
         auto& v = stacks_[key];
         const size_t e = size_t(std::stoul(mm[2].str()));
         if (v.size() <= e) v.resize(e + 1);
@@ -133,7 +141,7 @@ class HFSource : public WeightSource {
         if (s.empty()) fail(dir + ": " + key + " misses an expert");
       map_[key] = {v[0], Kind::Stack};
     }
-    if (tied_) map_.erase(spark_ ? "lm_head.weight" : "language_model.lm_head.weight");
+    if (tied_) map_.erase(ident_ ? "lm_head.weight" : "language_model.lm_head.weight");
     if (lora_) {
       // every adapter matrix must name a matrix this source serves as itself (not a fused or stacked expert)
       std::set<std::string> plain;
@@ -425,7 +433,7 @@ class HFSource : public WeightSource {
     return false;
   }
   std::string mlx_name(const std::string& n) const {
-    if (spark_) return n.rfind("model.", 0) == 0 || n == "lm_head.weight" ? n : "";  // spark2_5: mlx-lm's names are HF's
+    if (ident_) return n.rfind("model.", 0) == 0 || n == "lm_head.weight" ? n : "";  // spark2_5, minicpm5_moe: mlx-lm's names are HF's
     if (n.rfind("model.language_model.", 0) == 0) return "language_model.model." + n.substr(21);
     if (n == "lm_head.weight") return "language_model.lm_head.weight";
     if (n.rfind("language_model.", 0) == 0) return n;
@@ -434,7 +442,7 @@ class HFSource : public WeightSource {
 
   SafetensorsSource raw_;
   std::unique_ptr<LoraAdapter> lora_;
-  bool tied_ = false, has_mtp_ = false, unsanitized_conv_ = false, spark_ = false, qwen4_ = false;
+  bool tied_ = false, has_mtp_ = false, unsanitized_conv_ = false, spark_ = false, ident_ = false, qwen4_ = false;
   std::map<std::string, Ref> map_;
   std::map<std::string, std::vector<std::string>> stacks_;
   mutable std::mutex mu_;
