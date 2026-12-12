@@ -18,7 +18,10 @@ chains and decode all see them as ordinary layers). The engine's layer count
 (ModelInfo::layers) becomes L + (n - 1)(B - A + 1).
 
 Restrictions while on: Qwen3.5/3.6 dense or MoE text path (not Qwen4-Exp,
-Gemma, Qwen3-Omni, LFM2, Spark); B < L - 1; no MTP head (loaded as `none`);
+Gemma, Qwen3-Omni, LFM2, LingSante, Spark: `loop_supported` in config.h; the
+families with their own layer code are listed once, in `shared_layer_loop`,
+since the save and the mix live in the shared layer loop); B < L - 1; no MTP
+head (loaded as `none`);
 the fused-norm decode GEMVs and the split-K norm fold are off (the mix sits
 between the block's last GEMM and the next layer's input norm).
 

@@ -2485,7 +2485,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // Decode-sized passes fuse the RMSNorms into the GEMVs that produce their
   // input: the residual-add GEMV's last threadgroup writes the normalized
   // fp16 rows, so no norm dispatch runs between layers.
-  const bool fuse = !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && !c.ling && !m.loop.on && m.fuse_norm && m.all_quant && gemv_path(m.tune, M) && M <= m.fuse_norm_max_m && n_patch == 0;
+  const bool fuse = !c.q4 && shared_layer_loop(c) && !m.loop.on && m.fuse_norm && m.all_quant && gemv_path(m.tune, M) && M <= m.fuse_norm_max_m && n_patch == 0;
   if (fuse) {
     // The kernels reset their arrival counters (the last threadgroup stores
     // 0); zeroing them here only re-establishes that after a failed pass. A
@@ -3005,7 +3005,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // partials stay in the GEMM workspace and the RMSNorm that follows adds them
   // into the residual itself (rmsnorm_addk: splitk_reduce_add's sums, then
   // rmsnorm's), one dispatch instead of two.
-  const bool nrm_fold = m.fuse_nrm && !fuse && !c.q4 && !c.gemma && !c.q3moe && !c.lfm2 && !c.ling && !m.loop.on;
+  const bool nrm_fold = m.fuse_nrm && !fuse && !c.q4 && shared_layer_loop(c) && !m.loop.on;
   SplitOut hpend;  // partials not yet added to s.h
   auto settle_h = [&]() {
     if (!hpend.splits) return;
@@ -4115,8 +4115,9 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     if (cm_total > 0) fail("LingSante: commit chains are not supported");
     ling_encode_layers(m, E, gp);
   }
-  // (The Qwen3.5-family layers; Gemma 4, the Qwen3-Omni thinker and LFM2 ran their own above.)
-  for (int li = 0; !c.gemma && !c.q3moe && !c.lfm2 && !c.ling && li < c.L; ++li) {
+  // (The shared per-layer loop; Gemma 4, the Qwen3-Omni thinker, LFM2 and LingSante ran their own above:
+  // config.h shared_layer_loop.)
+  for (int li = 0; shared_layer_loop(c) && li < c.L; ++li) {
     const Layer& L = m.layers[size_t(li)];
     const bool last_layer = li == c.L - 1 && prune;
     NormLink l_post, l_next;

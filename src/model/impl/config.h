@@ -218,6 +218,17 @@ struct Config {
   }
 };
 
+// The decoder layers run in run_forest's shared per-layer loop (forest.h).
+// Gemma 4, the Qwen3-Omni thinker, LFM2 and LingSante run their own layer code
+// instead, which the pieces built into the shared loop never reach (layer
+// repetition's save and mix, the fused-norm GEMVs, the split-K norm fold): a
+// family with its own layer code is added here, once.
+inline bool shared_layer_loop(const Config& c) { return !c.gemma && !c.q3moe && !c.lfm2 && !c.ling; }
+
+// Layer repetition (loop.h, docs/loops.md): the Qwen3.5/3.6 text path, i.e. the
+// shared layer loop without Qwen4-Exp's or Spark's own pieces.
+inline bool loop_supported(const Config& c) { return shared_layer_loop(c) && !c.q4 && !c.spark; }
+
 // The vision tower: Qwen3-VL's (LayerNorm blocks, learned interpolated
 // position table, 2x2 merger) or Gemma 4's (`gemma`: RMSNorm blocks with
 // q / k / v norms and a GeGLU MLP, two learned position tables (column, row)

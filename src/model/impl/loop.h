@@ -51,8 +51,10 @@ inline LoopSpec parse_loop_spec(const std::string& s) {
 inline void apply_loop(Model& m, const std::string& spec) {
   if (spec.empty() || spec == "none") return;
   Config& c = m.cfg;
-  if (c.q4 || c.gemma || c.q3moe || c.lfm2 || c.spark)
-    fail("--loop: the Qwen3.5-family text path only (not Qwen4-Exp, Gemma 4, Qwen3-Omni, LFM2, Spark)");
+  // The save and the mix sit in run_forest's shared layer loop: a family with its own layer code would
+  // run the repeated layers without them (config.h loop_supported).
+  if (!loop_supported(c))
+    fail("--loop: the Qwen3.5-family text path only (not Qwen4-Exp, Gemma 4, Qwen3-Omni, LFM2, LingSante, Spark)");
   if (m.mtp.present) fail("--loop: load without the MTP head (--mtp none)");
   if (int(m.layers.size()) != c.L || int(c.linear.size()) != c.L) fail("--loop: layer table does not match the config");
   const LoopSpec ls = parse_loop_spec(spec);

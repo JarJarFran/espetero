@@ -236,6 +236,11 @@ $(BUILD)/sampling_test: tests/sampling_test.cpp $(BUILD)/obj/engine/sampling.o
 $(BUILD)/pass_cost_test: tests/pass_cost_test.cpp $(BUILD)/obj/engine/pass_cost.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+# Layer repetition's family gate (config.h shared_layer_loop / loop_supported), CPU only.
+$(BUILD)/loop_family_test: tests/loop_family_test.cpp src/model/impl/config.h
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
 # Structured output: schema compiler, automaton, masks (on the cached
 # Qwen3.5 tokenizer when there is one; skipped otherwise).
 $(BUILD)/grammar_test: tests/grammar_test.cpp $(BUILD)/obj/engine/grammar.o $(BUILD)/obj/engine/json_schema.o \
@@ -321,7 +326,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
       $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test $(BUILD)/quant_lora_test $(BUILD)/lora_mlx_test \
-      $(BUILD)/pass_cost_test $(BUILD)/expert_gptq_test
+      $(BUILD)/pass_cost_test $(BUILD)/expert_gptq_test $(BUILD)/loop_family_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -351,6 +356,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
 	$(BUILD)/expert_gptq_test
 	$(BUILD)/lora_mlx_test
 	$(BUILD)/pass_cost_test
+	$(BUILD)/loop_family_test
 
 # espetero quantize --plan on a tiny synthetic BF16 checkpoint in a temporary directory (CPU only).
 .PHONY: quantize-plan-test
