@@ -296,7 +296,7 @@ $(BUILD)/ollama_test: tests/ollama_test.cpp $(BUILD)/obj/server/ollama.o $(BUILD
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # llama-server's command line (Unsloth Studio's launches) as espetero serve options.
-$(BUILD)/llama_compat_test: tests/llama_compat_test.cpp $(BUILD)/obj/server/llama_compat_cli.o
+$(BUILD)/llama_compat_test: tests/llama_compat_test.cpp $(BUILD)/obj/server/llama_compat_cli.o $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # The web chat page: its policy, its content, the browser guard.

@@ -143,6 +143,20 @@ int main() {
     check(has(d, "--lora /tmp"), "a LoRA directory: merged at load: " + joined(d));
   }
   {
+    // llama-server passes enable_thinking to the template, true unless turned off.
+    check(has(run({"-m", "m.gguf"}), "--thinking on"), "no reasoning option: thinking on, as llama-server");
+    check(has(run({"-m", "m.gguf", "--reasoning-budget", "8192"}), "--thinking on"), "a budget: thinking on");
+    check(has(run({"-m", "m.gguf", "--reasoning-budget", "0"}), "--thinking off"), "--reasoning-budget 0: thinking off");
+    check(has(run({"-m", "m.gguf", "--reasoning", "off"}), "--thinking off"), "--reasoning off: thinking off");
+    check(has(run({"-m", "m.gguf", "-rea", "auto"}), "--thinking on"), "--reasoning auto: thinking on");
+    const auto k = run({"-m", "m.gguf", "--chat-template-kwargs", "{\"enable_thinking\": false}"});
+    check(has(k, "--thinking off") && !has(k, "enable_thinking"), "kwargs enable_thinking false: thinking off: " + joined(k));
+    const auto j = run({"-m", "m.gguf", "--reasoning-budget", "0", "--chat-template-kwargs", "{\"enable_thinking\":true,\"x\":1}"});
+    check(has(j, "--thinking on"), "kwargs enable_thinking true wins over budget 0: " + joined(j));
+    const auto b = run({"-m", "m.gguf", "--chat-template-kwargs", "not json"});
+    check(has(b, "--thinking on") && !has(b, "not json"), "unreadable kwargs: ignored: " + joined(b));
+  }
+  {
     const auto t = run({"--list-devices"});
     check(t.exit_now && t.code == 0, "--list-devices prints and exits 0");
     const auto v = run({"--version"});

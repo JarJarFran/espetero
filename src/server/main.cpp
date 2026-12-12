@@ -287,7 +287,9 @@ void usage_all() {
                "  --reasoning-budget N  reasoning tokens a reply may write before its reasoning block is closed for it,\n"
                "                        after --reasoning-budget-message, so it answers from there (default -1: no budget;\n"
                "                        0: no reasoning); requests set their own with reasoning_budget_tokens\n"
-               "  --reasoning-budget-message TEXT  written before that close (default: none)\n\n"
+               "  --reasoning-budget-message TEXT  written before that close (default: none)\n"
+               "  --thinking MODE       auto (default: the chat template's own default), on or off: enable_thinking for\n"
+               "                        requests that set none (llama-server mode: on, as llama.cpp)\n\n"
                "structured output (no option):\n"
                "  response_format json_object / json_schema (chat, completions, Batch lines), Responses text.format and\n"
                "                        Anthropic output_config.format constrain the reply with a JSON grammar (masked tokens;\n"
@@ -522,6 +524,7 @@ json::Value effective_json(const EngineOptions& o, const std::string& repo = "")
   e.set("draft", o.draft_tokens >= 0 ? json::Value(int64_t(o.draft_tokens)) : json::Value("auto"));
   e.set("max-tokens", int64_t(o.default_max_tokens));
   e.set("reasoning-budget", int64_t(o.reasoning_budget));
+  e.set("thinking", o.default_thinking < 0 ? "auto" : o.default_thinking ? "on" : "off");
   e.set("adaptive-drafts", o.adaptive_drafts);
   e.set("draft-auto", o.draft_auto);
   e.set("siblings", int64_t(o.sibling_drafts));
@@ -634,6 +637,9 @@ EngineOptions engine_options(const Args& a) {
   o.reasoning_budget = a.i("reasoning-budget", -1);
   if (o.reasoning_budget < -1) config_error("--reasoning-budget: -1 (no budget), 0 (no reasoning) or a number of tokens");
   o.reasoning_budget_message = a.get("reasoning-budget-message");
+  if (const std::string t = a.get("thinking", "auto"); t == "on") o.default_thinking = 1;
+  else if (t == "off") o.default_thinking = 0;
+  else if (t != "auto") config_error("--thinking: auto, on or off");
   if (const char* v = std::getenv("ESPETERO_GPU_TOPK")) o.gpu_topk = *v == '1';
   if (const char* v = std::getenv("ESPETERO_CHAIN")) o.chain_steps = std::atoi(v);
   o.prefill_chunk = a.i("prefill-chunk", 2048);
@@ -1165,12 +1171,16 @@ void open_port(Listener& L, const Args& a) {
   }
   install_loading_routes(*L.server, !a.has("no-webui"));
   L.thread = std::thread([&L] { L.server->run(); });
-  std::fprintf(stderr, "[espetero] listening on http://%s:%d (requests get 503 until the model is ready)\n",
+  // As llama-server, nothing before the model is ready may read like llama.cpp's ready lines ("listening on",
+  // "starting the main loop", ...): Atomic Chat's core takes the first such line as ready and sends at once.
+  std::fprintf(stderr,
+               llama_compat::enabled() ? "[espetero] port open at http://%s:%d (requests get 503 until the model is ready)\n"
+                                       : "[espetero] listening on http://%s:%d (requests get 503 until the model is ready)\n",
                ho.host.find(':') != std::string::npos ? ("[" + ho.host + "]").c_str() : ho.host.c_str(), L.server->port());
   if (harness != "none" && a.cmd != "harness") print_harness(harness, client_base(ho.host, L.server->port()), !ho.api_key.empty());
   if (ho.api_key.empty() && !http::is_loopback_host(ho.host))
     std::fprintf(stderr,
-                 "[espetero] warning: listening on %s without --api-key: any client that can reach this port can use "
+                 "[espetero] warning: serving on %s without --api-key: any client that can reach this port can use "
                  "the server (only web pages are held back: requests must be addressed to localhost, 127.0.0.1, [::1] "
                  "or %s); set --api-key or ESPETERO_API_KEY\n",
                  ho.host.c_str(), ho.host.c_str());
@@ -1230,9 +1240,12 @@ int cmd_serve(const Args& a, Listener& L, const HarnessRun* h = nullptr) {
   std::signal(SIGTERM, on_signal);
   server.open();
   llama_compat::set_ready(true);
-  std::fprintf(stderr, "[espetero] ready: http://%s:%d\n",
-               L.opts.host.find(':') != std::string::npos ? ("[" + L.opts.host + "]").c_str() : L.opts.host.c_str(),
-               server.port());
+  const std::string shown_host =
+      L.opts.host.find(':') != std::string::npos ? "[" + L.opts.host + "]" : L.opts.host;
+  std::fprintf(stderr, "[espetero] ready: http://%s:%d\n", shown_host.c_str(), server.port());
+  if (llama_compat::enabled())  // llama.cpp's own ready line, for launchers that wait for it in the log
+    std::fprintf(stderr, "main: server is listening on http://%s:%d - starting the main loop\n", shown_host.c_str(),
+                 server.port());
   std::thread waiter;
   struct JoinWaiter {  // the harness has exited once this returns
     std::thread& t;

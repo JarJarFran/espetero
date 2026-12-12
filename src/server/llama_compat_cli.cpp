@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "../util/json.h"
 #include "llama_compat.h"
 #include "version.h"
 
@@ -85,8 +86,8 @@ const std::vector<Opt>& options() {
       {{"--slot-save-path"}, true, nullptr},
       {{"--chat-template"}, true, nullptr},
       {{"--chat-template-file"}, true, nullptr},
-      {{"--chat-template-kwargs"}, true, nullptr},
-      {{"--reasoning"}, true, nullptr},
+      {{"--chat-template-kwargs"}, true, ""},
+      {{"-rea", "--reasoning"}, true, ""},
       {{"--reasoning-format"}, true, nullptr},
       {{"--spec-draft-device", "-devd", "--device-draft"}, true, nullptr},
       {{"-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl"}, true, nullptr},
@@ -199,6 +200,8 @@ void print_help() {
       "--reasoning-budget N                       reasoning tokens before the reasoning block is closed for the reply\n"
       "                                           (default: -1, no budget; 0: no reasoning)\n"
       "--reasoning-budget-message MESSAGE         written before that close\n"
+      "-rea,  --reasoning [on|off|auto]           thinking for requests that do not say (default: auto, on)\n"
+      "--chat-template-kwargs STRING              read for enable_thinking (true / false) only\n"
       "--lora FNAME                               a LoRA adapter directory (PEFT or mlx_lm), merged at load\n"
       "--pooling {mean,last}                      embeddings pooling (default: last)\n\n"
       "----- server params -----\n\n"
@@ -251,6 +254,8 @@ Translated translate(int argc, char** argv) {
     given.insert(k);
   };
   std::string api_key;
+  std::string thinking;     // on / off from --reasoning or --chat-template-kwargs; empty: not said
+  bool budget_off = false;  // --reasoning-budget 0
   // Speculative decoding as llama-server takes it: none unless asked. --spec-type with an MTP
   // type (draft-mtp, mtp), an MTP head given with -md, or --spec-default (llama-server's
   // default drafting; what Unsloth Studio sends under Auto when it sees no MTP head baked into
@@ -343,6 +348,22 @@ Translated translate(int argc, char** argv) {
     } else if (n == "--reasoning-budget") {
       const long long v = std::atoll(val.c_str());
       if (v >= 0) add("reasoning-budget", std::to_string(v));
+      if (v == 0) budget_off = true;
+    } else if (n == "--reasoning") {
+      // llama-server's on / off / auto (auto: on where the template can think, as enable_thinking is then passed).
+      if (val == "on" || val == "off") thinking = val;
+      else if (val != "auto") std::fprintf(stderr, "[espetero] --reasoning %s: on, off or auto; ignored\n", val.c_str());
+    } else if (n == "--chat-template-kwargs") {
+      // Read for enable_thinking only; the other keys are not passed to the template.
+      json::Value kw;
+      try {
+        kw = json::parse(val);
+      } catch (...) {
+      }
+      const json::Value* et = kw.is_object() ? kw.get("enable_thinking") : nullptr;
+      if (et && et->is_bool()) thinking = et->as_bool() ? "on" : "off";
+      if (!kw.is_object() || kw.size() > (et ? 1u : 0u))
+        std::fprintf(stderr, "[espetero] --chat-template-kwargs %s: only enable_thinking is read\n", val.c_str());
     } else if (n == "--pooling") {
       if (val == "mean" || val == "last") add("embedding-pooling", val);
       else std::fprintf(stderr, "[espetero] --pooling %s: Espetero pools mean or last, ignored\n", val.c_str());
@@ -372,6 +393,9 @@ Translated translate(int argc, char** argv) {
   if (!given.count("max-tokens") && std::atoll(env("LLAMA_ARG_N_PREDICT").c_str()) > 0) add("max-tokens", env("LLAMA_ARG_N_PREDICT"));
   // No -n: llama-server's answer cap is none (until the end of the turn or the context).
   if (!given.count("max-tokens")) add("max-tokens", "-1");
+  // llama-server passes enable_thinking to the chat template, true unless turned off (--reasoning off,
+  // enable_thinking false in --chat-template-kwargs, or --reasoning-budget 0): the same default here.
+  add("thinking", !thinking.empty() ? thinking : budget_off ? "off" : "on");
   if (spec == Spec::Off) add("speculation", "off");
   else if (spec == Spec::Lookup && !given.count("draft")) add("draft", "0");
   if (api_key.empty()) api_key = env("LLAMA_API_KEY");

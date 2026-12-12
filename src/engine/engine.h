@@ -127,6 +127,10 @@ struct EngineOptions {
   // reasoning_budget_tokens (or thinking_budget_tokens; Anthropic's thinking.budget_tokens).
   int reasoning_budget = -1;
   std::string reasoning_budget_message;
+  // Thinking for requests that do not say (--thinking): -1 the chat template's own default, 0 off,
+  // 1 on (enable_thinking in the template's context, as llama-server passes it). A request's
+  // enable_thinking, chat_template_kwargs.enable_thinking or thinking.type wins.
+  int default_thinking = -1;
   // Image budgets: the "standard" detail (~1 MP: a good balance of detail and
   // time) and "max", the processor's
   // own ceiling for Qwen-VL towers (mlx-vlm's default budget). Per request,
