@@ -94,6 +94,14 @@ struct Config {
   int mla_rank = 0, nope = 0, vd = 0, n_dense = 0, n_group = 1, topk_group = 1;
   float route_scale = 1.0f, kda_lb = -5.0f;
   std::vector<float> lim_e, lim_s;
+  // MiniCPM5 MoE (`minicpm5_moe`, MiniCPM5-15B-A2.5B; minicpm5.h): gated GQA
+  // attention in every layer (head dim HD rotated whole, RoPE theta, no q / k
+  // norms, the output times sigmoid of the gate half of each head's q_gate_proj
+  // rows); the first n_dense layers a dense SwiGLU MLP of width I, the others
+  // k of E experts routed as LingSante's (sigmoid scores + correction bias in
+  // n_group groups, renormalized, times route_scale) plus an ungated shared
+  // expert of width I_shared. Runs on the Qwen3-Omni path: q3moe is set too.
+  bool mcp5 = false;
 
   int W() const { return hc * D; }  // residual width per token
   int C() const { return lfm2 ? D : 2 * Hk * Dk + Hv * Dv; }  // conv channels

@@ -15,7 +15,8 @@
 //   LFM2 (lfm2, lfm2_vl: LFM2.5-VL and the d1 decision models), DeepSeek-V4.1
 //   (deepseek_v41), GLM-5.3-Flash (glm5_next, glm5_next_text: text only),
 //   Inkling 2 (inkling2_loop: TML-d24-varloop-research, Inkling 2 Mini; text only),
-//   MiniCPM-OCR (minicpm_ocr: its text_config is qwen3_5_text) and VideoJev
+//   MiniCPM-OCR (minicpm_ocr: its text_config is qwen3_5_text), MiniCPM5
+//   (minicpm5_moe: MiniCPM5-15B-A2.5B, text only) and VideoJev
 //   (videojev: a qwen3_5 backbone_config).
 //   GGUF general.architecture: qwen35, qwen35moe, gemma4, qwen4exp, glm5-next.
 #pragma once
@@ -44,7 +45,7 @@ inline bool mlx_type_supported(std::string_view t) {
   return t.substr(0, 7) == "qwen3_5" || qwen4_type(t) || t == "gemma4" || t == "gemma4_text" ||
          t == "gemma4_unified" || t == "gemma4_unified_text" || t == "qwen3_omni_moe" || t.substr(0, 12) == "deepseek_v41" ||
          t == "lfm2" || t == "lfm2_vl" || t == "bailing_moe_v3_vl" || t == "spark2_5" || t.substr(0, 9) == "glm5_next" ||
-         t.substr(0, 13) == "inkling2_loop" || t == "videojev";
+         t.substr(0, 13) == "inkling2_loop" || t == "videojev" || t == "minicpm5_moe";
 }
 
 inline bool gguf_arch_supported(std::string_view a) {
@@ -56,7 +57,8 @@ inline std::string unsupported_mlx(const std::string& path, const std::string& m
          "; it runs the Qwen3.5 family (qwen3_5, qwen3_5_moe: Qwen3.5, Qwen3.6, Qwen3.8, and finetunes such as "
          "Ornith 1.5), Qwen3.8-Flash-Next (qwen4_exp), Gemma 4 (gemma4: 31B, 26B-A4B; gemma4_unified: 12B), LFM2 / LFM2-VL "
          "(lfm2, lfm2_vl: LFM2.5-VL and d1 decision models), DeepSeek-V4.1 (deepseek_v41), GLM-5.3-Flash (glm5_next), "
-         "Inkling 2 (inkling2_loop), Spark-X2.5 / X2.6 (spark2_5), MiniCPM-OCR (minicpm_ocr) and Cloudflare Clef classifiers";
+         "Inkling 2 (inkling2_loop), Spark-X2.5 / X2.6 (spark2_5), MiniCPM-OCR (minicpm_ocr), MiniCPM5 (minicpm5_moe) and "
+         "Cloudflare Clef classifiers";
 }
 
 inline std::string unsupported_gguf(const std::string& path, const std::string& arch) {

@@ -368,7 +368,9 @@ INSTANTIATE_G4A("g4_attention256_r2_g4", 256, 4, 1, 2)
 // Single-row tiles need no window mask: the planner starts a sliding tile at
 // its row's first visible key. Writes g4_attention's partial record (one
 // threadgroup per KV head: p.Hkv = KV heads) or the output.
-template <int HD, int G>
+// SPLIT > 1: SPLIT threadgroups share one cached KV head (tgid.x = KV head x SPLIT + group;
+// p.Hkv counts the groups): MiniCPM5's GQA 16 runs as 2 groups of 8 query heads.
+template <int HD, int G, int SPLIT = 1>
 kernel void g4_attention_dec(
     device const half* Q [[buffer(0)]],
     device const half* Kb [[buffer(1)]],
@@ -419,7 +421,8 @@ kernel void g4_attention_dec(
   float m_run = -INFINITY, l_run = 0.0f;
 
   const ulong blk_halves = ulong(p.bt) * p.kv_ld;
-  device const half* kvl = kv + p.kv_base + kvh * HD;
+  const int kvr = kvh / SPLIT;  // cached KV head
+  device const half* kvl = kv + p.kv_base + kvr * HD;
   const int n_slot = tile.k1 - tile.k0;
   const int n_keys = n_slot + (tile.last ? 1 : 0);  // + the row's own key
   // Key (which 0) or value (1) row of tile key j < n_keys.
@@ -429,7 +432,7 @@ kernel void g4_attention_dec(
       const ulong b = p.ring ? ulong(tree.table + (jj / p.bt) % p.ring) : ulong(blocks[tree.table + jj / p.bt]);
       return kvl + (b * 2 + which) * blk_halves + ulong(jj % p.bt) * p.kv_ld;
     }
-    return (which ? Vb : Kb) + ulong(tree.base) * p.kv_ld + kvh * HD;
+    return (which ? Vb : Kb) + ulong(tree.base) * p.kv_ld + kvr * HD;
   };
   const int n_iter = ((n_keys + 7) / 8 + KP - 1) / KP;  // the same in every simdgroup (barriers)
   for (int it = 0; it < n_iter; ++it) {
@@ -549,6 +552,11 @@ kernel void g4_attention_dec(
   }
 }
 
+#define INSTANTIATE_G4D_NAMED(NAME, HD, G, SPLIT)                                                      \
+  template [[host_name(NAME)]] kernel void g4_attention_dec<HD, G, SPLIT>(                             \
+      device const half*, device const half*, device const half*, device const half*, device const int*, \
+      device const int4*, device const int4*, device half*, constant G4AttnParams&, device const G4Tile*, \
+      device const AttnTree*, device float*, uint2, uint, uint);
 #define INSTANTIATE_G4D(HD, G)                                                                         \
   template [[host_name("g4_attention_dec" #HD "_g" #G)]] kernel void g4_attention_dec<HD, G>(          \
       device const half*, device const half*, device const half*, device const half*, device const int*, \

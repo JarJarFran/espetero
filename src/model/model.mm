@@ -485,7 +485,7 @@ class MetalModel final : public NativeModel {
       I.commit = (v == nullptr || std::atoi(v) != 0) && !m.cfg.gemma && !m.cfg.q3moe && !m.cfg.lfm2 && !m.cfg.ling;  // Qwen4-Exp too; not Gemma 4, Qwen3-Omni, LFM2
     }
     I.end_ids = m.cfg.eos_ids;  // Gemma 4: <eos>, <turn|>, <|tool_response>
-    if (m.cfg.q3moe) I.family = "qwen3_omni_moe";
+    if (m.cfg.q3moe) I.family = m.cfg.mcp5 ? "minicpm5_moe" : "qwen3_omni_moe";
     if (m.cfg.gemma) {
       I.family = m.cfg.spark ? "spark2_5" : "gemma4";
       I.kv_heads = c.Hkv_g;  // the paged pool's (global layers'); the sliding layers' rings are slot state
@@ -1075,8 +1075,8 @@ class MetalModel final : public NativeModel {
   }
 
   void set_activation_sink(ActivationSink* sink) override {
-    if (sink && ((m_.cfg.gemma && m_.cfg.E) || m_.cfg.q3moe || m_.cfg.lfm2))
-      fail("calibration taps: Qwen3.5-family (with Qwen4-Exp), dense Gemma 4 and LingSante models only");
+    if (sink && ((m_.cfg.gemma && m_.cfg.E) || (m_.cfg.q3moe && !m_.cfg.mcp5) || m_.cfg.lfm2))
+      fail("calibration taps: Qwen3.5-family (with Qwen4-Exp), dense Gemma 4, LingSante and MiniCPM5 models only");
     m_.tap_sink = sink;
   }
   void set_profile(bool on) override {
@@ -1155,7 +1155,7 @@ class MetalModel final : public NativeModel {
     }
     gemm_pipelines(m.lm_head, list, m.fma34, m.tune.gemm_var);
     if (m.cfg.gemma) g4_pipelines(m, list);
-    if (m.cfg.q3moe) q3m_pipelines(m, list);
+    if (m.cfg.q3moe) m.cfg.mcp5 ? mcp5_pipelines(m, list) : q3m_pipelines(m, list);
     if (m.cfg.lfm2) lfm2_pipelines(m, list);
     if (m.cfg.ling) ling_pipelines(m, list);
     for (const char* k : {"embed_q4", "embed_q8", "embed_f16", "rmsnorm", "rmsnorm_addk", "conv_prep", "conv_state_save",

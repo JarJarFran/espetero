@@ -749,6 +749,7 @@ inline std::string find_mmproj(const std::string& gguf_path) {
 #include "lfm2_load.h"
 #include "ling_load.h"
 #include "minicpm_load.h"
+#include "minicpm5_load.h"
 
 namespace espetero::native {
 
@@ -916,6 +917,21 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     m.format = "mlx";
     m.cfg = config_from_qwen3_omni(src.config());
     load_qwen3_omni(m, src, want_vision);
+    return;
+  }
+  if (is_minicpm5_type(src.config().get_string("model_type", ""))) {  // MiniCPM5 MoE (minicpm5_load.h): no MTP head
+    if (!mtp.empty() && mtp != "none") fail("--mtp: MiniCPM5 has no MTP head (prompt lookup drafts only)");
+    m.cfg = config_from_minicpm5(src.config());
+    if (src.has("model.layers." + std::to_string(m.cfg.n_dense) + ".mlp.experts.0.gate_proj.weight")) {
+      // the BF16 release as transformers writes it (espetero quantize's calibration): per-expert tensors stacked
+      HFSource hf(path, lora);
+      m.format = "hf";
+      load_minicpm5(m, hf);
+    } else {
+      if (!lora.empty()) no_lora("a converted MiniCPM5 checkpoint");
+      m.format = src.config().get("quantization") ? "mlx" : "hf";
+      load_minicpm5(m, src);
+    }
     return;
   }
   if (is_ling_type(src.config().get_string("model_type", ""))) {  // LingSante-3.1-air-VL (ling_load.h): no MTP head

@@ -505,6 +505,34 @@ Geometry spark_geometry(const json::Value& tc) {
   return g;
 }
 
+// MiniCPM5 (minicpm5_moe): config_from_minicpm5's reading (src/model/impl/minicpm5_load.h)
+// and validate_minicpm5's checks; every layer full attention, no linear state.
+Geometry minicpm5_geometry(const json::Value& tc) {
+  Geometry g;
+  g.D = int(tc.get_int("hidden_size", 0));
+  g.I = int(tc.get_int("intermediate_size", 0));
+  g.L = g.n_full = int(tc.get_int("num_hidden_layers", 0));
+  g.H = int(tc.get_int("num_attention_heads", 0));
+  g.Hkv = int(tc.get_int("num_key_value_heads", 0));
+  g.HD = int(tc.get_int("head_dim", g.H ? g.D / g.H : 0));
+  g.Hk = g.Hv = 0;
+  g.V = int(tc.get_int("vocab_size", 0));
+  g.E = int(tc.get_int("n_routed_experts", tc.get_int("num_experts", 0)));
+  g.k = int(tc.get_int("num_experts_per_tok", 0));
+  g.Ie = int(tc.get_int("moe_intermediate_size", 0));
+  g.I_shared = int(tc.get_int("n_shared_experts", 1)) * g.Ie;
+  g.known = g.D > 0 && g.L > 0 && g.V > 0;
+  if (!g.D || !g.I || !g.L || !g.H || !g.Hkv || !g.V || !g.E)
+    g.unsupported = "incomplete MiniCPM5 configuration";
+  else if (g.HD != 128 || g.H % g.Hkv)
+    g.unsupported = "unsupported MiniCPM5 attention (head dim 128)";
+  else if (const int G = g.H / g.Hkv; G != 1 && G != 2 && G != 4 && G != 8 && G != 16)
+    g.unsupported = "unsupported MiniCPM5 GQA group " + std::to_string(G);
+  else if (g.E > 1024 || g.k < 1 || g.k > 16 || g.Ie % 64 || g.D % 64 || g.I % 64 || !g.I_shared)
+    g.unsupported = "unsupported MiniCPM5 mixture-of-experts geometry";
+  return g;
+}
+
 Geometry geometry_from_config(const json::Value& root0) {
   Geometry g;
   if (!root0.is_object()) return g;
@@ -518,6 +546,7 @@ Geometry geometry_from_config(const json::Value& root0) {
       if (top == t || text == t) return gemma_geometry(root, tc);
     if (top == "lfm2" || top == "lfm2_vl" || text == "lfm2") return lfm2_geometry(tc);
     if (top == "spark2_5" || text == "spark2_5") return spark_geometry(tc);
+    if (top == "minicpm5_moe" || text == "minicpm5_moe") return minicpm5_geometry(tc);
   }
   g.D = int(tc.get_int("hidden_size", 0));
   g.I = int(tc.get_int("intermediate_size", 0));

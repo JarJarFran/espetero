@@ -2271,6 +2271,7 @@ struct RouteTrace {
 #include "qwen3_omni.h"
 #include "lfm2.h"
 #include "ling.h"
+#include "minicpm5.h"
 
 namespace espetero::native {
 
@@ -2401,7 +2402,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     }
     if (b.commit_chain > 0 && T.NL == 0) fail("commit_chain without leaves");
     if (c.gemma && b.commit_chain > 0) fail("commit_chain: not supported for Gemma 4");
-    if (c.q3moe && b.commit_chain > 0) fail("commit_chain: not supported for qwen3_omni_moe");
+    if (c.q3moe && b.commit_chain > 0) fail(c.mcp5 ? "commit_chain: not supported for minicpm5_moe" : "commit_chain: not supported for qwen3_omni_moe");
     if (c.lfm2 && b.commit_chain > 0) fail("commit_chain: not supported for LFM2");
     if (c.ling && b.commit_chain > 0) fail("commit_chain: not supported for LingSante");
     if (c.gemma && b.root_pos) fail("explicit positions: not supported for Gemma 4");
@@ -2511,7 +2512,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   // Calibration taps: prefill-sized plain passes of the Qwen3.5-family, dense
   // Gemma 4 and LingSante (its MLP side: ling.h) layers (no pruned last layer:
   // every row reaches every matrix).
-  m.tap_pass = m.tap_sink && !fuse && !prune && M > 8 && !(c.gemma && c.E) && !c.q3moe && !c.lfm2 &&
+  m.tap_pass = m.tap_sink && !fuse && !prune && M > 8 && !(c.gemma && c.E) && !(c.q3moe && !c.mcp5) && !c.lfm2 &&
                !(c.q4 && !m.xpool.empty());  // (Qwen4-Exp: no expert cache, whose slots replace the expert ids)
   m.tap_recs.clear();
   m.tap_used = 0;
@@ -2901,9 +2902,9 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     upload(meta.ring_copies, rc);
     n_ring_saves = rs.size();
     n_ring_copies = rc.size();
-  } else if (c.q3moe) {  // the Qwen3-Omni thinker: Gemma 4's planner without a window (qwen3_omni.h)
+  } else if (c.q3moe) {  // the Qwen3-Omni thinker and MiniCPM5: Gemma 4's planner without a window (qwen3_omni.h, minicpm5.h)
     for (TreePlan& T : trees) g4g.trees.push_back({T.base, T.P, T.read_table, T.M});
-    g4_plan_tiles(g4g, c.Hkv, m.attn_split, 0, pos);
+    g4_plan_tiles(g4g, c.mcp5 ? c.Hkv * mcp5_split(c) : c.Hkv, m.attn_split, 0, pos);
     upload(meta.a_trees, g4g.trees);
     upload(meta.a_tiles, g4g.tiles);
     upload(meta.a_comb, g4g.combine);
@@ -4065,7 +4066,8 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     qp.pos = meta.pos.buf;
     qp.readout_rows = meta.readout_rows.buf;
     qp.vis_rows = n_patch / 4;
-    q3m_encode_layers(m, E, qp);
+    if (c.mcp5) mcp5_encode_layers(m, E, qp);  // MiniCPM5 (minicpm5.h)
+    else q3m_encode_layers(m, E, qp);
   }
   if (c.lfm2) {  // LFM2 decoder layers (lfm2.h)
     Lfm2PassIn lp;
