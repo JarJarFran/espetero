@@ -195,6 +195,7 @@ PUBLIC_TEMPLATES = {
     "705345721970da40e6aa56db548a46ecd1d8d94a5418808fa180ac19ee77a9ba": ("XHToken__Spark-X2.5-4B-6bit", "XHToken/Spark-X2.5-4B (6-bit MLX conversion)", "apache-2.0"),
     "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4": ("zai-org__GLM-5.3-Flash", "zai-org/GLM-5.3-Flash", "mit"),
     "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f": ("Qwen__Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B (tokenizer-compat/chat_template.jinja, CRLF read as LF)", "apache-2.0"),
+    "f921403fdf57b3c8ee5bfef4c8ede0260a80c89e1e4f51b2bf13f5fbdf707a55": ("openbmb__MiniCPM5-15B-A2.5B", "openbmb/MiniCPM5-15B-A2.5B", "apache-2.0"),
 }
 SYNTHETIC_ORIGINS = {
     "synthetic__mistral_style": ("synthetic, after mistralai/Mistral-7B-Instruct-v0.3", "apache-2.0"),
@@ -466,6 +467,28 @@ def scenarios():
                              t("results", tool_call_id="bs1")], [WEATHER_TOOL],
         {"builtin_tools": ["brave_search", "wolfram_alpha", "code_interpreter"]})
     add("kw_model_identity", [u("who are you?")], None, {"model_identity": "You are Espetero.", "reasoning_effort": "high"})
+    # MiniCPM5: <tool_def_sep> in the system prompt, argument values of every JSON type (CDATA around <, & and
+    # newlines), reasoning and calls in one turn, a blank string argument, tool results in a row.
+    add("tool_def_sep", [s("You are a helper.\n<tool_def_sep>\nBe brief."), u("Weather in Oslo?")], [WEATHER_TOOL])
+    add("tool_args_cdata", [
+        u("Do it all"),
+        a(None, reasoning_content="Two calls.", tool_calls=[
+            tc("book_trip", {"origin": {"name": "A<B", "code": "x&y"}, "dest": {"name": "Rome"}, "budget": 0,
+                             "mode": "rail", "flex": False, "legs": [], "note": "", "zip": "007", "ratio": -1.5e-3,
+                             "multi": "line 1\nline 2", "uni": "日本 😀 \"q\" \\"}, "m1"),
+            tc("get_weather", {"city": "Lyon"}, "m2")]),
+        t("booked", tool_call_id="m1"),
+        t({"temp": 9}, tool_call_id="m2"),
+        t([{"type": "text", "text": "extra"}]),
+        u("And now?"),
+    ], [REF_TOOL, WEATHER_TOOL])
+    add("think_content_and_calls", [
+        u("Weather?"),
+        a("<think>\nI should call.\n</think>\n\nChecking.", tool_calls=[tc("get_weather", {"city": "Oslo"}, "k1")]),
+        t("cold", tool_call_id="k1"),
+    ], [WEATHER_TOOL])
+    add("tool_call_blank_str_args", [u("time?"), a("", tool_calls=[tc("calc", "  ", "z1", wrap=False)]), t("now")],
+        [PLAIN_TOOL])
     add("alternating_tools", [s("sys"), u("q1"), a(None, tool_calls=[tc("get_weather", {"city": "Oslo"}, "call00001")]),
                               t("cold", tool_call_id="call00001"), a("It is cold."), u("q2")], [WEATHER_TOOL])
     # expected errors
@@ -955,9 +978,10 @@ def render_case(template, messages, tools, agp, kwargs, special_tokens):
         return {"error": {"type": type(e).__name__, "message": str(e)}}
 
 
-def build_fixtures(random_per_template=40, merge=False):
+def build_fixtures(random_per_template=40, merge=False, only=None):
     """merge: templates not found on this machine keep their existing fixtures (manifest entries,
-    cases, .jinja files) instead of being dropped; the rendered ones replace theirs."""
+    cases, .jinja files) instead of being dropped; the rendered ones replace theirs. only: the
+    fixture names to render (the others keep theirs, as with merge)."""
     warnings.filterwarnings("ignore")
     logging.disable(logging.WARNING)
     _pin_clock()
@@ -975,13 +999,15 @@ def build_fixtures(random_per_template=40, merge=False):
 
     missing = sorted(v[0] for h, v in PUBLIC_TEMPLATES.items() if h not in found)
     if missing:
-        print("not on this machine (%s):" % ("their existing fixtures kept" if merge else "kept out of the fixtures"),
+        print("not on this machine (%s):" % ("their existing fixtures kept" if merge or only is not None else "kept out of the fixtures"),
               ", ".join(missing), file=sys.stderr)
-    entries = sorted(((h, info) for h, info in found.items() if h in PUBLIC_TEMPLATES),
+    entries = sorted(((h, info) for h, info in found.items()
+                      if h in PUBLIC_TEMPLATES and (only is None or PUBLIC_TEMPLATES[h][0] in only)),
                      key=lambda kv: PUBLIC_TEMPLATES[kv[0]][0])
+    extra = {k: v for k, v in EXTRA_TEMPLATES.items() if only is None or k in only}
     old_order = {}
-    if merge:  # the existing tables stay as they are (kept cases keep their indices), new renders dedup against them
-        rendered = {PUBLIC_TEMPLATES[h][0] for h, _ in entries} | set(EXTRA_TEMPLATES)
+    if merge or only is not None:  # the existing tables stay as they are (kept cases keep their indices), new renders dedup against them
+        rendered = {PUBLIC_TEMPLATES[h][0] for h, _ in entries} | set(extra)
         try:
             with open(os.path.join(FIXTURES, "manifest.json"), encoding="utf-8") as f:
                 old_manifest = json.load(f)
@@ -998,7 +1024,7 @@ def build_fixtures(random_per_template=40, merge=False):
         old_order = {m["name"]: i for i, m in enumerate(old_manifest)}
         manifest.extend(m for m in old_manifest if m["name"] not in rendered)
         cases.extend(c for c in old["cases"] if c["template"] not in rendered)
-    for xname, text in EXTRA_TEMPLATES.items():
+    for xname, text in extra.items():
         entries.append((hashlib.sha256(text.encode("utf-8")).hexdigest(),
                         {"text": text, "sources": ["synthetic:" + xname], "synthetic": True}))
     for h, info in entries:
@@ -1169,6 +1195,8 @@ def main():
     ap.add_argument("--out", default=FIXTURES, help="output directory (default: tests/ref/tmpl_fixtures)")
     ap.add_argument("--merge", action="store_true",
                     help="keep the existing fixtures of templates not on this machine (add or refresh the rest)")
+    ap.add_argument("--only", metavar="NAMES",
+                    help="render only these templates (comma-separated fixture names); the others keep their fixtures")
     args = ap.parse_args()
     FIXTURES = args.out
     if args.gen_unicode:
@@ -1178,7 +1206,8 @@ def main():
     warnings.filterwarnings("ignore")
     logging.disable(logging.WARNING)
     snippets = build_snippets()
-    manifest, cases = build_fixtures(args.random, merge=args.merge)
+    manifest, cases = build_fixtures(args.random, merge=args.merge,
+                                     only=set(args.only.split(",")) if args.only else None)
     per = {}
     for c in cases:
         k = per.setdefault(c["template"], [0, 0])
