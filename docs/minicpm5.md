@@ -70,3 +70,33 @@ after every layer of each multi-row pass; `ESPETERO_MCP5_LAYERS=N` runs the firs
 - `espetero serve` on the release: thinking (reasoning split into `reasoning_content`), `enable_thinking: false`,
   tool calls with `tool_choice` auto and required (arguments typed by the schema: `{"city":"Málaga","days":3}`),
   the turn after a tool result, streaming equal to the plain reply, a multi-turn chat and a raw completion.
+
+## 5. LaneQuant
+
+`espetero quantize` reads the BF16 release (by repo id or path) and writes EQ files. On this model the presets
+encode each routed expert with its own GPTQ pass, as on Qwen4-35B-A3B (`model_preset`: `+imat` expert rules
+become `+gptq`). The calibration is Espetero's forward of the release over mlx-lm's `calibration_v5.txt`
+(116,736 tokens); `--calib-experts q8` keeps its peak at 34 GB (fp16 experts: about 42 GB).
+
+```bash
+espetero quantize --model openbmb/MiniCPM5-15B-A2.5B --calib-only --calib-experts q8 --calib-out calib.safetensors
+espetero quantize --model openbmb/MiniCPM5-15B-A2.5B --calib calib.safetensors --preset eq6h --out MiniCPM5-15B-A2.5B-EQ6H
+espetero quantize --model openbmb/MiniCPM5-15B-A2.5B --calib calib.safetensors --preset eq4dhc --out MiniCPM5-15B-A2.5B-EQ4DHC
+```
+
+KLD against the fp32 reference (§4), 258,048 tokens, M1 Max, 12 Dec 2026:
+
+| File | Routed experts | Size | Bits/weight | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
+|:--|:--|--:|--:|--:|--:|--:|--:|--:|
+| BF16 release, served (8-bit expert copies) | 8-bit | 30.0 GB on disk | 16 | 0.0014 | 0.0003 | 0.015 | 98.7 % | 1.0005 |
+| `eq6h` | EQ6 | 12.66 GB | 6.75 | 0.0031 | 0.0009 | 0.030 | 97.9 % | 0.9995 |
+| `eq4dhc` | gate/up EQ4 codebook, down EQ5 | 9.83 GB | 5.24 | 0.0108 | 0.0032 | 0.115 | 96.1 % | 1.0026 |
+| `eq4dh` | gate/up EQ4, down EQ5 | 9.83 GB | 5.24 | 0.0125 | 0.0037 | 0.132 | 95.8 % | 1.0065 |
+| `eq4dh`, imatrix experts (before `+gptq`) | gate/up EQ4, down EQ5 | 9.83 GB | 5.24 | 0.0149 | 0.0047 | 0.149 | 95.3 % | 1.0037 |
+
+Everything but the experts is EQ8 (attention, the shared expert, layer 0's dense MLP), the embedding and LM head
+MLX 8-bit, routers and norms BF16. Paired over the 64 windows (10,000 bootstrap samples): per-expert GPTQ lowers
+eq4dh's KLD by 16.2 % (95 % interval 14.2 % to 18.2 %, lower in 97 % of the windows), and the codebook (eq4dhc)
+another 13.4 % (11.3 % to 15.4 %, 95 % of the windows). Encoding time on the M1 Max (all cores): eq6h 10 min,
+eq4dh 7 min, eq4dhc 34 min (the codebook fit); peak footprint 3-3.6 GB. `eq4dhb` and `eq3dhb` carry
+Qwen3.6-35B-A3B's per-layer moves and are not meant for this model.

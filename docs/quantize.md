@@ -260,6 +260,8 @@ runs on the GPU. Measured with `/usr/bin/time -l`:
 | Qwen3.8-27B `eqd6-27b` (single-threaded BLAS) | M4 Max | 43 min | 12 GB |
 | Qwen3.5-9B `eqd4m` / `eqd4l` / `eqd5` / `eqd6` (single-threaded BLAS) | M1 Max | 34 / 31 / 23 / 19 min | 11 GB |
 | Spark-X2.6-4B c3 / c4 (single-threaded BLAS) | M1 Max | 27 / 16 min | 3 GB |
+| MiniCPM5-15B-A2.5B calibration capture (`--calib-only --calib-experts q8`, 117K tokens) | M1 Max | 8 min | 34 GB |
+| MiniCPM5-15B-A2.5B `eq6h` / `eq4dh` / `eq4dhc` (per-expert GPTQ, all cores) | M1 Max | 10 / 7 / 34 min | 3 / 3 / 3.6 GB |
 | Qwen3.8-Flash-Next `fnx4h` rules / `fnxmix` / `fnxvq` (all cores) | M4 Max | 70 / 88 / 117 min | 12 / 15 / 12 GB |
 
 The BF16 source is memory-mapped: the resident size grows with the pages the

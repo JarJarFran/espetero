@@ -304,28 +304,34 @@ bool known_preset(const std::string& p) {
   return ends_with(p, "c") && b.find('4') != std::string::npos && std::find(kPresets.begin(), kPresets.end(), b) != kPresets.end();
 }
 
-bool qwen4_moe_model(const std::string& dir) {
-  if (dir.empty() || !std::filesystem::exists(dir + "/config.json")) return false;
+// The model_type of the checkpoint in `dir` (or its text_config's), "" when there is none.
+std::string model_type_of(const std::string& dir) {
+  if (dir.empty() || !std::filesystem::exists(dir + "/config.json")) return "";
   const json::Value c = json::parse(native::read_file(dir + "/config.json"));
   const json::Value* t = c.get("text_config");
-  auto is = [](const std::string& m) { return m.rfind("qwen4_moe", 0) == 0; };
-  return is(c.get_string("model_type", "")) || (t && t->is_object() && is(t->get_string("model_type", "")));
+  if (t && t->is_object() && !t->get_string("model_type", "").empty()) return t->get_string("model_type", "");
+  return c.get_string("model_type", "");
 }
 
-// A preset's rules for the model in `dir` ("": none). Qwen4-35B-A3B (qwen4_moe): the routed experts take
-// per-expert GPTQ (+gptq for +imat; encode.cpp ExpertGptq), and eq4dhb moves down_proj's EQ5 from layers
-// 32-39 to 24-31 (a block probe on this model: q8 experts laid over eq4dhb one 8-layer block at a time).
-// KLD against the fp32 BF16 reference, same sizes: eq4dhb-ple8 0.02673 -> 0.02533, eq3dhb-ple8 0.05463 ->
-// 0.05094 (docs/qwen4_exp.md 11.9). Other models: as preset() / dense_preset() (not measured there).
+bool qwen4_moe_model(const std::string& dir) { return model_type_of(dir).rfind("qwen4_moe", 0) == 0; }
+bool minicpm5_model(const std::string& dir) { return model_type_of(dir) == "minicpm5_moe"; }
+
+// A preset's rules for the model in `dir` ("": none). Qwen4-35B-A3B (qwen4_moe) and MiniCPM5 (minicpm5_moe):
+// the routed experts take per-expert GPTQ (+gptq for +imat; encode.cpp ExpertGptq). On Qwen4-35B-A3B eq4dhb
+// also moves down_proj's EQ5 from layers 32-39 to 24-31 (a block probe on this model: q8 experts laid over
+// eq4dhb one 8-layer block at a time). KLD against the fp32 BF16 reference, same sizes: Qwen4 eq4dhb-ple8
+// 0.02673 -> 0.02533, eq3dhb-ple8 0.05463 -> 0.05094 (docs/qwen4_exp.md 11.9); MiniCPM5-15B-A2.5B eq4dh
+// 0.01487 -> 0.01246 (docs/minicpm5.md 5). Other models: as preset() / dense_preset() (not measured there).
 std::string model_preset(const std::string& name, const std::string& dir, int layers) {
   if (is_dense_preset(name)) return dense_preset(name, layers);
   std::string r = preset(name);
-  if (name.rfind("fnx", 0) == 0 || !qwen4_moe_model(dir)) return r;
+  const bool q4 = qwen4_moe_model(dir);
+  if (name.rfind("fnx", 0) == 0 || !(q4 || minicpm5_model(dir))) return r;
   std::vector<std::string> v = split(r, ';');
   for (std::string& x : v)
     if (x.find("switch_mlp") != std::string::npos && x.find("=eql:") != std::string::npos && ends_with(x, "+imat"))
       x = x.substr(0, x.size() - 5) + "+gptq";
-  if (name == "eq4dhb") {
+  if (name == "eq4dhb" && q4) {
     size_t nrout = 0;
     for (const std::string& x : v) nrout += ends_with(x, "=bf16") ? 1 : 0;
     std::vector<std::string> mine;
@@ -1034,6 +1040,9 @@ const Measured kMeasured[] = {
     {"qwen3.5-9b", "eqd6", "M1 Max", "19 min single-threaded BLAS", "11 GB"},
     {"qwen3.8-flash-next", "fnxmix", "M4 Max", "88 min all cores", "15 GB"},
     {"qwen3.8-flash-next", "fnxvq", "M4 Max", "117 min all cores", "12 GB"},
+    {"minicpm5-15b-a2.5b", "eq6h", "M1 Max", "10 min all cores", "3 GB"},
+    {"minicpm5-15b-a2.5b", "eq4dh", "M1 Max", "7 min all cores", "3 GB"},
+    {"minicpm5-15b-a2.5b", "eq4dhc", "M1 Max", "34 min all cores", "3.6 GB"},
 };
 
 // espetero quantize --plan: per rule, the matrices it takes, their parameters, bits per weight and output
@@ -1125,6 +1134,8 @@ void print_plan(const std::string& model, const std::string& pname, const std::v
     std::printf("calibration capture first (no --calib): %s\n",
                 m.find("qwen3.6-35b-a3b") != std::string::npos
                     ? "measured on M4 Max: 4 min, 64 GB peak (112K tokens); 36 min, 94 GB (262K tokens, router-weighted)"
+                : m.find("minicpm5-15b-a2.5b") != std::string::npos
+                    ? "measured on M1 Max: 8 min, 34 GB peak (117K tokens, --calib-experts q8)"
                     : "time and peak memory unknown for this model");
 }
 
