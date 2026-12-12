@@ -7,6 +7,6 @@
 namespace espetero {
 
 inline constexpr const char* kProduct = "espetero";
-inline constexpr const char* kVersion = "0.3.1";
+inline constexpr const char* kVersion = "0.3.2";
 
 }  // namespace espetero
