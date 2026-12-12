@@ -45,7 +45,7 @@ struct ChatJob {
   // with think_end, a reply still reasoning after think_budget tokens is cut there, and a second
   // phase continues the same prompt with its reasoning, budget_close, think_end (and a forced
   // call's opening). think_open_id >= 0: the model opens the reasoning itself with this token
-  // (Gemma 4's thought channel), counted only when it is the reply's first. -1 / 0: no budget.
+  // (Gemma 4's thought channel), counted only when it is the reply's first. -1: no budget.
   int think_budget = -1;
   int32_t think_open_id = -1;
   std::string budget_close;

@@ -859,7 +859,8 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // continued with the budget message and the close (run_chat_stream). It needs the close as one
   // token, and a reply whose reasoning the prompt opened or (Gemma 4) the model opens with its first
   // token. Not with a JSON grammar (it starts after the close the model writes) or a continued turn.
-  if (budget > 0 && !job.continued && !g.constraint) {
+  // (A budget of 0 on a prompt that opened the block was closed above; Gemma 4's is cut here.)
+  if (budget >= 0 && !job.continued && !g.constraint) {
     const int32_t close = tok.token_id(mk.think_close);
     const std::vector<int32_t> open = mk.gemma ? tok.encode(mk.think_open, true) : std::vector<int32_t>();
     if (close >= 0 && (job.think_end < 0 || job.think_end == close) && (job.reasoning_open || !open.empty())) {
@@ -992,7 +993,7 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
   std::vector<int32_t> gen1;  // phase 1's tokens
   int p1_prompt = 0, p1_cached = 0, p1_completion = 0, forced_n = 0;
   json::Value p1_timings;
-  const bool budgeted = job.think_budget > 0 && job.think_end >= 0;
+  const bool budgeted = job.think_budget >= 0 && job.think_end >= 0;
   bool in_reasoning = budgeted && job.think_open_id < 0;  // the prompt opened the block
   bool budget_done = !budgeted, budget_hit = false, budget_cancelled = false;
   int reasoned = 0;
