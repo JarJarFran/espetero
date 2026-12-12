@@ -158,6 +158,13 @@ $(BUILD)/reply_test: tests/reply_test.cpp $(BUILD)/obj/engine/reply.o $(BUILD)/o
                      $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
 
+# MiniCPM5 without a GPU: its tool-call format (minicpm_tools.cpp), round trips through its template, and on its
+# tokenizer (a cached snapshot, else skipped) prompt ids against transformers' and a streamed reply.
+$(BUILD)/minicpm_test: tests/minicpm_test.cpp $(BUILD)/obj/engine/minicpm_tools.o $(BUILD)/obj/engine/reply.o \
+                       $(BUILD)/obj/engine/gemma_tools.o $(BUILD)/obj/engine/glm_tools.o \
+                       $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
+
 # Prompt ids with request text read as plain text vs. the old reading, on model directories
 # (not part of `make test`): build/plain_ids_check DIR...
 $(BUILD)/plain_ids_check: tests/plain_ids_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
@@ -318,7 +325,7 @@ $(BUILD)/service_test: tests/service_test.cpp $(BUILD)/obj/server/service.o $(BU
 
 .PHONY: test
 test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/continue_test $(BUILD)/http_test $(BUILD)/vision_limits_test $(BUILD)/hub_test $(BUILD)/model_meta_test $(BUILD)/api_test \
-      $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/kev_test \
+      $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/minicpm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
       $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test $(BUILD)/quant_lora_test $(BUILD)/lora_mlx_test \
       $(BUILD)/pass_cost_test $(BUILD)/expert_gptq_test
@@ -338,6 +345,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
 	$(BUILD)/grammar_test "" $(BUILD)/grammar_samples.jsonl && python3 tests/ref/grammar_check.py $(BUILD)/grammar_samples.jsonl
 	$(BUILD)/gemma_test
 	$(BUILD)/glm_test
+	$(BUILD)/minicpm_test
 	$(BUILD)/kev_test tests/ref/kev_fixtures.json
 	$(BUILD)/tok_load_test
 	$(BUILD)/reply_test

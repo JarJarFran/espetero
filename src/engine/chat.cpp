@@ -287,12 +287,16 @@ const ChatMarkers& chat_markers(const Engine& engine) {
   static const ChatMarkers inkling{"<|message_model|><|content_thinking|>", "<|end_message|><|message_model|><|content_text|>",
                                    "", "<|content_invoke_tool_json|>", "<|end_message|>", "", "", "", false, true};
   if (engine.info().family == "inkling2") return inkling;
-  return engine.info().family == "gemma4" ? gemma : qwen;
+  if (engine.info().family == "gemma4") return gemma;
+  // MiniCPM5: known by its template's tool-call format (<function name="..."><param name="...">).
+  if (minicpm_tool_template(engine.tokenizer().chat_template())) return minicpm_markers();
+  return qwen;
 }
 
 json::Value template_special_tokens(const Tokenizer& tok) {
-  // Gemma 4 (spm) and LFM2 only: every other family renders without them, as before.
-  if (tok.pre_tokenizer_name() != "spm" && tok.pre_tokenizer_name() != "lfm2") return json::Value();
+  // Gemma 4 (spm), LFM2 and MiniCPM5 only: every other family renders without them, as before.
+  const std::string_view pre = tok.pre_tokenizer_name();
+  if (pre != "spm" && pre != "lfm2" && pre != "minicpm5") return json::Value();
   json::Value o = json::Value::object();
   auto put = [&](const char* key, int32_t id) {
     if (id >= 0 && !tok.token_text(id).empty()) o.set(key, std::string(tok.token_text(id)));
@@ -380,13 +384,16 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   const bool forced = choice.mode == ToolChoice::Required || choice.mode == ToolChoice::Named;
   if (forced) {
     // The reply starts with the opening of a call in the template's format,
-    // which the parser must understand: Qwen's XML calls (parse_tool_calls).
+    // which the parser must understand: Qwen's XML calls (parse_tool_calls),
+    // GLM's, DSML or MiniCPM5's (parse_minicpm_tool_calls).
     const std::string& src = engine.tokenizer().chat_template();
     const bool dsml = src.find("｜DSML｜") != std::string::npos;
     const bool glm = src.find("<arg_key>") != std::string::npos;
-    if (!dsml && !glm && (src.find("<tool_call>") == std::string::npos || src.find("<function=") == std::string::npos))
+    if (!dsml && !glm && !minicpm_tool_template(src) &&
+        (src.find("<tool_call>") == std::string::npos || src.find("<function=") == std::string::npos))
       invalid("tool_choice: forcing a call needs a chat template with <tool_call><function=...>, GLM's "
-              "<tool_call>NAME<arg_key>... or DSML calls; this model's has another format (only \"auto\" and \"none\" here)");
+              "<tool_call>NAME<arg_key>..., MiniCPM5's <function name=...> or DSML calls; this model's has another "
+              "format (only \"auto\" and \"none\" here)");
     if (job.gen.ignore_eos) invalid("tool_choice: a forced call does not take ignore_eos");
   }
   const json::Value* msgs = body.get("messages");
@@ -623,8 +630,11 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     const bool dsml = job.tool_open == "<｜DSML｜ calls>";
     // GLM (docs/glm5.md 7): "<tool_call>NAME<arg_key>" right after </think> or the content, no newlines.
     const bool glm = !dsml && engine.tokenizer().chat_template().find("<arg_key>") != std::string::npos;
+    // MiniCPM5: "<function name=\"NAME\">" after "</think>\n\n", as its template renders a turn of calls only.
+    const bool minicpm = !dsml && !glm && chat_markers(engine).minicpm;
     const std::string open = dsml ? (choice.mode == ToolChoice::Named ? dsml_open + choice.name + "\">\n" : dsml_open)
                              : glm ? (choice.mode == ToolChoice::Named ? "<tool_call>" + choice.name : std::string("<tool_call>"))
+                             : minicpm ? minicpm_forced_open(choice.mode == ToolChoice::Named ? choice.name : std::string())
                              : choice.mode == ToolChoice::Named ? "<tool_call>\n<function=" + choice.name + ">\n"
                                                                 : std::string("<tool_call>\n<function");
     // Qwen opens the reasoning with "<think>\n", DeepSeek with "<think>".
@@ -758,8 +768,8 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // with a system message. A checkpoint there is shared by every
   // conversation with the same system prompt (the "prefix cache").
   g.sys_split = -1;
-  // (A first turn after the BOS token, as Gemma 4's template writes it, counts too.)
-  const size_t t0 = mk.gemma && !ids.empty() && ids[0] == tok.bos_id() && ids[0] != im_start ? 1 : 0;
+  // (A first turn after the BOS token, as Gemma 4's and MiniCPM5's templates write it, counts too.)
+  const size_t t0 = (mk.gemma || mk.minicpm) && !ids.empty() && ids[0] == tok.bos_id() && ids[0] != im_start ? 1 : 0;
   if (im_start >= 0 && ids.size() > t0 && ids[t0] == im_start) {
     const std::vector<int32_t> system = tok.encode(mk.system, false);
     if (t0 + 1 + system.size() <= ids.size() && std::equal(system.begin(), system.end(), ids.begin() + long(t0) + 1))
@@ -1041,7 +1051,9 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
   last.final = true;
   if (tools) {
     json::Value calls;
-    const std::string before = reply.parse_calls(rv, content, job.tools, calls);
+    // (MiniCPM5's calls: its own parser, at the "<function" tokens the model generated.)
+    const std::string before = mk.minicpm ? parse_minicpm_tool_calls(content, job.tools, calls, rv.calls_at())
+                                          : reply.parse_calls(rv, content, job.tools, calls);
     if (!calls.is_null()) {
       content = before;
       last.tool_calls = calls;
