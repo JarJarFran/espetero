@@ -1267,7 +1267,9 @@ int cmd_quantize(int argc, char** argv) {
     bool hf = false;
     {
       native::SafetensorsSource probe(model);
-      hf = HFSource::is_hf_dir(probe);
+      // MiniCPM5's BF16 release: HF names, its per-expert tensors stacked by HFSource
+      hf = HFSource::is_hf_dir(probe) ||
+           (probe.config().get_string("model_type", "") == "minicpm5_moe" && !probe.config().get("quantization"));
     }
     if (hf) srcp = std::make_unique<HfSrc>(model, lora);
     else srcp = std::make_unique<MlxSrc>(model);
@@ -1276,14 +1278,14 @@ int cmd_quantize(int argc, char** argv) {
   const json::Value& cfg = src.config();
   const json::Value* tcp = cfg.get("text_config");
   const json::Value& tc = tcp && tcp->is_object() ? *tcp : cfg;
-  const bool moe = tc.get_int("num_experts", 0) > 0;
+  const int nexp = int(tc.get_int("num_experts", tc.get_int("n_routed_experts", 0)));  // (MiniCPM5: n_routed_experts)
+  const bool moe = nexp > 0;
   const bool q4 = family::qwen4_type(cfg.get_string("model_type", "")) || family::qwen4_type(tc.get_string("model_type", ""));
   // A quantized MLX source (its matrices dequantized) only for Qwen4-Exp; an unquantized checkpoint in its own
   // names (Spark-X2.5 / X2.6: model.*) is a BF16 source like a Hugging Face directory.
   if (const auto* ms = dynamic_cast<const MlxSrc*>(&src); !q4 && ms && !ms->quant_.empty())
     fail(model + ": an MLX source is supported for Qwen4-Exp only (give the BF16 checkpoint)");
   const bool no_mtp = a.has("no-mtp");
-  const int nexp = int(tc.get_int("num_experts", 0));
   Keep keep;
   if (a.has("keep-experts")) {
     if (!moe) fail("--keep-experts: not a mixture-of-experts model");

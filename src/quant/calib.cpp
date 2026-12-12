@@ -183,7 +183,13 @@ class Sink : public ActivationSink {
     lm_ = o.layer_hi >= L;
     spark_ = cfg.get_string("model_type", "") == "spark2_5";
     ling_ = cfg.get_string("model_type", "") == "bailing_moe_v3_vl";
+    mcp5_ = cfg.get_string("model_type", "") == "minicpm5_moe";
     n_dense_ = int(tc.get_int("first_k_dense_replace", 0));
+    if (mcp5_) {  // MiniCPM5: n_routed_experts; the dense layers lead mlp_layer_types
+      nexp_ = int(tc.get_int("n_routed_experts", 0));
+      if (const json::Value* mt = tc.get("mlp_layer_types"); mt && mt->is_array() && !tc.get("first_k_dense_replace"))
+        for (n_dense_ = 0; n_dense_ < int(mt->size()) && (*mt)[size_t(n_dense_)].as_string() == "dense";) ++n_dense_;
+    }
   }
 
   void tap(int layer, int kind, const uint16_t* rows, int n, int width, const int32_t* ids, const int32_t* pos,
@@ -232,6 +238,28 @@ class Sink : public ActivationSink {
       }
       return;
     }
+    if (mcp5_) {  // MiniCPM5 (minicpm5_moe): HF names (model.*); q_proj holds the gate rows too
+      const std::string P = "model.layers." + std::to_string(layer) + ".";
+      const bool moe = layer >= n_dense_;
+      std::vector<float> X(static_cast<size_t>(n) * size_t(kind == kExpertIn ? k : 1) * size_t(width));
+      to_f32(rows, X.data(), X.size());
+      switch (kind) {
+        case kAttnIn: add(P + "self_attn.q_proj", X, n, width, {P + "self_attn.k_proj", P + "self_attn.v_proj"}); break;
+        case kMixOut: add(P + "self_attn.o_proj", X, n, width, {}); break;
+        case kMlpIn:
+          if (moe) {
+            add(P + "mlp.gate", X, n, width, {P + "mlp.shared_experts.gate_proj", P + "mlp.shared_experts.up_proj"});
+            mlp_in_[size_t(layer)] = std::move(X);
+          } else {
+            add(P + "mlp.gate_proj", X, n, width, {P + "mlp.up_proj"});
+          }
+          break;
+        case kDownIn: add(P + (moe ? "mlp.shared_experts.down_proj" : "mlp.down_proj"), X, n, width, {}); break;
+        case kExpertIn: experts(P, layer, X, n, width, ids, pos, k); break;
+        default: fail("calibration: MiniCPM5 has no tap kind " + std::to_string(kind));
+      }
+      return;
+    }
     const std::string P = "language_model.model.layers." + std::to_string(layer) + ".";
     const bool lin = linear_.at(size_t(layer));
     // kExpertIn: one row per routed pair (n * k rows)
@@ -274,7 +302,8 @@ class Sink : public ActivationSink {
   void lm(const float* hid, int n, int D) {
     if (!lm_) return;
     std::vector<float> X(hid, hid + size_t(n) * size_t(D));
-    if (spark_ || ling_) add(spark_ && tied_ ? "model.embedding" : "lm_head", X, n, D, {});
+    if (mcp5_) add(tied_ ? "model.embed_tokens" : "lm_head", X, n, D, {});
+    else if (spark_ || ling_) add(spark_ && tied_ ? "model.embedding" : "lm_head", X, n, D, {});
     else add(tied_ ? "language_model.model.embed_tokens" : "language_model.lm_head", X, n, D, {});
   }
 
@@ -447,7 +476,7 @@ class Sink : public ActivationSink {
 
   const CaptureOptions& o_;
   std::vector<bool> linear_;
-  bool moe_ = false, tied_ = false, spark_ = false, q4_ = false, ling_ = false;
+  bool moe_ = false, tied_ = false, spark_ = false, q4_ = false, ling_ = false, mcp5_ = false;
   int nexp_ = 0, nl_ = 0, n_dense_ = 0;
   std::map<std::string, Dense> dense_;
   std::map<std::string, Experts> experts_;
