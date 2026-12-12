@@ -36,6 +36,9 @@ namespace {
 // The Split regexes as tokenizer.json stores them (src/tok/pretok.cpp).
 const char* kLlama3 = R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
 const char* kLfm2 = R"re('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s)re";
+// MiniCPM5: digits in runs of at most three first, then Llama 3's pieces with whole digit runs.
+const char* kMiniCPM5Digits = R"re(\p{N}{1,3})re";
+const char* kMiniCPM5 = R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
 // LingSante: Qwen2's pieces with possessive quantifiers; splits as Qwen2.
 const char* kLing = R"re('(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+)re";
 
@@ -178,6 +181,26 @@ std::string tokenizer_json(const char* regex, bool sequence_decoder, bool bos_te
   return json::dump(root);
 }
 
+// tokenizer_json(regex, ...) with a first Split of `digits` (Isolated) in its pre-tokenizer Sequence, as MiniCPM5's.
+std::string with_digit_split(const std::string& tokenizer, const char* digits) {
+  json::Value root = json::parse(tokenizer);
+  json::Value split = json::Value::object();
+  split.set("type", std::string("Split"));
+  json::Value pat = json::Value::object();
+  pat.set("Regex", std::string(digits));
+  split.set("pattern", std::move(pat));
+  split.set("behavior", std::string("Isolated"));
+  split.set("invert", false);
+  json::Value list = json::Value::array();
+  list.push_back(std::move(split));
+  for (const json::Value& x : root.get("pre_tokenizer")->get("pretokenizers")->as_array()) list.push_back(x);
+  json::Value pre = json::Value::object();
+  pre.set("type", std::string("Sequence"));
+  pre.set("pretokenizers", std::move(list));
+  root.set("pre_tokenizer", std::move(pre));
+  return json::dump(root);
+}
+
 // A model directory with that tokenizer.json and a tokenizer_config.json
 // naming <bos> / <eos>; add_bos: "" (absent), "true" or "false".
 std::string dir_with(const std::string& name, const std::string& tokenizer, const std::string& add_bos) {
@@ -255,6 +278,22 @@ int main() {
     auto Lyes = Tokenizer::from_hf_dir(dir_with("tmpl_llama3_on", tokenizer_json(kLlama3, false, true), "true"));
     CHECK(Lyes->add_bos());
     CHECK(Lyes->with_bos(Lyes->encode("x")) == (std::vector<int32_t>{0, 2}));
+  }
+
+  // ---- MiniCPM5: the digit Split, then its regex: loads as "minicpm5"; its post-processor's <bos> yields to
+  // add_bos_token false (its tokenizer_config.json; the chat template writes the BOS token itself).
+  // Another digit run length, or Llama 3's regex after the digit Split, is refused.
+  {
+    auto M = Tokenizer::from_hf_dir(dir_with("minicpm5", with_digit_split(tokenizer_json(kMiniCPM5, false, true), kMiniCPM5Digits), "false"));
+    CHECK(M->pre_tokenizer_name() == "minicpm5");
+    CHECK(!M->add_bos() && M->bos_id() == 0);
+    CHECK(M->decode(M->encode("x 1234567 y")) == "x 1234567 y");
+    for (const auto& [name, json] : {std::pair<const char*, std::string>{"minicpm5_n4", with_digit_split(tokenizer_json(kMiniCPM5, false, false), R"re(\p{N}{1,4})re")},
+                                     {"minicpm5_llama3", with_digit_split(tokenizer_json(kLlama3, false, false), kMiniCPM5Digits)}}) {
+      CHECK(contains(load_error(dir_with(name, json, "")), "unsupported pre_tokenizer"));
+    }
+    // Its regex without the digit Split is not a family of its own either.
+    CHECK(contains(load_error(dir_with("minicpm5_nodigits", tokenizer_json(kMiniCPM5, false, false), "")), "unsupported pre-tokenizer regex"));
   }
 
   std::printf("tok_load_test: %d checks, %d failures\n", g_checks, g_fails);

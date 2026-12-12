@@ -292,8 +292,29 @@ bool is_spark_pre_tokenizer(const Value& v) {
          bl.get_string("type", "") == "ByteLevel" && !bl.get_bool("add_prefix_space", false) && !bl.get_bool("use_regex", true);
 }
 
+// MiniCPM5: Sequence[Split(\p{N}{1,3}), Split(Llama-3's pattern with \p{N}+), ByteLevel(use_regex=false)],
+// both Split Isolated (pretok.h, SplitPattern::kMiniCPM5).
+bool is_minicpm5_pre_tokenizer(const Value& v) {
+  static const char* kRe[2] = {
+      R"re(\p{N}{1,3})re",
+      R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re"};
+  const Value* list = v.get("pretokenizers");
+  if (v.get_string("type", "") != "Sequence" || !list || !list->is_array() || list->size() != 3) return false;
+  for (int i = 0; i < 2; ++i) {
+    const Value& s = (*list)[size_t(i)];
+    const Value* pat = s.get("pattern");
+    const Value* re = pat ? pat->get("Regex") : nullptr;
+    if (s.get_string("type", "") != "Split" || !re || !re->is_string() || re->as_string() != kRe[i] ||
+        s.get_string("behavior", "") != "Isolated" || s.get_bool("invert", false))
+      return false;
+  }
+  const Value& bl = (*list)[2];
+  return bl.get_string("type", "") == "ByteLevel" && !bl.get_bool("add_prefix_space", false) && !bl.get_bool("use_regex", true);
+}
+
 tok::SplitPattern parse_pre_tokenizer(const Value& v) {
   if (is_spark_pre_tokenizer(v)) return tok::SplitPattern::kSpark;
+  if (is_minicpm5_pre_tokenizer(v)) return tok::SplitPattern::kMiniCPM5;
   const Value* list = v.get("pretokenizers");
   // DeepSeek-V3 / V4: Split(\p{N}{1,3}), Split(CJK runs), Split(regex), ByteLevel (tok::deepseek_split).
   if (v.get_string("type", "") == "Sequence" && list && list->is_array() && list->size() == 4) {
