@@ -105,6 +105,44 @@ int main() {
     check(!t.exit_now && has(t, "--model m.gguf") && !has(t, "7"), "unknown options are ignored with their value: " + joined(t));
   }
   {
+    // Atomic Chat (atomic-chat-core 0.25, llamacpp-upstream provider, its default settings on a Mac with
+    // more than 16 GiB): the command line its args.ts builds for a chat model with a projector.
+    const auto t = run({"--no-webui", "--jinja", "-m", "/m/q.gguf", "--mmproj", "/m/mmproj.gguf", "-a", "qwen3.5-9b",
+                        "--port", "3456", "-ngl", "-1", "--flash-attn", "auto", "--cont-batching", "--parallel", "2", "-kvu",
+                        "--no-reasoning-preserve", "--n-predict", "16384", "--reasoning-budget", "8192",
+                        "--reasoning-budget-message",
+                        "Considering the limited time, I have to give the solution based on the thinking directly now.",
+                        "--fit", "on"});
+    check(!t.exit_now, "Atomic Chat's command line runs: " + joined(t));
+    check(has(t, "--model /m/q.gguf") && has(t, "--mmproj /m/mmproj.gguf") && has(t, "--name qwen3.5-9b") &&
+              has(t, "--port 3456") && has(t, "--users 2") && has(t, "--max-tokens 16384") && has(t, "--reasoning-budget 8192"),
+          "Atomic Chat's options mapped: " + joined(t));
+    check(joined(t).find("--reasoning-budget-message Considering the limited time") != std::string::npos,
+          "the budget message passes as one value: " + joined(t));
+    check(has(t, "--speculation off") && !has(t, "--context") && !has(t, "-1") && !has(t, "auto") && !has(t, "--fit"),
+          "no MTP asked, fit sizes the context, ignored values dropped: " + joined(t));
+    const auto m = run({"-m", "/m/q.gguf", "--parallel", "2", "-kvu", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+                        "--no-reasoning-preserve", "--fit", "on"});
+    check(!has(m, "--speculation") && has(m, "--draft 2"), "Atomic Chat with MTP on: Espetero's MTP drafts: " + joined(m));
+    const auto e = run({"--no-webui", "--jinja", "-m", "/m/e.gguf", "-a", "emb", "--port", "3457", "-ngl", "-1", "-kvu",
+                        "--embedding", "--pooling", "mean", "--fit", "on"});
+    check(has(e, "--embedding-pooling mean") && !has(e, "mean --fit"), "an embedding model: --pooling mean: " + joined(e));
+  }
+  {
+    const auto t = run({"-m", "m.gguf"});
+    check(has(t, "--max-tokens -1"), "no -n: no answer cap, as llama-server: " + joined(t));
+    const auto u = run({"-m", "m.gguf", "-n", "-1"});
+    check(has(u, "--max-tokens -1"), "-n -1: no answer cap: " + joined(u));
+    const auto r = run({"-m", "m.gguf", "--reasoning-budget", "-1"});
+    check(!has(r, "--reasoning-budget"), "--reasoning-budget -1: none: " + joined(r));
+    const auto z = run({"-m", "m.gguf", "--reasoning-budget", "0"});
+    check(has(z, "--reasoning-budget 0"), "--reasoning-budget 0: no reasoning: " + joined(z));
+    const auto l = run({"-m", "m.gguf", "--lora", "/nonexistent/adapter.gguf", "--pooling", "cls"});
+    check(!has(l, "--lora") && !has(l, "--embedding-pooling") && !has(l, "cls"), "a GGUF LoRA and cls pooling: ignored: " + joined(l));
+    const auto d = run({"-m", "m.gguf", "--lora", "/tmp"});
+    check(has(d, "--lora /tmp"), "a LoRA directory: merged at load: " + joined(d));
+  }
+  {
     const auto t = run({"--list-devices"});
     check(t.exit_now && t.code == 0, "--list-devices prints and exits 0");
     const auto v = run({"--version"});

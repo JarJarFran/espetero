@@ -281,6 +281,13 @@ void usage_all() {
                "                        Qwen3-Embedding pools) or mean (every token's); L2-normalized\n"
                "  --no-exif-rotate      ignore EXIF orientation (default: rotate like PIL's exif_transpose / mlx-vlm)\n"
                "  --memo N              exact-repeat decision memo entries (default 0)\n\n"
+               "replies:\n"
+               "  --max-tokens N        answer cap of chat requests that set no max_tokens (default 1024; -1: the room left\n"
+               "                        in the context window); a request's max_tokens wins (llama-server mode: -n)\n"
+               "  --reasoning-budget N  reasoning tokens a reply may write before its reasoning block is closed for it,\n"
+               "                        after --reasoning-budget-message, so it answers from there (default -1: no budget;\n"
+               "                        0: no reasoning); requests set their own with reasoning_budget_tokens\n"
+               "  --reasoning-budget-message TEXT  written before that close (default: none)\n\n"
                "structured output (no option):\n"
                "  response_format json_object / json_schema (chat, completions, Batch lines), Responses text.format and\n"
                "                        Anthropic output_config.format constrain the reply with a JSON grammar (masked tokens;\n"
@@ -513,6 +520,8 @@ json::Value effective_json(const EngineOptions& o, const std::string& repo = "")
   e.set("expert-store", o.load.expert_store.empty() ? json::Value("auto") : json::Value(o.load.expert_store));
   e.set("max-seqs", int64_t(o.max_seqs));
   e.set("draft", o.draft_tokens >= 0 ? json::Value(int64_t(o.draft_tokens)) : json::Value("auto"));
+  e.set("max-tokens", int64_t(o.default_max_tokens));
+  e.set("reasoning-budget", int64_t(o.reasoning_budget));
   e.set("adaptive-drafts", o.adaptive_drafts);
   e.set("draft-auto", o.draft_auto);
   e.set("siblings", int64_t(o.sibling_drafts));
@@ -619,6 +628,12 @@ EngineOptions engine_options(const Args& a) {
   o.gpu_topk = !a.has("no-gpu-topk");
   o.exact_sampling = !a.has("legacy-sampling");
   o.gpu_draw = !a.has("no-gpu-draw");
+  o.default_max_tokens = a.i("max-tokens", 1024);
+  if (o.default_max_tokens == -1) o.default_max_tokens = 1 << 20;  // the context's room (requests are cut to it)
+  if (o.default_max_tokens < 1) config_error("--max-tokens: a positive number of tokens, or -1 (the context's room)");
+  o.reasoning_budget = a.i("reasoning-budget", -1);
+  if (o.reasoning_budget < -1) config_error("--reasoning-budget: -1 (no budget), 0 (no reasoning) or a number of tokens");
+  o.reasoning_budget_message = a.get("reasoning-budget-message");
   if (const char* v = std::getenv("ESPETERO_GPU_TOPK")) o.gpu_topk = *v == '1';
   if (const char* v = std::getenv("ESPETERO_CHAIN")) o.chain_steps = std::atoi(v);
   o.prefill_chunk = a.i("prefill-chunk", 2048);

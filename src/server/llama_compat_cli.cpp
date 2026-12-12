@@ -6,6 +6,7 @@
 // --list-devices, and translate() to an espetero serve command line. No engine here, so
 // tests/llama_compat_test.cpp links it alone.
 
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 
 #include <atomic>
@@ -58,6 +59,11 @@ const std::vector<Opt>& options() {
       {{"--offline"}, false, "offline"},
       {{"-v", "--verbose"}, false, "verbose"},
       {{"--no-webui"}, false, "no-webui"},
+      {{"-n", "--n-predict", "--predict"}, true, ""},
+      {{"--reasoning-budget"}, true, ""},
+      {{"--reasoning-budget-message"}, true, "reasoning-budget-message"},
+      {{"--pooling"}, true, ""},
+      {{"--lora"}, true, ""},
       // accepted, nothing to do
       {{"-ngl", "--gpu-layers", "--n-gpu-layers"}, true, nullptr},
       {{"-fa", "--flash-attn"}, true, nullptr},
@@ -82,8 +88,6 @@ const std::vector<Opt>& options() {
       {{"--chat-template-kwargs"}, true, nullptr},
       {{"--reasoning"}, true, nullptr},
       {{"--reasoning-format"}, true, nullptr},
-      {{"--reasoning-budget"}, true, nullptr},
-      {{"--reasoning-budget-message"}, true, nullptr},
       {{"--spec-draft-device", "-devd", "--device-draft"}, true, nullptr},
       {{"-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl"}, true, nullptr},
       {{"--draft-min", "--draft-p-min"}, true, nullptr},
@@ -95,7 +99,6 @@ const std::vector<Opt>& options() {
       {{"--top-p"}, true, nullptr},
       {{"--min-p"}, true, nullptr},
       {{"--repeat-penalty"}, true, nullptr},
-      {{"-n", "--n-predict", "--predict"}, true, nullptr},
       {{"--keep"}, true, nullptr},
       {{"--load-mode"}, true, nullptr},
       {{"--video-fps"}, true, nullptr},
@@ -121,6 +124,19 @@ const std::vector<Opt>& options() {
       {{"--log-disable"}, false, nullptr},
       {{"--log-colors"}, true, nullptr},
       {{"--log-prefix", "--log-timestamps"}, false, nullptr},
+      // Atomic Chat's llama-server command line (atomic-chat-core's args.ts) beyond the above
+      {{"--reasoning-preserve"}, false, nullptr},
+      {{"--no-reasoning-preserve"}, false, nullptr},
+      {{"-nocb", "--no-cont-batching"}, false, nullptr},
+      {{"-cmoe", "--cpu-moe"}, false, nullptr},
+      {{"-nkvo", "--no-kv-offload"}, false, nullptr},
+      {{"-ot", "--override-tensor"}, true, nullptr},
+      {{"-dev", "--device"}, true, nullptr},
+      {{"-dt", "--defrag-thold"}, true, nullptr},
+      {{"--rope-scaling"}, true, nullptr},
+      {{"--rope-scale"}, true, nullptr},
+      {{"--rope-freq-base"}, true, nullptr},
+      {{"--rope-freq-scale"}, true, nullptr},
   };
   return v;
 }
@@ -177,7 +193,14 @@ void print_help() {
       "--spec-type [none,draft-mtp]               speculative decoding: draft-mtp drafts with the model's MTP head\n"
       "                                           (its own, one beside the file, or -md), while drafts pay (default: none)\n"
       "--spec-draft-n-max, --draft-max N          MTP drafts per decode pass (default: 5)\n"
-      "--list-devices                             print the GPU and exit\n\n"
+      "--list-devices                             print the GPU and exit\n"
+      "-n,    --n-predict, --predict N            answer cap of requests that set no max_tokens (default: -1, the\n"
+      "                                           context's room)\n"
+      "--reasoning-budget N                       reasoning tokens before the reasoning block is closed for the reply\n"
+      "                                           (default: -1, no budget; 0: no reasoning)\n"
+      "--reasoning-budget-message MESSAGE         written before that close\n"
+      "--lora FNAME                               a LoRA adapter directory (PEFT or mlx_lm), merged at load\n"
+      "--pooling {mean,last}                      embeddings pooling (default: last)\n\n"
       "----- server params -----\n\n"
       "--host HOST                                ip address to listen (default: 127.0.0.1)\n"
       "--port PORT                                port to listen (default: 8080)\n"
@@ -313,6 +336,22 @@ Translated translate(int argc, char** argv) {
                      val.c_str());
     }
     else if (n == "--spec-default" && spec == Spec::Off) spec = Spec::Mtp;
+    else if (n == "--predict") {
+      // llama-server's answer cap for requests that set none; -1 / -2 (or 0): the context's room.
+      const long long v = std::atoll(val.c_str());
+      add("max-tokens", v > 0 ? std::to_string(v) : std::string("-1"));
+    } else if (n == "--reasoning-budget") {
+      const long long v = std::atoll(val.c_str());
+      if (v >= 0) add("reasoning-budget", std::to_string(v));
+    } else if (n == "--pooling") {
+      if (val == "mean" || val == "last") add("embedding-pooling", val);
+      else std::fprintf(stderr, "[espetero] --pooling %s: Espetero pools mean or last, ignored\n", val.c_str());
+    } else if (n == "--lora") {
+      // Espetero merges PEFT / mlx_lm adapter directories at load; llama.cpp's GGUF adapters are not read.
+      struct stat st;
+      if (::stat(val.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) add("lora", val);
+      else std::fprintf(stderr, "[espetero] --lora %s: Espetero takes a LoRA adapter directory (PEFT, mlx_lm), not a GGUF adapter; ignored\n", val.c_str());
+    }
   }
   // llama-server's environment variables, where the command line gave nothing.
   auto env = [](const char* k) -> std::string {
@@ -330,6 +369,9 @@ Translated translate(int argc, char** argv) {
     if (contains_ci(st, "mtp")) spec = Spec::Mtp;
     else if (contains_ci(st, "ngram")) spec = Spec::Lookup;
   }
+  if (!given.count("max-tokens") && std::atoll(env("LLAMA_ARG_N_PREDICT").c_str()) > 0) add("max-tokens", env("LLAMA_ARG_N_PREDICT"));
+  // No -n: llama-server's answer cap is none (until the end of the turn or the context).
+  if (!given.count("max-tokens")) add("max-tokens", "-1");
   if (spec == Spec::Off) add("speculation", "off");
   else if (spec == Spec::Lookup && !given.count("draft")) add("draft", "0");
   if (api_key.empty()) api_key = env("LLAMA_API_KEY");
