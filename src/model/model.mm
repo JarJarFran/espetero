@@ -296,6 +296,10 @@ class MetalModel final : public NativeModel {
     }
     int slots = o.slots;
     size_t kv_tokens = o.kv_gb > 0 ? size_t(o.kv_gb * 1e9 / double(tok_bytes)) : 0;
+    // --kv-tokens: a pool of that many tokens, one full context at least. Sized to a workload (below), it replaces
+    // users x context: llama-server mode passes --ctx-size, the KV llama.cpp reserves for all its slots together
+    // (decision 266, 13 Dec 2026: Atomic Chat's --parallel 2 -kvu --ctx-size 40960 held 2 x 40960 tokens).
+    const size_t kv_given = o.kv_tokens > 0 && !kv_tokens ? std::max(size_t(o.kv_tokens), size_t(m.max_ctx)) : 0;
     // --users and --context both given (decision 111, 1 Dec 2026): the pools hold what that workload needs, the KV
     // of users x context and users + 10 slot states (the running requests, the shared prefix they continue, a
     // spare and a few saved conversations), when that is less than the default budget. The default budget's
@@ -304,10 +308,11 @@ class MetalModel final : public NativeModel {
     // keep their meaning.
     if (o.size_to_users && o.users > 0 && o.memory_gb <= 0 && !c.q4 && slots <= 0 && !kv_tokens) {
       const int want = o.users + 10;
-      const size_t kv_need = std::max(size_t(o.users), size_t(2)) * size_t(m.max_ctx);
+      const size_t kv_need = kv_given ? kv_given : std::max(size_t(o.users), size_t(2)) * size_t(m.max_ctx);
       const double need = double(want) * double(slot_bytes) + double(kv_need) * double(tok_bytes);
       if (need < budget) slots = std::min(want, 256), kv_tokens = kv_need, budget = need;
     }
+    if (!kv_tokens && kv_given) kv_tokens = kv_given;
     if (slots <= 0) {
       const double for_slots = kv_tokens ? budget - double(kv_tokens) * double(tok_bytes) : budget * 0.35;
       slots = int(std::clamp(for_slots / double(slot_bytes), 8.0, 256.0));

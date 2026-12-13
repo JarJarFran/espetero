@@ -207,6 +207,9 @@ void usage_all() {
                "  --max-ctx N           tokens per sequence (default 32768)\n"
                "  --slots N             state slots (default: automatic)\n"
                "  --kv-gb X             KV cache size (default: automatic)\n"
+               "  --kv-tokens N         KV cache size in tokens, shared by the conversations, one --context at least; with\n"
+               "                        --users and --context it replaces users x context (llama-server mode: --ctx-size,\n"
+               "                        as llama.cpp)\n"
                "  --memory-gb X         budget for slots + KV (default: ~55%% of free GPU memory, or users x context\n"
                "                        of KV and users + 10 states when --users and --context are both given, if less)\n"
                "  --expert-cache-gb X   models whose experts stay on the SSD (Qwen3.8-Flash-Next): GB of experts kept in\n"
@@ -567,6 +570,7 @@ models::Plan plan_of(const Args& a) {
   p.slots = a.i("slots", 0);
   p.max_rows = a.i("max-rows", 4096);
   p.kv_gb = a.d("kv-gb", 0);
+  p.kv_tokens = std::max<int64_t>(0, std::atoll(a.get("kv-tokens", "0").c_str()));
   p.memory_gb = a.d("memory-gb", 0);
   p.expert_cache_gb = a.d("expert-cache-gb", 0);
   p.vision = !a.has("no-vision");
@@ -591,6 +595,8 @@ EngineOptions engine_options(const Args& a) {
   o.load.max_ctx = a.i("max-ctx", 32768);
   o.load.slots = a.i("slots", 0);
   o.load.kv_gb = a.d("kv-gb", 0);
+  o.load.kv_tokens = std::atoll(a.get("kv-tokens", "0").c_str());
+  if (o.load.kv_tokens < 0) config_error("--kv-tokens: 0 (automatic) or more");
   o.load.memory_gb = a.d("memory-gb", 0);
   o.load.expert_cache_gb = a.d("expert-cache-gb", 0);
   o.load.expert_store = a.get("expert-store");

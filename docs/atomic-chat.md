@@ -101,7 +101,7 @@ N`, `--spec-type draft-mtp --spec-draft-n-max 2` (MTP on) and
 |---|---|
 | `-m`, `-a`, `--port`, `--host` | `--model`, `--name`, `--port`, `--host` |
 | `--parallel N` | `--users N` |
-| `--ctx-size N` | `--context N`; none: Espetero sizes the context from the free memory |
+| `--ctx-size N` | `--context N` and `--kv-tokens N`: each conversation up to N tokens, and N tokens of KV for all of them together, as llama.cpp (with Atomic's `-kvu`, shared); none: Espetero sizes the context from the free memory |
 | `-n N` / `--n-predict N` | `--max-tokens N`, the cap of requests with no `max_tokens`; none or -1: no cap, as llama-server |
 | `--reasoning-budget N`, `--reasoning-budget-message T` | the same: at N reasoning tokens the message and the reasoning's close are written and the reply goes on from there; requests set their own with `reasoning_budget_tokens` |
 | (enable_thinking, which llama-server passes to the chat template) | `--thinking on`, off with `--reasoning off`, `--reasoning-budget 0` or `enable_thinking: false` in `--chat-template-kwargs`; a request's own setting wins |

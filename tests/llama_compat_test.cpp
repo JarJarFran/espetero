@@ -55,10 +55,17 @@ int main() {
     check(has(t, "--model m.gguf") && has(t, "--port 8081") && has(t, "--context 8192") && has(t, "--users 1"),
           "mapped options: " + joined(t));
     check(has(t, "--speculation off"), "no --spec-type: no speculative decoding, as llama-server: " + joined(t));
+    check(has(t, "--kv-tokens 8192"), "-c is also the KV of all slots together, as llama.cpp: " + joined(t));
   }
   {
     const auto t = run({"-m", "m.gguf", "-c", "0"});
-    check(!has(t, "--context"), "-c 0 leaves Espetero's default: " + joined(t));
+    check(!has(t, "--context") && !has(t, "--kv-tokens"), "-c 0 leaves Espetero's default: " + joined(t));
+  }
+  {
+    // Atomic Chat with a context set: --parallel 2 -kvu --ctx-size 40960 holds 40960 KV tokens, not 2 x 40960.
+    const auto t = run({"-m", "m.gguf", "--parallel", "2", "-kvu", "--ctx-size", "40960", "--fit", "off"});
+    check(has(t, "--users 2") && has(t, "--context 40960") && has(t, "--kv-tokens 40960"),
+          "--ctx-size sizes each conversation and the shared KV: " + joined(t));
   }
   {
     // Unsloth Studio, MTP on (Qwen's head beside the file): --spec-type draft-mtp --spec-draft-n-max N
@@ -119,7 +126,8 @@ int main() {
           "Atomic Chat's options mapped: " + joined(t));
     check(joined(t).find("--reasoning-budget-message Considering the limited time") != std::string::npos,
           "the budget message passes as one value: " + joined(t));
-    check(has(t, "--speculation off") && !has(t, "--context") && !has(t, "-1") && !has(t, "auto") && !has(t, "--fit"),
+    check(has(t, "--speculation off") && !has(t, "--context") && !has(t, "--kv-tokens") && !has(t, "-1") && !has(t, "auto") &&
+              !has(t, "--fit"),
           "no MTP asked, fit sizes the context, ignored values dropped: " + joined(t));
     const auto m = run({"-m", "/m/q.gguf", "--parallel", "2", "-kvu", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
                         "--no-reasoning-preserve", "--fit", "on"});

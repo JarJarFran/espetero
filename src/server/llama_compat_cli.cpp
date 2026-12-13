@@ -315,7 +315,9 @@ Translated translate(int argc, char** argv) {
     }
     const std::string n = o->names.back();
     if (n == "--ctx-size") {
-      if (std::atoll(val.c_str()) > 0) add("context", val);
+      // llama.cpp's --ctx-size is the KV of all its slots together (-kvu: shared, each may fill it; without:
+      // split); Espetero gives each conversation that context and the pool that many tokens (decision 266).
+      if (std::atoll(val.c_str()) > 0) add("context", val), add("kv-tokens", val);
     } else if (n == "--no-mmproj") {
       add("mmproj", "none");
     } else if (n == "--api-key") {
@@ -382,7 +384,8 @@ Translated translate(int argc, char** argv) {
   if (!given.count("model") && !env("LLAMA_ARG_MODEL").empty()) add("model", env("LLAMA_ARG_MODEL"));
   if (!given.count("port") && !env("LLAMA_ARG_PORT").empty()) add("port", env("LLAMA_ARG_PORT"));
   if (!given.count("host") && !env("LLAMA_ARG_HOST").empty()) add("host", env("LLAMA_ARG_HOST"));
-  if (!given.count("context") && std::atoll(env("LLAMA_ARG_CTX_SIZE").c_str()) > 0) add("context", env("LLAMA_ARG_CTX_SIZE"));
+  if (!given.count("context") && std::atoll(env("LLAMA_ARG_CTX_SIZE").c_str()) > 0)
+    add("context", env("LLAMA_ARG_CTX_SIZE")), add("kv-tokens", env("LLAMA_ARG_CTX_SIZE"));
   if (!given.count("users") && !env("LLAMA_ARG_N_PARALLEL").empty()) add("users", env("LLAMA_ARG_N_PARALLEL"));
   if (!given.count("mmproj") && !env("LLAMA_ARG_MMPROJ").empty()) add("mmproj", env("LLAMA_ARG_MMPROJ"));
   if (!given.count("spec-type") && spec == Spec::Off) {

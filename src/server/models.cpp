@@ -1147,7 +1147,9 @@ Need need(const Footprint& f, const Plan& p) {
     // small Mac. --memory-gb (3 GB by default for Flash-Next) when larger.
     // The 8 temporary slots and the zero slot come on top (make_pools).
     const int64_t user = p.slots > 0 ? p.slots : 8;
-    const int64_t kv = p.kv_gb > 0 ? int64_t(p.kv_gb * 1e9) : int64_t(2) * std::max(p.max_ctx, 1) * tok;
+    const int64_t kv = p.kv_gb > 0       ? int64_t(p.kv_gb * 1e9)
+                       : p.kv_tokens > 0 ? std::max<int64_t>(p.kv_tokens, std::max(p.max_ctx, 1)) * tok
+                                         : int64_t(2) * std::max(p.max_ctx, 1) * tok;
     const int64_t budget = p.memory_gb > 0 ? int64_t(p.memory_gb * 1e9) : (g.q4 ? int64_t(3e9) : 0);
     n.pools = std::max(user * slot + kv, budget) + (g.gemma ? 0 : 9 * slot);  // Gemma 4: rings for user slots only
     n.scratch = int64_t(std::max(p.max_rows, 64)) * g.row_bytes() + g.readout_bytes() + int64_t(0.25e9) +
@@ -1206,6 +1208,7 @@ Verdict judge(const Footprint& f, const Plan& p, const Mac& mac) {
       if (ctx >= p.max_ctx) continue;
       Plan q = p;
       q.max_ctx = ctx;
+      if (q.kv_tokens > ctx) q.kv_tokens = ctx;  // llama-server mode: --ctx-size is both
       if (need(f, q).total() <= v.usable) {
         v.context_that_fits = ctx;
         break;
@@ -1225,8 +1228,9 @@ std::string refusal(const std::string& label, const Footprint& f, const Plan& p,
   m += "  " + pad(gb(n.weights), 8) + "  weights (" + parts + ")\n";
   const int64_t user = p.slots > 0 ? p.slots : 8;
   m += "  " + pad(gb(n.pools), 8) + "  conversation state: " +
-       (p.kv_gb > 0 ? "KV cache of --kv-gb " + gb(int64_t(p.kv_gb * 1e9))
-                    : "KV cache for 2 x " + std::to_string(p.max_ctx) + " tokens (--context)") +
+       (p.kv_gb > 0       ? "KV cache of --kv-gb " + gb(int64_t(p.kv_gb * 1e9))
+        : p.kv_tokens > 0 ? "KV cache for " + std::to_string(std::max<int64_t>(p.kv_tokens, p.max_ctx)) + " tokens (--kv-tokens)"
+                          : "KV cache for 2 x " + std::to_string(p.max_ctx) + " tokens (--context)") +
        " and " + std::to_string(user + 9) + " sequence states" + (p.memory_gb > 0 ? " (--memory-gb)" : "") + "\n";
   m += "  " + pad(gb(n.scratch), 8) + "  scratch for " + std::to_string(p.max_rows) + "-token passes\n";
   if (n.cache) m += "  " + pad(gb(n.cache), 8) + "  expert cache (--expert-cache-gb)\n";
