@@ -61,8 +61,12 @@ after every layer of each multi-row pass; `ESPETERO_MCP5_LAYERS=N` runs the firs
 - The release (BF16, its routed experts as 8-bit copies, M1 Max, 12 Dec 2026), against `tools/minicpm5_ref.py`
   on the same BF16 shards: two prompts (a 64-token paragraph, a 27-token chat with thinking), 104 rows over
   prefill, decode, tree, verify and split passes: argmax equal on all 104, KL at most 0.028 (at a 0.36-nat
-  margin), residual rows after each layer within 0.4 % to 1.9 % relative RMS (the 8-bit experts' error,
-  growing with depth).
+  margin), residual rows after each layer within 0.04 % to 1.9 % relative RMS, growing with depth. With exact
+  fp16 experts (`ESPETERO_EXPERTS_F16=1`) the rows stay within 0.03-0.05 % through layer 6, then the difference
+  grows in steps (layers 7, 12, 16, 18 and 21) to 1.5 % at layer 26, and 103 of 104 argmax agree (one flip at a
+  0.36-nat margin, KL 0.028 on that row, the same row where the 8-bit arm has its worst KL). Steps at single
+  layers, with every MoE layer running the same kernels, fit near-tied expert choices (top 16 of 160) that the
+  fp16 activations resolve the other way; they are not the 8-bit experts' error.
 - KLD against `tools/minicpm5_mlx_ref.py` in fp32 (64 windows of 4096 tokens: WikiText-2, Espetero's C++,
   prose, C/C++ code; skip 64; 258,048 tokens): the release served as is (8-bit routed experts) 0.0014 mean,
   top-1 agreement 98.7 %, perplexity ratio 1.0005. Reference perplexities: WikiText-2 9.28, prose 10.60,
