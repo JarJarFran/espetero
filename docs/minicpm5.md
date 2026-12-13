@@ -104,3 +104,18 @@ eq4dh's KLD by 16.2 % (95 % interval 14.2 % to 18.2 %, lower in 97 % of the wind
 another 13.4 % (11.3 % to 15.4 %, 95 % of the windows). Encoding time on the M1 Max (all cores): eq6h 10 min,
 eq4dh 7 min, eq4dhc 34 min (the codebook fit); peak footprint 3-3.6 GB. `eq4dhb` and `eq3dhb` carry
 Qwen3.6-35B-A3B's per-layer moves and are not meant for this model.
+
+## 6. Speed
+
+M4 Max (studio), exclusive gputurn runs, Espetero a12d75d, weights read from the HDD vault, 13 Dec 2026
+(`bench_native`, greedy, no drafts; served replies: `espetero batch` over 16 chat prompts, one at a time, served
+defaults, tokens generated over wall time):
+
+| File | Prefill 1K / 8K tokens | Decode, 1 sequence, context 128 / 1K / 8K | Decode, 16 / 64 sequences (total) | Served replies |
+|:--|--:|--:|--:|--:|
+| `eq6h` | 2,390 / 1,765 tok/s | 108 / 103 / 96 tok/s | 887 / 1,629 tok/s | 110 tok/s |
+| `eq4dhc` | 2,368 / 1,752 tok/s | 115 / 109 / 101 tok/s | 889 / 1,645 tok/s | 117 tok/s |
+| `eq4dh` | 2,490 / 1,816 tok/s | 116 / 111 / 103 tok/s | 918 / 1,700 tok/s | 119 tok/s |
+
+The 4-bit files decode 6-7 % faster than `eq6h` on one sequence, with 22 % less memory; the codebook costs
+`eq4dhc` 1-5 % against `eq4dh` at the same size. Runs: `/Volumes/Almacen/runs/2026-12-12-minicpm5/speed/<file>-studio`.
