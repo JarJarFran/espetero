@@ -222,6 +222,23 @@ void sampling_options(const json::Value& body, ChatJob& job, int default_max, co
   }
 }
 
+// The reasoning budget a chat request runs with: its own reasoning_budget_tokens (llama-server's
+// field; thinking_budget_tokens too), else the server's (EngineOptions::reasoning_budget). -1: none.
+int reasoning_budget(const json::Value& body, int server) {
+  for (const char* k : {"reasoning_budget_tokens", "thinking_budget_tokens"}) {
+    const json::Value* v = body.get(k);
+    if (v && !v->is_null()) {
+      if (!v->is_int() || v->as_int() < -1) invalid(std::string(k) + ": an integer, -1 (no budget) or more");
+      return int(std::min<int64_t>(v->as_int(), 1 << 20));
+    }
+  }
+  return server;
+}
+
+// The text written before the close of reasoning cut by its budget: the budget message on its own
+// line, as llama-server injects --reasoning-budget-message.
+std::string budget_close_text(const std::string& message) { return (message.empty() ? "" : "\n\n" + message) + "\n"; }
+
 // An http:// or https:// URL (the scheme in any case).
 bool http_url(const std::string& url) {
   auto starts = [&](const char* p) {
@@ -372,7 +389,8 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   ChatJob job;
   job.id = random_id("chatcmpl-");
   job.created = now_s();
-  sampling_options(body, job, 1024, engine.sampling_defaults(), engine.info().vocab);
+  sampling_options(body, job, std::max(1, engine.options().default_max_tokens), engine.sampling_defaults(), engine.info().vocab);
+  const int budget = reasoning_budget(body, engine.options().reasoning_budget);
   score_options(engine, body, job);
   head_options(engine, body, job, run);
   parse_response_format(body.get("response_format"));  // its shape, before the prompt is rendered
@@ -560,6 +578,8 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     if (type == "enabled" || type == "adaptive") kwargs.set("enable_thinking", true);
     else if (type == "disabled") kwargs.set("enable_thinking", false);
   }
+  if (engine.options().default_thinking >= 0 && !kwargs.get("enable_thinking"))  // the server's (--thinking)
+    kwargs.set("enable_thinking", engine.options().default_thinking == 1);
   if (const json::Value* e = body.get("reasoning_effort"); e && e->is_string() && !kwargs.get("reasoning_effort")) {
     // With thinking off the effort has no say (Qwen4's template refuses an effort beside it).
     const json::Value* on = kwargs.get("enable_thinking");
@@ -614,6 +634,16 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   }
   if (parse_special_content) plain.clear();  // added tokens read everywhere: the ranges only placed the cut
   job.continued = !cont_text.empty();
+  // A reasoning budget of 0 ends the reasoning at once (llama-server's rule): the prompt closes the
+  // block it opened, with the budget message, so the reply is the answer alone.
+  if (budget == 0 && !job.continued) {
+    const ChatMarkers& mk = chat_markers(engine);
+    for (const std::string& open : {mk.think_prompt, std::string("<think>")}) {
+      if (open.empty() || text.size() < open.size() || text.compare(text.size() - open.size(), open.size(), open) != 0) continue;
+      text += budget_close_text(engine.options().reasoning_budget_message) + mk.think_close + (mk.gemma ? "" : "\n\n");
+      break;
+    }
+  }
   // A forced call. The reply begins with the call's opening, as the
   // template renders an assistant turn with calls: "<tool_call>\n<function="
   // and the name (a named function), else "<tool_call>\n<function", whose
@@ -837,6 +867,21 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     job.reasoning_open = job.reasoning_open ||
                          (!think.empty() && ids.size() >= think.size() && std::equal(think.begin(), think.end(), ids.end() - long(think.size())));
   }
+  // A reasoning budget: a reply that reasons this long without closing the block is cut there and
+  // continued with the budget message and the close (run_chat_stream). It needs the close as one
+  // token, and a reply whose reasoning the prompt opened or (Gemma 4) the model opens with its first
+  // token. Not with a JSON grammar (it starts after the close the model writes) or a continued turn.
+  // (A budget of 0 on a prompt that opened the block was closed above; Gemma 4's is cut here.)
+  if (budget >= 0 && !job.continued && !g.constraint) {
+    const int32_t close = tok.token_id(mk.think_close);
+    const std::vector<int32_t> open = mk.gemma ? tok.encode(mk.think_open, true) : std::vector<int32_t>();
+    if (close >= 0 && (job.think_end < 0 || job.think_end == close) && (job.reasoning_open || !open.empty())) {
+      job.think_end = close;
+      job.think_budget = budget;
+      job.think_open_id = job.reasoning_open ? -1 : open[0];
+      job.budget_close = budget_close_text(engine.options().reasoning_budget_message);
+    }
+  }
   g.prompt = std::move(ids);
   return job;
 }
@@ -953,10 +998,17 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
   // at </think> (or at the end of the turn): phase 2 continues the same
   // prompt, phase 1's tokens, </think> and the call's opening as a sequence
   // of its own (its prompt checkpoint makes the shared part cheap).
+  // The same second phase ends reasoning cut by its budget (ChatJob::think_budget): phase 1 is
+  // cancelled at the budget, and phase 2 continues with the reasoning, the budget message, </think>
+  // (and a forced call's opening). Tokens phase 1 made past the budget (drafts in flight) are dropped.
   bool phase2 = false, no_room = false;
   std::vector<int32_t> gen1;  // phase 1's tokens
   int p1_prompt = 0, p1_cached = 0, p1_completion = 0, forced_n = 0;
   json::Value p1_timings;
+  const bool budgeted = job.think_budget >= 0 && job.think_end >= 0;
+  bool in_reasoning = budgeted && job.think_open_id < 0;  // the prompt opened the block
+  bool budget_done = !budgeted, budget_hit = false, budget_cancelled = false;
+  int reasoned = 0;
   auto start_phase2 = [&]() -> bool {
     GenRequest g = job.gen;
     g.group_out.clear();
@@ -964,6 +1016,8 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
     if (auto it = std::find(g.stop_ids.rbegin(), g.stop_ids.rend(), job.think_end); it != g.stop_ids.rend())
       g.stop_ids.erase(std::next(it).base());  // phase 1's own stop
     std::vector<int32_t> extra = gen1;
+    const std::vector<int32_t> cut = budget_hit ? tok.encode(job.budget_close, false) : std::vector<int32_t>();
+    extra.insert(extra.end(), cut.begin(), cut.end());
     extra.push_back(job.think_end);
     const std::vector<int32_t> open = tok.encode(job.force_after_think);
     extra.insert(extra.end(), open.begin(), open.end());
@@ -973,7 +1027,7 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
         for (int d = 0; d < 3; ++d) g.positions.push_back(p + 1 + int32_t(j));
     }
     g.prompt.insert(g.prompt.end(), extra.begin(), extra.end());
-    g.max_tokens = std::max(1, job.gen.max_tokens - stream->completion_tokens - int(1 + open.size()));
+    g.max_tokens = std::max(1, job.gen.max_tokens - stream->completion_tokens - int(cut.size() + 1 + open.size()));
     if (g.has_seed) g.seed = Engine::choice_seed(job.gen.seed, choice);
     std::shared_ptr<GenStream> s2;
     try {
@@ -985,7 +1039,8 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
     p1_cached = stream->cached_tokens;
     p1_completion = stream->completion_tokens;
     p1_timings = stream->timings;
-    forced_n = int(1 + open.size());
+    forced_n = int(cut.size() + 1 + open.size());
+    if (budget_hit) reply.add_text(job.budget_close);
     reply.add(job.think_end);
     reply.add_text(job.force_after_think);
     stream = std::move(s2);
@@ -1001,11 +1056,27 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
       client_gone = true;
       stream->cancel();
     }
+    const bool phase1 = !phase2 && (!job.force_after_think.empty() || !budget_done);
     for (int32_t t : got) {
+      if (budget_hit && !phase2) break;  // past the budget: dropped
       reply.add(t);
       tok_end.push_back(raw.size());
+      if (phase1) gen1.push_back(t);
+      if (budget_done || phase2) continue;
+      if (!in_reasoning) {  // Gemma 4: the reasoning counts only when the reply opens it
+        in_reasoning = gen1.size() == 1 && t == job.think_open_id;
+        budget_done = !in_reasoning;
+      } else if (t == job.think_end) {
+        budget_done = true;  // closed within the budget
+      } else if (++reasoned >= job.think_budget) {
+        budget_hit = true;
+      }
     }
-    if (!job.force_after_think.empty() && !phase2) gen1.insert(gen1.end(), got.begin(), got.end());
+    if (budget_hit && !phase2) {
+      if (want_lp && lps.size() > tok_end.size()) lps.resize(tok_end.size());  // the dropped tokens' records
+      if (!budget_cancelled) stream->cancel();
+      budget_cancelled = true;
+    }
     if (!got.empty()) {
       std::string reasoning, content;
       size_t safe = SIZE_MAX, held = 0;
@@ -1032,7 +1103,8 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
       if (stop_hit) stream->cancel();
     }
     if (!more) {
-      if (!job.force_after_think.empty() && !phase2 && !client_gone && stream->finish_reason == "stop") {
+      const bool cut_here = budget_hit && stream->finish_reason == "cancelled";
+      if (!phase2 && !client_gone && (cut_here || (!job.force_after_think.empty() && stream->finish_reason == "stop"))) {
         if (start_phase2()) continue;
         no_room = true;
       }
@@ -1082,11 +1154,15 @@ void run_chat_stream(Engine& engine, const ChatJob& job, std::shared_ptr<GenStre
   usage.set("prompt_tokens_details", std::move(details));
   last.usage = std::move(usage);
   last.timings = stream->timings;
-  if (phase2) {  // the reasoning's timings, plus the call's phase
+  if (phase2) {  // the reasoning's timings, plus the call's (or, after a reasoning budget, the answer's) phase
     json::Value t = p1_timings.is_object() ? p1_timings : json::Value::object();
     const json::Value& t2 = stream->timings;
     if (t2.is_object()) {
-      t.set("tool_call_ms", t2.get_double("prefill_ms", 0) + t2.get_double("decode_ms", 0));
+      const double ms2 = t2.get_double("prefill_ms", 0) + t2.get_double("decode_ms", 0);
+      t.set(budget_hit ? "answer_ms" : "tool_call_ms", ms2);
+      // After a reasoning budget the answer is part of the reply's generation: its time counts in
+      // decode_ms, so tokens per second stay those of the whole reply.
+      if (budget_hit) t.set("decode_ms", t.get_double("decode_ms", 0) + ms2);
       t.set("passes", t.get_int("passes", 0) + t2.get_int("passes", 0));
       t.set("gpu_ms", t.get_double("gpu_ms", 0) + t2.get_double("gpu_ms", 0));
     }

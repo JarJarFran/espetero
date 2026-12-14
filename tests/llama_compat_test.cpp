@@ -55,10 +55,17 @@ int main() {
     check(has(t, "--model m.gguf") && has(t, "--port 8081") && has(t, "--context 8192") && has(t, "--users 1"),
           "mapped options: " + joined(t));
     check(has(t, "--speculation off"), "no --spec-type: no speculative decoding, as llama-server: " + joined(t));
+    check(has(t, "--kv-tokens 8192"), "-c is also the KV of all slots together, as llama.cpp: " + joined(t));
   }
   {
     const auto t = run({"-m", "m.gguf", "-c", "0"});
-    check(!has(t, "--context"), "-c 0 leaves Espetero's default: " + joined(t));
+    check(!has(t, "--context") && !has(t, "--kv-tokens"), "-c 0 leaves Espetero's default: " + joined(t));
+  }
+  {
+    // Atomic Chat with a context set: --parallel 2 -kvu --ctx-size 40960 holds 40960 KV tokens, not 2 x 40960.
+    const auto t = run({"-m", "m.gguf", "--parallel", "2", "-kvu", "--ctx-size", "40960", "--fit", "off"});
+    check(has(t, "--users 2") && has(t, "--context 40960") && has(t, "--kv-tokens 40960"),
+          "--ctx-size sizes each conversation and the shared KV: " + joined(t));
   }
   {
     // Unsloth Studio, MTP on (Qwen's head beside the file): --spec-type draft-mtp --spec-draft-n-max N
@@ -103,6 +110,59 @@ int main() {
   {
     const auto t = run({"-m", "m.gguf", "--unknown-flag", "7", "--metrics"});
     check(!t.exit_now && has(t, "--model m.gguf") && !has(t, "7"), "unknown options are ignored with their value: " + joined(t));
+  }
+  {
+    // Atomic Chat (atomic-chat-core 0.25, llamacpp-upstream provider, its default settings on a Mac with
+    // more than 16 GiB): the command line its args.ts builds for a chat model with a projector.
+    const auto t = run({"--no-webui", "--jinja", "-m", "/m/q.gguf", "--mmproj", "/m/mmproj.gguf", "-a", "qwen3.5-9b",
+                        "--port", "3456", "-ngl", "-1", "--flash-attn", "auto", "--cont-batching", "--parallel", "2", "-kvu",
+                        "--no-reasoning-preserve", "--n-predict", "16384", "--reasoning-budget", "8192",
+                        "--reasoning-budget-message",
+                        "Considering the limited time, I have to give the solution based on the thinking directly now.",
+                        "--fit", "on"});
+    check(!t.exit_now, "Atomic Chat's command line runs: " + joined(t));
+    check(has(t, "--model /m/q.gguf") && has(t, "--mmproj /m/mmproj.gguf") && has(t, "--name qwen3.5-9b") &&
+              has(t, "--port 3456") && has(t, "--users 2") && has(t, "--max-tokens 16384") && has(t, "--reasoning-budget 8192"),
+          "Atomic Chat's options mapped: " + joined(t));
+    check(joined(t).find("--reasoning-budget-message Considering the limited time") != std::string::npos,
+          "the budget message passes as one value: " + joined(t));
+    check(has(t, "--speculation off") && !has(t, "--context") && !has(t, "--kv-tokens") && !has(t, "-1") && !has(t, "auto") &&
+              !has(t, "--fit"),
+          "no MTP asked, fit sizes the context, ignored values dropped: " + joined(t));
+    const auto m = run({"-m", "/m/q.gguf", "--parallel", "2", "-kvu", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+                        "--no-reasoning-preserve", "--fit", "on"});
+    check(!has(m, "--speculation") && has(m, "--draft 2"), "Atomic Chat with MTP on: Espetero's MTP drafts: " + joined(m));
+    const auto e = run({"--no-webui", "--jinja", "-m", "/m/e.gguf", "-a", "emb", "--port", "3457", "-ngl", "-1", "-kvu",
+                        "--embedding", "--pooling", "mean", "--fit", "on"});
+    check(has(e, "--embedding-pooling mean") && !has(e, "mean --fit"), "an embedding model: --pooling mean: " + joined(e));
+  }
+  {
+    const auto t = run({"-m", "m.gguf"});
+    check(has(t, "--max-tokens -1"), "no -n: no answer cap, as llama-server: " + joined(t));
+    const auto u = run({"-m", "m.gguf", "-n", "-1"});
+    check(has(u, "--max-tokens -1"), "-n -1: no answer cap: " + joined(u));
+    const auto r = run({"-m", "m.gguf", "--reasoning-budget", "-1"});
+    check(!has(r, "--reasoning-budget"), "--reasoning-budget -1: none: " + joined(r));
+    const auto z = run({"-m", "m.gguf", "--reasoning-budget", "0"});
+    check(has(z, "--reasoning-budget 0"), "--reasoning-budget 0: no reasoning: " + joined(z));
+    const auto l = run({"-m", "m.gguf", "--lora", "/nonexistent/adapter.gguf", "--pooling", "cls"});
+    check(!has(l, "--lora") && !has(l, "--embedding-pooling") && !has(l, "cls"), "a GGUF LoRA and cls pooling: ignored: " + joined(l));
+    const auto d = run({"-m", "m.gguf", "--lora", "/tmp"});
+    check(has(d, "--lora /tmp"), "a LoRA directory: merged at load: " + joined(d));
+  }
+  {
+    // llama-server passes enable_thinking to the template, true unless turned off.
+    check(has(run({"-m", "m.gguf"}), "--thinking on"), "no reasoning option: thinking on, as llama-server");
+    check(has(run({"-m", "m.gguf", "--reasoning-budget", "8192"}), "--thinking on"), "a budget: thinking on");
+    check(has(run({"-m", "m.gguf", "--reasoning-budget", "0"}), "--thinking off"), "--reasoning-budget 0: thinking off");
+    check(has(run({"-m", "m.gguf", "--reasoning", "off"}), "--thinking off"), "--reasoning off: thinking off");
+    check(has(run({"-m", "m.gguf", "-rea", "auto"}), "--thinking on"), "--reasoning auto: thinking on");
+    const auto k = run({"-m", "m.gguf", "--chat-template-kwargs", "{\"enable_thinking\": false}"});
+    check(has(k, "--thinking off") && !has(k, "enable_thinking"), "kwargs enable_thinking false: thinking off: " + joined(k));
+    const auto j = run({"-m", "m.gguf", "--reasoning-budget", "0", "--chat-template-kwargs", "{\"enable_thinking\":true,\"x\":1}"});
+    check(has(j, "--thinking on"), "kwargs enable_thinking true wins over budget 0: " + joined(j));
+    const auto b = run({"-m", "m.gguf", "--chat-template-kwargs", "not json"});
+    check(has(b, "--thinking on") && !has(b, "not json"), "unreadable kwargs: ignored: " + joined(b));
   }
   {
     const auto t = run({"--list-devices"});

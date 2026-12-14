@@ -207,6 +207,9 @@ void usage_all() {
                "  --max-ctx N           tokens per sequence (default 32768)\n"
                "  --slots N             state slots (default: automatic)\n"
                "  --kv-gb X             KV cache size (default: automatic)\n"
+               "  --kv-tokens N         KV cache size in tokens, shared by the conversations, one --context at least; with\n"
+               "                        --users and --context it replaces users x context (llama-server mode: --ctx-size,\n"
+               "                        as llama.cpp)\n"
                "  --memory-gb X         budget for slots + KV (default: ~55%% of free GPU memory, or users x context\n"
                "                        of KV and users + 10 states when --users and --context are both given, if less)\n"
                "  --expert-cache-gb X   models whose experts stay on the SSD (Qwen3.8-Flash-Next): GB of experts kept in\n"
@@ -281,6 +284,15 @@ void usage_all() {
                "                        Qwen3-Embedding pools) or mean (every token's); L2-normalized\n"
                "  --no-exif-rotate      ignore EXIF orientation (default: rotate like PIL's exif_transpose / mlx-vlm)\n"
                "  --memo N              exact-repeat decision memo entries (default 0)\n\n"
+               "replies:\n"
+               "  --max-tokens N        answer cap of chat requests that set no max_tokens (default 1024; -1: the room left\n"
+               "                        in the context window); a request's max_tokens wins (llama-server mode: -n)\n"
+               "  --reasoning-budget N  reasoning tokens a reply may write before its reasoning block is closed for it,\n"
+               "                        after --reasoning-budget-message, so it answers from there (default -1: no budget;\n"
+               "                        0: no reasoning); requests set their own with reasoning_budget_tokens\n"
+               "  --reasoning-budget-message TEXT  written before that close (default: none)\n"
+               "  --thinking MODE       auto (default: the chat template's own default), on or off: enable_thinking for\n"
+               "                        requests that set none (llama-server mode: on, as llama.cpp)\n\n"
                "structured output (no option):\n"
                "  response_format json_object / json_schema (chat, completions, Batch lines), Responses text.format and\n"
                "                        Anthropic output_config.format constrain the reply with a JSON grammar (masked tokens;\n"
@@ -513,6 +525,9 @@ json::Value effective_json(const EngineOptions& o, const std::string& repo = "")
   e.set("expert-store", o.load.expert_store.empty() ? json::Value("auto") : json::Value(o.load.expert_store));
   e.set("max-seqs", int64_t(o.max_seqs));
   e.set("draft", o.draft_tokens >= 0 ? json::Value(int64_t(o.draft_tokens)) : json::Value("auto"));
+  e.set("max-tokens", int64_t(o.default_max_tokens));
+  e.set("reasoning-budget", int64_t(o.reasoning_budget));
+  e.set("thinking", o.default_thinking < 0 ? "auto" : o.default_thinking ? "on" : "off");
   e.set("adaptive-drafts", o.adaptive_drafts);
   e.set("draft-auto", o.draft_auto);
   e.set("siblings", int64_t(o.sibling_drafts));
@@ -555,6 +570,7 @@ models::Plan plan_of(const Args& a) {
   p.slots = a.i("slots", 0);
   p.max_rows = a.i("max-rows", 4096);
   p.kv_gb = a.d("kv-gb", 0);
+  p.kv_tokens = std::max<int64_t>(0, std::atoll(a.get("kv-tokens", "0").c_str()));
   p.memory_gb = a.d("memory-gb", 0);
   p.expert_cache_gb = a.d("expert-cache-gb", 0);
   p.vision = !a.has("no-vision");
@@ -579,6 +595,8 @@ EngineOptions engine_options(const Args& a) {
   o.load.max_ctx = a.i("max-ctx", 32768);
   o.load.slots = a.i("slots", 0);
   o.load.kv_gb = a.d("kv-gb", 0);
+  o.load.kv_tokens = std::atoll(a.get("kv-tokens", "0").c_str());
+  if (o.load.kv_tokens < 0) config_error("--kv-tokens: 0 (automatic) or more");
   o.load.memory_gb = a.d("memory-gb", 0);
   o.load.expert_cache_gb = a.d("expert-cache-gb", 0);
   o.load.expert_store = a.get("expert-store");
@@ -619,6 +637,15 @@ EngineOptions engine_options(const Args& a) {
   o.gpu_topk = !a.has("no-gpu-topk");
   o.exact_sampling = !a.has("legacy-sampling");
   o.gpu_draw = !a.has("no-gpu-draw");
+  o.default_max_tokens = a.i("max-tokens", 1024);
+  if (o.default_max_tokens == -1) o.default_max_tokens = 1 << 20;  // the context's room (requests are cut to it)
+  if (o.default_max_tokens < 1) config_error("--max-tokens: a positive number of tokens, or -1 (the context's room)");
+  o.reasoning_budget = a.i("reasoning-budget", -1);
+  if (o.reasoning_budget < -1) config_error("--reasoning-budget: -1 (no budget), 0 (no reasoning) or a number of tokens");
+  o.reasoning_budget_message = a.get("reasoning-budget-message");
+  if (const std::string t = a.get("thinking", "auto"); t == "on") o.default_thinking = 1;
+  else if (t == "off") o.default_thinking = 0;
+  else if (t != "auto") config_error("--thinking: auto, on or off");
   if (const char* v = std::getenv("ESPETERO_GPU_TOPK")) o.gpu_topk = *v == '1';
   if (const char* v = std::getenv("ESPETERO_CHAIN")) o.chain_steps = std::atoi(v);
   o.prefill_chunk = a.i("prefill-chunk", 2048);
@@ -1150,12 +1177,16 @@ void open_port(Listener& L, const Args& a) {
   }
   install_loading_routes(*L.server, !a.has("no-webui"));
   L.thread = std::thread([&L] { L.server->run(); });
-  std::fprintf(stderr, "[espetero] listening on http://%s:%d (requests get 503 until the model is ready)\n",
+  // As llama-server, nothing before the model is ready may read like llama.cpp's ready lines ("listening on",
+  // "starting the main loop", ...): Atomic Chat's core takes the first such line as ready and sends at once.
+  std::fprintf(stderr,
+               llama_compat::enabled() ? "[espetero] port open at http://%s:%d (requests get 503 until the model is ready)\n"
+                                       : "[espetero] listening on http://%s:%d (requests get 503 until the model is ready)\n",
                ho.host.find(':') != std::string::npos ? ("[" + ho.host + "]").c_str() : ho.host.c_str(), L.server->port());
   if (harness != "none" && a.cmd != "harness") print_harness(harness, client_base(ho.host, L.server->port()), !ho.api_key.empty());
   if (ho.api_key.empty() && !http::is_loopback_host(ho.host))
     std::fprintf(stderr,
-                 "[espetero] warning: listening on %s without --api-key: any client that can reach this port can use "
+                 "[espetero] warning: serving on %s without --api-key: any client that can reach this port can use "
                  "the server (only web pages are held back: requests must be addressed to localhost, 127.0.0.1, [::1] "
                  "or %s); set --api-key or ESPETERO_API_KEY\n",
                  ho.host.c_str(), ho.host.c_str());
@@ -1215,9 +1246,12 @@ int cmd_serve(const Args& a, Listener& L, const HarnessRun* h = nullptr) {
   std::signal(SIGTERM, on_signal);
   server.open();
   llama_compat::set_ready(true);
-  std::fprintf(stderr, "[espetero] ready: http://%s:%d\n",
-               L.opts.host.find(':') != std::string::npos ? ("[" + L.opts.host + "]").c_str() : L.opts.host.c_str(),
-               server.port());
+  const std::string shown_host =
+      L.opts.host.find(':') != std::string::npos ? "[" + L.opts.host + "]" : L.opts.host;
+  std::fprintf(stderr, "[espetero] ready: http://%s:%d\n", shown_host.c_str(), server.port());
+  if (llama_compat::enabled())  // llama.cpp's own ready line, for launchers that wait for it in the log
+    std::fprintf(stderr, "main: server is listening on http://%s:%d - starting the main loop\n", shown_host.c_str(),
+                 server.port());
   std::thread waiter;
   struct JoinWaiter {  // the harness has exited once this returns
     std::thread& t;

@@ -41,6 +41,14 @@ struct ChatJob {
   std::string tool_open = "<tool_call>";  // where a reply's calls start: Qwen XML, or DeepSeek's "<｜DSML｜ calls>"
   std::string force_after_think;
   int32_t think_end = -1;
+  // A reasoning budget (EngineOptions::reasoning_budget, or the request's reasoning_budget_tokens):
+  // with think_end, a reply still reasoning after think_budget tokens is cut there, and a second
+  // phase continues the same prompt with its reasoning, budget_close, think_end (and a forced
+  // call's opening). think_open_id >= 0: the model opens the reasoning itself with this token
+  // (Gemma 4's thought channel), counted only when it is the reply's first. -1: no budget.
+  int think_budget = -1;
+  int32_t think_open_id = -1;
+  std::string budget_close;
   // Keywords of a non-strict json_schema the reply does not enforce
   // (reported in the response as structured_output.unenforced).
   std::vector<std::string> unenforced;

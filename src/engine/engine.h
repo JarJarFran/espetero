@@ -118,6 +118,19 @@ struct EngineOptions {
   bool gpu_topk = true;            // sampled requests with 1 <= top_k <= 32: candidates from the GPU
   bool exact_sampling = true;      // position-keyed draws, drafts verified by equality (--legacy-sampling: mt19937 + random test)
   bool gpu_draw = true;            // eligible sampled requests draw on the GPU and can chain (--no-gpu-draw)
+  // Chat requests that set no max_tokens (--max-tokens; llama-server mode: -n / --n-predict). A
+  // request's own max_tokens wins; either is cut to the context's room.
+  int default_max_tokens = 1024;
+  // The reasoning budget (--reasoning-budget; llama-server's of the same name): a reply that has
+  // reasoned this many tokens without closing its reasoning block gets reasoning_budget_message and
+  // the close written for it, and answers from there. -1: unbounded; requests override it with
+  // reasoning_budget_tokens (or thinking_budget_tokens; Anthropic's thinking.budget_tokens).
+  int reasoning_budget = -1;
+  std::string reasoning_budget_message;
+  // Thinking for requests that do not say (--thinking): -1 the chat template's own default, 0 off,
+  // 1 on (enable_thinking in the template's context, as llama-server passes it). A request's
+  // enable_thinking, chat_template_kwargs.enable_thinking or thinking.type wins.
+  int default_thinking = -1;
   // Image budgets: the "standard" detail (~1 MP: a good balance of detail and
   // time) and "max", the processor's
   // own ceiling for Qwen-VL towers (mlx-vlm's default budget). Per request,

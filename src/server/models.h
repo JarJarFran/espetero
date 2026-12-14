@@ -134,13 +134,14 @@ Footprint footprint_gguf(const FileRef& model, const FileRef* mmproj, const File
 Footprint footprint_local(const std::string& path, const std::string& mmproj = "", const std::string& mtp = "");
 
 // ---------------------------------------------------------------- need
-// The options memory depends on (--context, --slots, --kv-gb, --memory-gb,
+// The options memory depends on (--context, --slots, --kv-gb, --kv-tokens, --memory-gb,
 // --expert-cache-gb, --max-rows, --no-vision, --mtp none).
 struct Plan {
   int max_ctx = 32768;
   int slots = 0;  // 0: automatic (8 at least)
   int max_rows = 4096;
   double kv_gb = 0, memory_gb = 0, expert_cache_gb = 0;
+  int64_t kv_tokens = 0;  // --kv-tokens (one context at least; --kv-gb wins)
   bool vision = true, mtp = true;
 };
 

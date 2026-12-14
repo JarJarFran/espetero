@@ -34,6 +34,8 @@ struct LoadOptions {
                                // slots + KV hold users x context of KV and users + 10 slot states, never more than
                                // the default budget (that budget otherwise)
   double kv_gb = 0;         // KV pool size in GB (0: automatic)
+  int64_t kv_tokens = 0;    // KV pool size in tokens, shared by the conversations (0: automatic; --kv-gb wins). With
+                            // size_to_users it replaces users x context (llama-server mode: --ctx-size, as llama.cpp)
   double memory_gb = 0;     // budget for slots + KV (0: ~60% of free GPU memory)
   double expert_cache_gb = 0;  // models whose experts stay on the SSD (Qwen4-Exp): GB of expert slots in memory
                                // (0: automatic, < 0: none, every layer's experts read per pass)
