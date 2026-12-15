@@ -505,10 +505,10 @@ gguf-py (b13263), Espetero's routes forced, per layer:
 **Speed** of the kernels on a 4-layer model of the real sizes (384 experts of
 2304, 64 heads, Mix-256G types; `--real 4`; M4 Max, every expert cached,
 `tests/dsv41_gguf_bench.sh`): prefill of 4,500 tokens 1.6 s for the 3 layers that
-run every row (half tiles; fp32 tiles 7.7 s, GEMVs 23.5 s), ≈ 0.5 s a layer, so
-~12 s of GPU for the 40 layers with the encoder-decoder (the safetensors model:
-~13 s); decode 5.9 ms per token for 4 layers, 1.1 ms a layer of GPU work
-(dispatches timed alone: dense GEMVs 0.58 ms a layer at ~240 GB/s, routed experts
+run every row (half tiles; fp32 tiles 7.7 s, GEMVs 23.5 s), ≈ 0.5 s a layer: an
+estimated ~12 s of GPU for the 40 layers with the encoder-decoder (the safetensors
+model: ~13 s, from §5's 57 s for 19.7 K tokens); decode 5.9 ms per token for 4 layers, 1.1 ms a layer of GPU work
+(dispatches timed alone: dense GEMVs 0.58 ms a layer, ~240 GB/s, routed experts
 0.5 ms), against 1.05 ms for the FP8 model. The reads: Mix-256G's experts are
 ~22 % smaller than the FP8 / FP4 ones (≈ 225 GB against 289 GB).
 
