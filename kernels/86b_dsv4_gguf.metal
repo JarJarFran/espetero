@@ -107,26 +107,30 @@ GGUF_EROWS("gguf_engram_rows_f32", 0)
 GGUF_EROWS("gguf_engram_rows_mxfp4", 39)
 
 // ---------------------------------------------------------------------------
-// Prefill GEMMs over GGUF blocks (many rows): ds4_gemm_f8's 64 x 64 tiles with half operands and fp32 accumulation
-// (llama.cpp's mul_mm numerics: a weight decoded exactly in fp32, then rounded to half; activations to half). Per K
-// step of 32 each of 64 threads decodes one weight row's piece (gguf_piece), the other 64 load the activations.
+// Prefill GEMMs over GGUF blocks (many rows): ds4_gemm_f8's 64 x 64 tiles, fp32 accumulation, operands fp32 (the
+// weights as decoded, exact: the GEMVs' results to the summation order) or, the "h" kernels, half (llama.cpp's
+// mul_mm numerics; ESPETERO_DS4_GGUF_HALF=1). Per K step of 32 each of 64 threads decodes one weight row's piece
+// (gguf_piece), the other 64 load the activations; the output tile reuses the operands' threadgroup memory.
 // Dense: Y[m][n] (=|+=) sum_k W[n][k] X[m][xoff + k], grid (N / 64, ceil(M / 64)), 128 threads.
-static inline void gguf_mma(threadgroup half* As, threadgroup half* Bs, thread simdgroup_float8x8* acc, int sm, int sn,
+template <typename TT>
+static inline void gguf_mma(threadgroup TT* As, threadgroup TT* Bs, thread simdgroup_float8x8* acc, int sm, int sn,
                             int FM, int FN) {
   for (int kk = 0; kk < kGK; kk += 8) {
-    simdgroup_half8x8 fa[4], fb[4];
+    simdgroup_matrix<TT, 8, 8> fa[4], fb[4];
     for (int i = 0; i < FM; ++i) simdgroup_load(fa[i], As + (sm + 8 * i) * kGKP + kk, kGKP);
     for (int j = 0; j < FN; ++j) simdgroup_load(fb[j], Bs + (sn + 8 * j) * kGKP + kk, kGKP, ulong2(0, 0), true);
     for (int i = 0; i < FM; ++i)
       for (int j = 0; j < FN; ++j) simdgroup_multiply_accumulate(acc[i * FN + j], fa[i], fb[j], acc[i * FN + j]);
   }
 }
-template <int T>
+template <int T, typename TT>
 kernel void gguf_gemm(device const uchar* W [[buffer(0)]], device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
                       constant Ds4GemmP& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half As[kGT * kGKP], Bs[kGT * kGKP];
-  threadgroup float Cs[kGT * kGT];
+  threadgroup float smem[2 * kGT * kGKP];  // A | B tiles, then the output tile (fp32 or half operands)
+  threadgroup TT* As = (threadgroup TT*)smem;
+  threadgroup TT* Bs = As + kGT * kGKP;
+  threadgroup float* Cs = smem;
   const int n0 = int(tg.x) * kGT, m0 = int(tg.y) * kGT;
   const int xoff = p.grp ? (n0 / p.grp) * p.gstr : 0;
   simdgroup_float8x8 acc[16];
@@ -141,14 +145,14 @@ kernel void gguf_gemm(device const uchar* W [[buffer(0)]], device const float* X
   for (int k0 = 0; k0 < p.K; k0 += kGK) {
     if (loads_w) {
       gguf_piece<T>(wrow, k0 / 32, w);
-      for (int j = 0; j < 32; ++j) Bs[r * kGKP + j] = half(w[j]);
+      for (int j = 0; j < 32; ++j) Bs[r * kGKP + j] = TT(w[j]);
     } else {
       for (int j = 0; j < 32; j += 4) {
         const float4 v = arow ? *(device const float4*)(xa + k0 + j) : float4(0.0f);
-        As[r * kGKP + j] = half(v.x);
-        As[r * kGKP + j + 1] = half(v.y);
-        As[r * kGKP + j + 2] = half(v.z);
-        As[r * kGKP + j + 3] = half(v.w);
+        As[r * kGKP + j] = TT(v.x);
+        As[r * kGKP + j + 1] = TT(v.y);
+        As[r * kGKP + j + 2] = TT(v.z);
+        As[r * kGKP + j + 3] = TT(v.w);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -157,9 +161,11 @@ kernel void gguf_gemm(device const uchar* W [[buffer(0)]], device const float* X
   }
   ds4_gemm_store(Cs, acc, sg, tid, Y, p.ys, m0, min(kGT, p.M - m0), n0, p.accum);
 }
-#define GGUF_GEMM(NAME, T)                                                                                          \
-  template [[host_name(NAME)]] kernel void gguf_gemm<T>(device const uchar*, device const float*, device float*,  \
-                                                        constant Ds4GemmP&, uint2, uint, uint);
+#define GGUF_GEMM(NAME, T)                                                                                               \
+  template [[host_name(NAME)]] kernel void gguf_gemm<T, float>(device const uchar*, device const float*, device float*,  \
+                                                               constant Ds4GemmP&, uint2, uint, uint);                \
+  template [[host_name("h" NAME)]] kernel void gguf_gemm<T, half>(device const uchar*, device const float*, device float*, \
+                                                                  constant Ds4GemmP&, uint2, uint, uint);
 GGUF_GEMM("gguf_gemm_q8_0", 8)
 GGUF_GEMM("gguf_gemm_q4_k", 12)
 GGUF_GEMM("gguf_gemm_q5_k", 13)
@@ -175,7 +181,7 @@ GGUF_GEMM("gguf_gemm_mxfp4", 39)
 
 // Routed experts over tiles of BM rows of a group (moe_experts_plan's tile lists, as ds4_xgemm): one matrix of the
 // slot (woff), Y[a][yoff + n]; mode 0: X rows xrow[a], mode 1: X row a. Grid (N / 64, tiles), 128 threads.
-template <int T, int BM>
+template <int T, int BM, typename TT>
 kernel void gguf_xgemm(device const uchar* P0 [[buffer(0)]], device const uchar* P1 [[buffer(1)]],
                        device const uchar* P2 [[buffer(2)]], device const Ds4XGroup* G [[buffer(3)]],
                        device const float* X [[buffer(4)]], device float* Y [[buffer(5)]],
@@ -184,8 +190,10 @@ kernel void gguf_xgemm(device const uchar* P0 [[buffer(0)]], device const uchar*
                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   constexpr int SGM = BM == 64 ? 2 : 1, SGN = 4 / SGM;
   constexpr int RM = BM / SGM, CN = kGT / SGN, FM = RM / 8, FN = CN / 8;
-  threadgroup half As[BM * kGKP], Bs[kGT * kGKP];
-  threadgroup float Cs[BM * kGT];
+  threadgroup float smem[(BM * kGKP + kGT * kGKP) > BM * kGT ? (BM * kGKP + kGT * kGKP) : BM * kGT];
+  threadgroup TT* As = (threadgroup TT*)smem;
+  threadgroup TT* Bs = As + BM * kGKP;
+  threadgroup float* Cs = smem;
   const Ds4XTile t = tiles[tg.y];
   const Ds4XGroup g = G[t.g];
   device const uchar* base = (g.part == 0 ? P0 : g.part == 1 ? P1 : P2) + g.off + p.woff;
@@ -208,14 +216,14 @@ kernel void gguf_xgemm(device const uchar* P0 [[buffer(0)]], device const uchar*
   for (int k0 = 0; k0 < p.K; k0 += kGK) {
     if (loads_w) {
       gguf_piece<T>(wrow, k0 / 32, w);
-      for (int j = 0; j < 32; ++j) Bs[r * kGKP + j] = half(w[j]);
+      for (int j = 0; j < 32; ++j) Bs[r * kGKP + j] = TT(w[j]);
     } else {
       for (int j = 0; j < APT; j += 4) {
         const float4 v = arow ? *(device const float4*)(xa + k0 + j) : float4(0.0f);
-        As[ar * kGKP + ac + j] = half(v.x);
-        As[ar * kGKP + ac + j + 1] = half(v.y);
-        As[ar * kGKP + ac + j + 2] = half(v.z);
-        As[ar * kGKP + ac + j + 3] = half(v.w);
+        As[ar * kGKP + ac + j] = TT(v.x);
+        As[ar * kGKP + ac + j + 1] = TT(v.y);
+        As[ar * kGKP + ac + j + 2] = TT(v.z);
+        As[ar * kGKP + ac + j + 3] = TT(v.w);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -230,16 +238,13 @@ kernel void gguf_xgemm(device const uchar* P0 [[buffer(0)]], device const uchar*
     if (rr < rows) Y[ulong(g.a0 + t.r0 + rr) * ulong(p.ys) + ulong(p.yoff + n0 + c)] = Cs[e];
   }
 }
-#define GGUF_XGEMM(NAME, T)                                                                                                 \
-  template [[host_name(NAME "_64")]] kernel void gguf_xgemm<T, 64>(device const uchar*, device const uchar*, device const uchar*, \
-      device const Ds4XGroup*, device const float*, device float*, device const int*, constant Ds4GXP&, device const Ds4XTile*,     \
-      uint2, uint, uint);                                                                                                   \
-  template [[host_name(NAME "_32")]] kernel void gguf_xgemm<T, 32>(device const uchar*, device const uchar*, device const uchar*, \
-      device const Ds4XGroup*, device const float*, device float*, device const int*, constant Ds4GXP&, device const Ds4XTile*,     \
-      uint2, uint, uint);                                                                                                   \
-  template [[host_name(NAME "_16")]] kernel void gguf_xgemm<T, 16>(device const uchar*, device const uchar*, device const uchar*, \
-      device const Ds4XGroup*, device const float*, device float*, device const int*, constant Ds4GXP&, device const Ds4XTile*,     \
+#define GGUF_XGEMM1(NAME, T, BM, TT)                                                                                  \
+  template [[host_name(NAME)]] kernel void gguf_xgemm<T, BM, TT>(device const uchar*, device const uchar*, device const uchar*, \
+      device const Ds4XGroup*, device const float*, device float*, device const int*, constant Ds4GXP&, device const Ds4XTile*,   \
       uint2, uint, uint);
+#define GGUF_XGEMM(NAME, T)                                                                                            \
+  GGUF_XGEMM1(NAME "_64", T, 64, float) GGUF_XGEMM1(NAME "_32", T, 32, float) GGUF_XGEMM1(NAME "_16", T, 16, float)    \
+  GGUF_XGEMM1("h" NAME "_64", T, 64, half) GGUF_XGEMM1("h" NAME "_32", T, 32, half) GGUF_XGEMM1("h" NAME "_16", T, 16, half)
 GGUF_XGEMM("gguf_xgemm_q8_0", 8)
 GGUF_XGEMM("gguf_xgemm_q4_k", 12)
 GGUF_XGEMM("gguf_xgemm_q5_k", 13)

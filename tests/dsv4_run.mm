@@ -97,6 +97,17 @@ int main(int argc, char** argv) {
       std::fclose(f);
       return 0;
     }
+    // DS4_RUN_REPEAT=n: the prompt's prefill n - 1 times first in a slot of its own (warms the expert cache: the
+    // measured prefill after them reads nothing a warm server would not)
+    for (int r = 1, rep = std::getenv("DS4_RUN_REPEAT") ? std::atoi(std::getenv("DS4_RUN_REPEAT")) : 1; r < rep; ++r) {
+      const int s0 = m->slot_alloc();
+      TreeSpec w;
+      w.parent = -1, w.save = s0, w.root = ids.data(), w.root_len = int(ids.size()), w.score_root = true;
+      auto tw = std::chrono::steady_clock::now();
+      m->run({w});
+      std::printf("prefill %d of the repeats: %.1f s\n%s\n", r, ms(tw) / 1e3, m->profile_json().c_str());
+      m->slot_free(s0);
+    }
     const int s = m->slot_alloc();
     TreeSpec t;
     t.parent = -1;

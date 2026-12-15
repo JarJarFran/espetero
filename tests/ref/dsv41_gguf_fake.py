@@ -155,8 +155,22 @@ def main():
     ap.add_argument("--tokenizer", default="")
     ap.add_argument("--template", default="")
     ap.add_argument("--dim", type=int, default=D, help="hidden size (5120: the real one, for the vision checks)")
+    ap.add_argument("--real", type=int, default=0, metavar="L",
+                    help="L layers of the real model's sizes (384 experts of 2304, 64 heads, ...): kernel timings")
     a = ap.parse_args()
     D = a.dim
+    if a.real:
+        global L, H, QR, OR, E, K, IE, IH, RATIOS, KV_SRC, IDX_SRC, CAND, ENG_LAYERS, EXPERT_TYPES
+        D, H, QR, OR, E, K, IE, IH = 5120, 64, 1280, 1024, 384, 6, 2304, 32
+        L = a.real
+        RATIOS = ([0, 0] + [2] * 18 + [1] * 20)[:L] if L > 4 else [0, 0, 2, 1][:L]
+        KV_SRC = [l for l in range(L) if RATIOS[l] and (l == 0 or RATIOS[l - 1] != RATIOS[l])]
+        IDX_SRC = KV_SRC
+        CAND = -1
+        ENG_LAYERS = [1] if L > 1 else []
+        mix = [(Q.IQ2_S, Q.IQ2_S, Q.IQ3_XXS), (Q.IQ3_XXS, Q.IQ3_XXS, Q.IQ3_S), (Q.MXFP4, Q.MXFP4, Q.MXFP4),
+               (Q.IQ3_S, Q.IQ3_S, Q.MXFP4)]
+        EXPERT_TYPES = [mix[l % 4] for l in range(L)]
     os.makedirs(a.out, exist_ok=True)
     nparts = 3 if a.split else 1
     names = [os.path.join(a.out, f"dsv41-fake-{i + 1:05d}-of-{nparts:05d}.gguf") if a.split else os.path.join(a.out, "dsv41-fake.gguf")
@@ -212,7 +226,8 @@ def main():
     g.add_uint32(A + "hash_layer_count", 0)
     g.add_key_value(A + "attention.kv_source_layers", KV_SRC, VT.ARRAY, VT.UINT32)
     g.add_key_value(A + "attention.indexer.source_layers", IDX_SRC, VT.ARRAY, VT.UINT32)
-    g.add_int32(A + "attention.indexer.candidate_source_layer", CAND)
+    if CAND >= 0:
+        g.add_int32(A + "attention.indexer.candidate_source_layer", CAND)
     g.add_uint32(A + "attention.indexer.candidate_top_k_blocks", 4)
     g.add_uint32(A + "attention.indexer.candidate_block_size", 8)
     # Engram: primes per (layer, n-gram order, head), never reused; absolute offsets into the one table

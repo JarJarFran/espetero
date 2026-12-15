@@ -2063,7 +2063,8 @@ class Dsv4Model final : public NativeModel {
       struct {  // GGUF blocks, many rows: 64 x 64 half tiles (gguf_gemm, 86b_dsv4_gguf.metal)
         int M, N, K, xs, ys, grp, gstr, accum;
       } p{M, N, K, xs, ys, grp, gstr, accum ? 1 : 0};
-      E.pipe(gg_kernel("gguf_gemm_", fmt - kGG));
+      static const bool hf = env_on("ESPETERO_DS4_GGUF_HALF");  // half operands (llama.cpp's numerics), else fp32
+      E.pipe(gg_kernel(hf ? "hgguf_gemm_" : "gguf_gemm_", fmt - kGG));
       E.set(0, W);
       E.set(2, X, xoff);
       E.set(3, Y, yoff);
@@ -4224,7 +4225,8 @@ class Dsv4Model final : public NativeModel {
         static const char* sfx[3] = {"_64", "_32", "_16"};
         for (int q = 0; q < 3; ++q) {
           if (!nt[q]) continue;
-          const std::string nm = std::string("gguf_xgemm_") + gg_suffix(m.t) + sfx[q];
+          static const bool hf = env_on("ESPETERO_DS4_GGUF_HALF");
+          const std::string nm = std::string(hf ? "hgguf_xgemm_" : "gguf_xgemm_") + gg_suffix(m.t) + sfx[q];
           E.pipe(gg_kernel(nm.c_str(), -1));
           for (int b = 0; b < 3; ++b) E.set(b, xc_.bufs[size_t(std::min<int>(b, int(xc_.bufs.size()) - 1))]);
           E.set(3, XGRP_, go);
