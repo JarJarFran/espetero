@@ -13,6 +13,9 @@ IDS=$(python3 -I -c 'import random, sys; random.seed(3); print(",".join(str(rand
 env ESPETERO_DS4_WARM=0 ESPETERO_DS4_PROFILE=1 DS4_RUN_REPEAT=2 "$ROOT/build/dsv4_run" "$MODEL" "$IDS" 2 2>&1 | python3 -I -c '
 import json, sys
 for line in sys.stdin:
+    if line.startswith("step") and "{" in line:
+        print(line[:line.index("{")].strip())
+        line = line[line.index("{"):]
     if line.startswith("{"):
         d = json.loads(line)
         k = d.get("kernels_ms") or d.get("kernels") or {}
