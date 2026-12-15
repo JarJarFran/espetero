@@ -8,6 +8,7 @@
 #
 #   gputurn -s --mem 8 -- tests/dsv41_gguf_serve.sh MODEL.gguf [PORT]
 #   MMPROJ=mmproj.gguf IMAGES="carrots.png corn.png" gputurn -s ... tests/dsv41_gguf_serve.sh MODEL.gguf
+#   ENCODING=SNAPSHOT/encoding ...: the template checked against DeepSeek's encoding.py first (ref/dsv41_template_check.py)
 #
 # With the synthetic model (tests/ref/dsv41_gguf_fake.py --tokenizer --template) the replies are noise: the check
 # is that every request is answered (HTTP 200), not what it says. MAX_TOKENS (default 24) per reply.
@@ -19,7 +20,11 @@ BIN=${ESPETERO:-$(cd "$(dirname "$0")/.." && pwd)/build/espetero}
 LOG=$(mktemp -t dsv41serve)
 EXTRA=()
 [ -n "${MMPROJ:-}" ] && EXTRA+=(--mmproj "$MMPROJ")
-"$BIN" serve --model "$MODEL" --port "$PORT" --users 2 --context 8192 --no-webui ${EXTRA[@]+"${EXTRA[@]}"} >"$LOG" 2>&1 &
+if [ -n "${ENCODING:-}" ]; then  # llama-server mode: its /apply-template shows the rendered prompts
+  "$BIN" llama-server -m "$MODEL" --port "$PORT" -c 16384 -np 2 ${EXTRA[@]+"${EXTRA[@]}"} >"$LOG" 2>&1 &
+else
+  "$BIN" serve --model "$MODEL" --port "$PORT" --users 2 --context 8192 --no-webui ${EXTRA[@]+"${EXTRA[@]}"} >"$LOG" 2>&1 &
+fi
 PID=$!
 trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null' EXIT
 for _ in $(seq 1 1800); do
@@ -29,6 +34,9 @@ for _ in $(seq 1 1800); do
 done
 grep -E "deepseek_v41|loaded|error" "$LOG" | head -20
 fail=0
+if [ -n "${ENCODING:-}" ]; then  # DeepSeek's encoding/ directory: the template against encoding.py
+  python3 -I "$(dirname "$0")/ref/dsv41_template_check.py" --port "$PORT" --encoding "$ENCODING" || fail=1
+fi
 ask() {  # name, json body
   local out code
   out=$(curl -s -w '\n%{http_code}' "http://127.0.0.1:$PORT/v1/chat/completions" -H 'content-type: application/json' -d "$2")
