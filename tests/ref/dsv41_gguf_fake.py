@@ -148,13 +148,15 @@ def add_vocab(g, tok_dir, template):
 
 
 def main():
-    global V
+    global V, D
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--split", action="store_true")
     ap.add_argument("--tokenizer", default="")
     ap.add_argument("--template", default="")
+    ap.add_argument("--dim", type=int, default=D, help="hidden size (5120: the real one, for the vision checks)")
     a = ap.parse_args()
+    D = a.dim
     os.makedirs(a.out, exist_ok=True)
     nparts = 3 if a.split else 1
     names = [os.path.join(a.out, f"dsv41-fake-{i + 1:05d}-of-{nparts:05d}.gguf") if a.split else os.path.join(a.out, "dsv41-fake.gguf")

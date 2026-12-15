@@ -63,6 +63,8 @@ class Dsv4Model final : public NativeModel {
     }
     no_engram_ = env_on("ESPETERO_DS4_NO_ENGRAM");
     want_vision_ = o.vision;
+    mmproj_ = o.mmproj;
+    gguf_path_ = path;
     if (!gguf_) {
       ck_.open(path, partial_);
       eng_ = read_engram_const(path + "/espetero_engram.bin", c_);
@@ -1209,8 +1211,193 @@ class Dsv4Model final : public NativeModel {
     for (int l = 0; l < c_.L; ++l) xc_.slot_bytes = std::max(xc_.slot_bytes, size_t(L_[size_t(l)].xbytes));
     if (verbose_) std::fprintf(stderr, "deepseek_v41: dense GGUF weights loaded in %.1f s\n", ms_since(t0) / 1e3);
   }
-  // The vision tower from the mmproj next to the model (projector deepseek41v): not yet.
-  void load_vision_gguf() {}
+  // ---- vision from llama.cpp's mmproj (projector deepseek41v, conversion/deepseek41.py DeepseekV41VisionModel): the
+  // same ViT, 3 x 3 aligner and start / newline / end rows as the safetensors' vision.* / aligner.*, under clip names;
+  // matrices to bf16 as the native tower holds them (the BF16 / F16 files' values are bf16 values: exact).
+  std::string mmproj_, gguf_path_;
+  std::string find_mmproj_gguf() const {
+    if (mmproj_ == "none") return "";
+    if (!mmproj_.empty()) return mmproj_;
+    const std::string d = is_dir(gguf_path_) ? gguf_path_ : dirname_of(gguf_path_);
+    for (const std::string& dir : {d, dirname_of(d)}) {  // next to the model, or one up (a repo's Mix-*/ subfolder)
+      std::vector<std::string> v;
+      if (DIR* dd = ::opendir(dir.c_str())) {
+        while (dirent* e = ::readdir(dd)) {
+          std::string n = e->d_name, l = n;
+          for (char& ch : l) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+          if (l.rfind("mmproj", 0) == 0 && l.size() > 5 && l.compare(l.size() - 5, 5, ".gguf") == 0) v.push_back(n);
+        }
+        ::closedir(dd);
+      }
+      std::sort(v.begin(), v.end(), [](const std::string& a, const std::string& b) {  // BF16 first, then F16, F32
+        auto rank = [](const std::string& x) {
+          return x.find("BF16") != std::string::npos ? 0 : x.find("F16") != std::string::npos ? 1 : x.find("F32") != std::string::npos ? 2 : 3;
+        };
+        return rank(a) != rank(b) ? rank(a) < rank(b) : a < b;
+      });
+      if (!v.empty()) return dir + "/" + v[0];
+    }
+    return "";
+  }
+  // The id of a token in the GGUF's vocabulary (tokenizer.ggml.tokens, read from the first part's header), -1: none.
+  static int32_t gguf_token_id(const std::string& path, const std::string& want) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return -1;
+    std::vector<char> buf(size_t(1) << 20);
+    std::setvbuf(f, buf.data(), _IOFBF, buf.size());
+    bool ok = true;
+    auto rd = [&](void* p, size_t n) { ok = ok && std::fread(p, 1, n, f) == n; };
+    auto u32 = [&]() { uint32_t v = 0; rd(&v, 4); return v; };
+    auto u64 = [&]() { uint64_t v = 0; rd(&v, 8); return v; };
+    auto str = [&]() {
+      const uint64_t n = u64();
+      std::string s;
+      if (!ok || n > (uint64_t(1) << 30)) return ok = false, s;
+      s.resize(size_t(n));
+      rd(s.data(), size_t(n));
+      return s;
+    };
+    std::function<void(uint32_t)> skip = [&](uint32_t t) {
+      static const int sz[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+      if (t == 8) (void)str();
+      else if (t == 9) {
+        const uint32_t at = u32();
+        const uint64_t n = u64();
+        for (uint64_t i = 0; ok && i < n; ++i) skip(at);
+      } else if (t < 13) std::fseek(f, sz[t], SEEK_CUR);
+      else ok = false;
+    };
+    int32_t id = -1;
+    char magic[4];
+    rd(magic, 4);
+    if (ok && std::memcmp(magic, "GGUF", 4) == 0) {
+      (void)u32();
+      (void)u64();
+      const uint64_t nkv = u64();
+      for (uint64_t k = 0; ok && k < nkv && id < 0; ++k) {
+        const std::string key = str();
+        const uint32_t t = u32();
+        if (key == "tokenizer.ggml.tokens" && t == 9) {
+          const uint32_t at = u32();
+          const uint64_t n = u64();
+          for (uint64_t i = 0; ok && i < n; ++i) {
+            if (at != 8) {
+              skip(at);
+              continue;
+            }
+            if (str() == want) {
+              id = int32_t(i);
+              break;
+            }
+          }
+        } else {
+          skip(t);
+        }
+      }
+    }
+    std::fclose(f);
+    return id;
+  }
+  void load_vision_gguf() {
+    const std::string mp = find_mmproj_gguf();
+    if (mp.empty()) return;
+    GGUFFile vf(mp, true);
+    const std::string pt = vf.get_string("clip.vision.projector_type", vf.get_string("clip.projector_type", ""));
+    if (pt != "deepseek41v") {
+      std::fprintf(stderr, "deepseek_v41: %s is a %s projector, not deepseek41v: text only\n", mp.c_str(), pt.c_str());
+      return;
+    }
+    c_.v_layers = int(vf.get_int("clip.vision.block_count", 32));
+    c_.v_dim = int(vf.get_int("clip.vision.embedding_length", 1024));
+    c_.v_heads = int(vf.get_int("clip.vision.attention.head_count", 16));
+    c_.v_inter = int(vf.get_int("clip.vision.feed_forward_length", 2816));
+    c_.v_patch = int(vf.get_int("clip.vision.patch_size", 14));
+    c_.v_down = int(vf.get_int("clip.vision.projector.scale_factor", 3));
+    c_.v_min_px = int(vf.get_int("clip.vision.image_min_pixels", c_.v_min_px));
+    c_.v_max_tok = 1024;  // hard-coded for deepseek41v (tools/mtmd), as its rope theta
+    c_.v_theta = 10000;
+    c_.image_token = gguf_token_id(gf_[0]->path(), "<\xef\xbd\x9c" "deepseek_image" "\xef\xbd\x9c>");
+    if (c_.image_token < 0) {
+      std::fprintf(stderr, "deepseek_v41: no <｜deepseek_image｜> token in the GGUF's vocabulary: text only\n");
+      return;
+    }
+    auto T = [&](const std::string& n) -> const GGUFFile::Tensor& {
+      const GGUFFile::Tensor* t = vf.find(n);
+      if (!t) t = vf.find(n + ".weight");
+      if (!t) fail("deepseek_v41: " + mp + ": tensor " + n + " missing");
+      return *t;
+    };
+    auto floats = [&](const GGUFFile::Tensor& t, size_t n) {  // F32 / F16 / BF16 values
+      std::vector<float> f(n);
+      const uint8_t* d = vf.data(t);
+      size_t have = t.type == GGML_F32 ? t.nbytes / 4 : t.nbytes / 2;
+      if ((t.type != GGML_F32 && t.type != GGML_F16 && t.type != GGML_BF16) || have != n)
+        fail("deepseek_v41: " + mp + ": " + t.name + " is not " + std::to_string(n) + " F32 / F16 / BF16 values");
+      for (size_t i = 0; i < n; ++i)
+        f[i] = t.type == GGML_F32 ? reinterpret_cast<const float*>(d)[i]
+               : t.type == GGML_BF16 ? bf16_to_f32(reinterpret_cast<const uint16_t*>(d)[i])
+                                    : h2f(d + 2 * i);
+      return f;
+    };
+    auto vec = [&](const std::string& n, size_t cnt) {
+      const std::vector<float> f = floats(T(n), cnt);
+      return rt_.arena->copy(f.data(), cnt * 4);
+    };
+    auto bf = [&](const std::vector<std::string>& ns, size_t rows, size_t cols, size_t pad_cols) {  // rows stacked
+      std::vector<uint16_t> w(rows * pad_cols, 0);
+      size_t r0 = 0;
+      for (const std::string& n : ns) {
+        const GGUFFile::Tensor& t = T(n);
+        const size_t r = (t.type == GGML_F32 ? t.nbytes / 4 : t.nbytes / 2) / cols;
+        const std::vector<float> f = floats(t, r * cols);
+        for (size_t i = 0; i < r && r0 + i < rows; ++i)
+          for (size_t j = 0; j < cols; ++j) {
+            uint32_t u;
+            std::memcpy(&u, &f[i * cols + j], 4);
+            w[(r0 + i) * pad_cols + j] = uint16_t((u + 0x7FFF + ((u >> 16) & 1)) >> 16);  // exact for bf16 values
+          }
+        r0 += r;
+      }
+      if (r0 != rows) fail("deepseek_v41: " + mp + ": " + ns[0] + " has " + std::to_string(r0) + " rows, expected " + std::to_string(rows));
+      return rt_.arena->copy(w.data(), w.size() * 2);
+    };
+    const int VD = c_.v_dim, P = c_.v_patch, K = 3 * P * P, D = c_.D, VI = c_.v_inter;
+    vis_.kpad = (K + 31) / 32 * 32;
+    vis_.pe_w = bf({"v.patch_embd.weight"}, size_t(VD), size_t(K), size_t(vis_.kpad));
+    vis_.pe_b = vec("v.patch_embd.bias", size_t(VD));
+    for (int b = 0; b < c_.v_layers; ++b) {
+      const std::string p = "v.blk." + std::to_string(b) + ".";
+      VBlk B;
+      B.n1 = vec(p + "ln1.weight", size_t(VD));
+      B.n2 = vec(p + "ln2.weight", size_t(VD));
+      B.qkv_w = bf({p + "attn_qkv.weight"}, size_t(3 * VD), size_t(VD), size_t(VD));
+      B.qkv_b = vec(p + "attn_qkv.bias", size_t(3 * VD));
+      B.wo_w = bf({p + "attn_out.weight"}, size_t(VD), size_t(VD), size_t(VD));
+      B.wo_b = vec(p + "attn_out.bias", size_t(VD));
+      B.w1 = bf({p + "ffn_gate.weight", p + "ffn_up.weight"}, size_t(2 * VI), size_t(VD), size_t(VD));  // the fused w1: gate | up
+      B.w2 = bf({p + "ffn_down.weight"}, size_t(VD), size_t(VI), size_t(VI));
+      vis_.blocks.push_back(B);
+    }
+    vis_.norm = vec("v.post_ln.weight", size_t(VD));
+    const int r2 = c_.v_down * c_.v_down;
+    vis_.al_w1 = bf({"mm.1.weight"}, size_t(D), size_t(VD * r2), size_t(VD * r2));
+    vis_.al_b1 = vec("mm.1.bias", size_t(D));
+    vis_.al_w2 = bf({"mm.2.weight"}, size_t(D), size_t(D), size_t(D));
+    vis_.al_b2 = vec("mm.2.bias", size_t(D));
+    vis_.img_start = vec("v.token_embd.img_start", size_t(D));
+    vis_.img_end = vec("v.token_embd.img_end", size_t(D));
+    vis_.img_nl = vec("v.image_newline", size_t(D));
+    {
+      const int rd = VD / c_.v_heads / 2;
+      std::vector<float> f(size_t(rd / 2));
+      for (int i = 0; i < rd / 2; ++i) f[size_t(i)] = 1.0f / std::pow(float(c_.v_theta), float(2 * i) / float(rd));
+      vis_.inv_freq = rt_.arena->copy(f.data(), f.size() * 4);
+    }
+    if (VD % 64 || c_.D % 64 || (2 * VI) % 64 || VI % 32 || VD / c_.v_heads != 64)
+      fail("deepseek_v41: unsupported vision geometry in " + mp);
+    vision_ = true;
+    std::fprintf(stderr, "deepseek_v41: vision tower from %s (image token %d)\n", mp.c_str(), c_.image_token);
+  }
   // Bytes of one of layer l's experts in the cache.
   size_t expert_bytes(int l) const {
     const LayerW& w = l < c_.L ? L_[size_t(l)] : M_[size_t(l - c_.L)];
