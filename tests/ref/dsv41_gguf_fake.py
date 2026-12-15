@@ -12,7 +12,8 @@ different types in layer 4), attention and shared experts in Q5_K and Q8_0 (shar
 layer 1), compressor, indexer keys and weights bf16, routers, hyper-connections, sinks, norms and the Engram gate F32,
 the Engram table one per_layer_token_embd in IQ4_NL, token_embd Q6_K, output Q8_0. Every block is random bytes with
 its scale fields set so that weights stay O(1 / sqrt(K)): any bytes are valid blocks, so the decoders are exercised
-on every code. --split writes the tensors in 3 parts (X-0000n-of-00003.gguf), the Engram table alone in the second.
+on every code. --split writes the tensors in 3 parts (X-0000n-of-00003.gguf), the Engram table and layer 4's down experts in the
+second (layer 4's gate and up in the third).
 --tokenizer DIR (a DeepSeek-V4.1 snapshot's tokenizer.json) writes its vocabulary the way llama.cpp's converter does
 (gpt2 BPE, pre deepseek-v3) and sizes the model for it; --template FILE adds a chat template: a model `espetero serve`
 loads end to end (its replies are noise).
@@ -291,7 +292,8 @@ def main():
         gt, ut, dt = EXPERT_TYPES[l]
         w.put(p + "ffn_gate_exps.weight", np.stack([blocks(gt, IE, D, 2 / np.sqrt(D)) for _ in range(E)]), raw=gt, part=part)
         w.put(p + "ffn_up_exps.weight", np.stack([blocks(ut, IE, D, 2 / np.sqrt(D)) for _ in range(E)]), raw=ut, part=part)
-        w.put(p + "ffn_down_exps.weight", np.stack([blocks(dt, D, IE, 2 / np.sqrt(IE)) for _ in range(E)]), raw=dt, part=part)
+        dpart = 1 if a.split and l == 4 else part  # a layer whose expert tensors lie in two parts
+        w.put(p + "ffn_down_exps.weight", np.stack([blocks(dt, D, IE, 2 / np.sqrt(IE)) for _ in range(E)]), raw=dt, part=dpart)
         if l in KV_SRC:
             mat(w, p + "attn_compressor_kv.weight", HD, D, Q.BF16, part)
             if RATIOS[l] > 1:

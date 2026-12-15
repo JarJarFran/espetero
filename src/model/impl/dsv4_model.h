@@ -1412,21 +1412,22 @@ class Dsv4Model final : public NativeModel {
   // The reads of expert e of layer lw into a slot at dst: (file offset, bytes, offset in the slot).
   struct XPiece {
     uint64_t off, n, dst;
+    int fd;  // the piece's file (a split GGUF may put a layer's three expert tensors in different parts)
   };
   int expert_pieces(const LayerW& lw, int e, XPiece* out, int& fd) const {
     if (gguf_) {
-      fd = ck_.fds_nc[size_t(lw.gx[0].file)] >= 0 ? ck_.fds_nc[size_t(lw.gx[0].file)] : ck_.fds[size_t(lw.gx[0].file)];
       for (int k = 0; k < 3; ++k) {
         const GXMat& x = lw.gx[k];
-        if (x.file != lw.gx[0].file) fail("deepseek_v41: GGUF experts of one layer split across files");
-        out[k] = XPiece{x.off + uint64_t(e) * x.bytes, x.bytes, x.woff};
+        const int f = ck_.fds_nc[size_t(x.file)] >= 0 ? ck_.fds_nc[size_t(x.file)] : ck_.fds[size_t(x.file)];
+        out[k] = XPiece{x.off + uint64_t(e) * x.bytes, x.bytes, x.woff, f};
       }
+      fd = out[0].fd;
       return 3;
     }
     const XLoc& loc = lw.x[size_t(e)];
     fd = ck_.fds_nc[size_t(loc.file)] >= 0 ? ck_.fds_nc[size_t(loc.file)] : ck_.fds[size_t(loc.file)];
-    out[0] = XPiece{loc.w, xc_.wbytes, 0};
-    out[1] = XPiece{loc.s, xc_.sbytes, xc_.wbytes};
+    out[0] = XPiece{loc.w, xc_.wbytes, 0, fd};
+    out[1] = XPiece{loc.s, xc_.sbytes, xc_.wbytes, fd};
     return 2;
   }
 
@@ -2775,7 +2776,7 @@ class Dsv4Model final : public NativeModel {
       int fd = -1;
       const int np = expert_pieces(lw, e, pc, fd);
       for (int k = 0; k < np; ++k) {
-        for (size_t o = 0; o < pc[k].n; o += piece) jobs.push_back({fd, dst + pc[k].dst + o, std::min<size_t>(piece, pc[k].n - o), pc[k].off + o});
+        for (size_t o = 0; o < pc[k].n; o += piece) jobs.push_back({pc[k].fd, dst + pc[k].dst + o, std::min<size_t>(piece, pc[k].n - o), pc[k].off + o});
         bytes += double(pc[k].n);
       }
     }
@@ -2864,7 +2865,7 @@ class Dsv4Model final : public NativeModel {
       for (size_t i = 0; i < b.size(); ++i)
         for (int k = 0; k < b[i].np; ++k) {
           const XPiece& q = b[i].pc[k];
-          for (size_t o = 0; o < q.n; o += piece) rd.push_back({i, b[i].fd, b[i].dst + q.dst + o, std::min<size_t>(piece, q.n - o), q.off + o});
+          for (size_t o = 0; o < q.n; o += piece) rd.push_back({i, q.fd, b[i].dst + q.dst + o, std::min<size_t>(piece, q.n - o), q.off + o});
           bytes += q.n;
         }
       std::vector<std::atomic<char>> ok(b.size());
@@ -2965,7 +2966,7 @@ class Dsv4Model final : public NativeModel {
       expert_pieces(lw, e, pcs.q, fd0);  // unused pieces stay empty
       const size_t piece = size_t(1) << 20;
       for (int k = 0; k < 3; ++k) pcs.nq[k] = (pcs.q[k].n + piece - 1) / piece, pcs.tot += pcs.nq[k];
-      const int fd = fd0;
+      (void)fd0;
       uint8_t* dst = x.host_ptr(sl);
       std::atomic<int>* flag = &x.loading[size_t(sl)];
       std::atomic<int>* inflight = &pf_inflight_;
@@ -2975,7 +2976,7 @@ class Dsv4Model final : public NativeModel {
           int k = 0;
           while (i >= pcs.nq[k]) i -= pcs.nq[k], ++k;
           const size_t o = i * piece;
-          if (!pread_all(fd, dst + pcs.q[k].dst + o, std::min<size_t>(piece, pcs.q[k].n - o), size_t(pcs.q[k].off + o)))
+          if (!pread_all(pcs.q[k].fd, dst + pcs.q[k].dst + o, std::min<size_t>(piece, pcs.q[k].n - o), size_t(pcs.q[k].off + o)))
             ok->store(false);
         });
         flag->store(ok->load() ? 0 : 2);
