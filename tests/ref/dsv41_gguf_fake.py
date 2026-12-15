@@ -13,6 +13,9 @@ layer 1), compressor, indexer keys and weights bf16, routers, hyper-connections,
 the Engram table one per_layer_token_embd in IQ4_NL, token_embd Q6_K, output Q8_0. Every block is random bytes with
 its scale fields set so that weights stay O(1 / sqrt(K)): any bytes are valid blocks, so the decoders are exercised
 on every code. --split writes the tensors in 3 parts (X-0000n-of-00003.gguf), the Engram table alone in the second.
+--tokenizer DIR (a DeepSeek-V4.1 snapshot's tokenizer.json) writes its vocabulary the way llama.cpp's converter does
+(gpt2 BPE, pre deepseek-v3) and sizes the model for it; --template FILE adds a chat template: a model `espetero serve`
+loads end to end (its replies are noise).
 """
 import argparse
 import os
@@ -112,10 +115,45 @@ def primes_from(start, count, seen):
     return out
 
 
+def add_vocab(g, tok_dir, template):
+    """tokenizer.json -> tokenizer.ggml.* as llama.cpp's _set_vocab_gpt2 writes them; returns the vocabulary size."""
+    import json
+    t = json.load(open(os.path.join(tok_dir, "tokenizer.json"), encoding="utf-8"))
+    vocab = dict(t["model"]["vocab"])
+    added = {a["id"]: a for a in t.get("added_tokens", [])}
+    for i, a in added.items():
+        vocab[a["content"]] = i
+    n = max(vocab.values()) + 1
+    cfg = os.path.join(tok_dir, "config.json")
+    if os.path.exists(cfg):
+        n = max(n, json.load(open(cfg)).get("vocab_size", n))
+    rev = {i: s for s, i in vocab.items()}
+    toks, types = [], []
+    for i in range(n):
+        if i not in rev:
+            toks.append(f"[PAD{i}]"), types.append(gguf.TokenType.UNUSED)
+        elif i in added:
+            toks.append(rev[i]), types.append(gguf.TokenType.CONTROL if added[i].get("special") else gguf.TokenType.USER_DEFINED)
+        else:
+            toks.append(rev[i]), types.append(gguf.TokenType.NORMAL)
+    merges = [m if isinstance(m, str) else " ".join(m) for m in t["model"]["merges"]]
+    g.add_tokenizer_model("gpt2")
+    g.add_tokenizer_pre("deepseek-v3")
+    g.add_token_list(toks)
+    g.add_token_types(types)
+    g.add_token_merges(merges)
+    if template:
+        g.add_chat_template(open(template, encoding="utf-8").read())
+    return n
+
+
 def main():
+    global V
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--split", action="store_true")
+    ap.add_argument("--tokenizer", default="")
+    ap.add_argument("--template", default="")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     nparts = 3 if a.split else 1
@@ -130,6 +168,8 @@ def main():
             w.writers[i].add_uint16("split.no", i)
             w.writers[i].add_uint16("split.count", nparts)
     A = ARCH + "."
+    if a.tokenizer:
+        V = add_vocab(g, a.tokenizer, a.template)
     g.add_uint32(A + "block_count", L)
     g.add_uint32(A + "context_length", 65536)
     g.add_uint32(A + "embedding_length", D)
@@ -195,6 +235,9 @@ def main():
     g.add_key_value(A + "engram.token_map", token_map, VT.ARRAY, VT.UINT32)
     g.add_uint32("tokenizer.ggml.bos_token_id", 0)
     g.add_uint32("tokenizer.ggml.eos_token_id", 1)
+    if a.tokenizer:
+        g.add_uint32("tokenizer.ggml.padding_token_id", 2)
+        g.add_bool("tokenizer.ggml.add_bos_token", True)
     g.add_uint32("general.file_type", 38)  # MOSTLY_MXFP4_MOE (only informative)
 
     # tensors
