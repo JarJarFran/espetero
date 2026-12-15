@@ -333,6 +333,40 @@ static inline void gguf_piece(device const uchar* row, int c, thread float* w) {
     for (int j = 0; j < 32; ++j) w[j] = d * float(as_type<char>(x[2 + j]));
     return;
   }
+  if (T == 20) {  // IQ4_NL: d qs[16], byte j: value j (low nibble) and j + 16 (high)
+    device const uchar* x = row + ulong(c) * 18;
+    const float d = gguf_h(x);
+    for (int j = 0; j < 16; ++j) {
+      w[j] = d * float(gguf_iq4nl[x[2 + j] & 0xF]);
+      w[j + 16] = d * float(gguf_iq4nl[x[2 + j] >> 4]);
+    }
+    return;
+  }
+  if (T == 39) {  // MXFP4: e8m0 e, qs[16], byte j: value j (low nibble) and j + 16 (high); kvalues are 2 x e2m1, so
+                  // the scale is 2^(e - 128) (ggml_e8m0_to_fp32_half)
+    device const uchar* x = row + ulong(c) * 17;
+    const float d = x[0] < 2 ? as_type<float>(0x00200000u << x[0]) : as_type<float>(uint(x[0] - 1) << 23);
+    for (int j = 0; j < 16; ++j) {
+      w[j] = d * float(gguf_kv_mxfp4[x[1 + j] & 0xF]);
+      w[j + 16] = d * float(gguf_kv_mxfp4[x[1 + j] >> 4]);
+    }
+    return;
+  }
+  if (T == 30) {  // BF16
+    device const ushort* x = (device const ushort*)(row) + ulong(c) * 32;
+    for (int j = 0; j < 32; ++j) w[j] = as_type<float>(uint(x[j]) << 16);
+    return;
+  }
+  if (T == 1) {  // F16
+    device const half* x = (device const half*)(row) + ulong(c) * 32;
+    for (int j = 0; j < 32; ++j) w[j] = float(x[j]);
+    return;
+  }
+  if (T == 0) {  // F32
+    device const float* x = (device const float*)(row) + ulong(c) * 32;
+    for (int j = 0; j < 32; ++j) w[j] = x[j];
+    return;
+  }
   const int b = c / 8, s = c % 8;  // super-block, piece within it
   if (T == 10) {  // Q2_K: scales[16] qs[64] d dmin
     device const uchar* x = row + ulong(b) * 84;
@@ -451,6 +485,10 @@ static inline void gguf_piece(device const uchar* row, int c, thread float* w) {
 template <int T>
 static inline ulong gguf_row_bytes(int K) {
   return T == 8 ? ulong(K / 32) * 34
+         : T == 20 ? ulong(K / 32) * 18
+         : T == 39 ? ulong(K / 32) * 17
+         : T == 30 || T == 1 ? ulong(K) * 2
+         : T == 0 ? ulong(K) * 4
          : ulong(K / 256) * (T == 10 ? 84 : T == 11 ? 110 : T == 12 ? 144 : T == 13 ? 176 : T == 14 ? 210 : T == 23 ? 136 : T == 22 ? 82
                              : T == 17 ? 74 : T == 18 ? 98 : 110);
 }
@@ -506,6 +544,11 @@ GGUF_GEMV("gguf_gemv_iq2_s", 22)
 GGUF_GEMV("gguf_gemv_iq4_xs", 23)
 GGUF_GEMV("gguf_gemv_iq2_xs", 17)
 GGUF_GEMV("gguf_gemv_iq3_xxs", 18)
+GGUF_GEMV("gguf_gemv_iq4_nl", 20)
+GGUF_GEMV("gguf_gemv_mxfp4", 39)
+GGUF_GEMV("gguf_gemv_bf16", 30)
+GGUF_GEMV("gguf_gemv_f16", 1)
+GGUF_GEMV("gguf_gemv_f32", 0)
 
 // Token embeddings from a GGUF matrix (token_embd, quantized rows of D): H[m][s][:] = E[ids[m]] for the 4 streams.
 // Grid (D / 32 pieces, rows).
@@ -527,6 +570,15 @@ GGUF_EMBED("gguf_embed_q8_0", 8)
 GGUF_EMBED("gguf_embed_q4_k", 12)
 GGUF_EMBED("gguf_embed_q5_k", 13)
 GGUF_EMBED("gguf_embed_q6_k", 14)
+GGUF_EMBED("gguf_embed_iq4_nl", 20)
+GGUF_EMBED("gguf_embed_mxfp4", 39)
+GGUF_EMBED("gguf_embed_bf16", 30)
+GGUF_EMBED("gguf_embed_f16", 1)
+GGUF_EMBED("gguf_embed_f32", 0)
+GGUF_EMBED("gguf_embed_iq3_s", 21)
+GGUF_EMBED("gguf_embed_iq2_s", 22)
+GGUF_EMBED("gguf_embed_iq3_xxs", 18)
+GGUF_EMBED("gguf_embed_iq4_xs", 23)
 
 // Rows of n floats from src (row stride ss) to dst (row stride ds), and dst += src (the MTP layer's plain residuals).
 kernel void glm5_copy_rows(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],

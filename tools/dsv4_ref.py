@@ -12,6 +12,12 @@ fp4_act_quant) is reproduced, its bf16 storage of activations is not.
 
 Writes DIR/h<l>.f32 (the residual streams after layer l, [T, 4, D]) and, with
 all layers, DIR/logits.f32 (last position). Needs numpy only.
+
+MODEL may also be a llama.cpp deepseek41 GGUF (a .gguf file, any part of a split
+one, or its directory): every tensor is dequantized with gguf-py (GGUF_PY=dir
+holding its `gguf` package, llama.cpp b13263's gguf-py), the Engram constants come
+from its metadata, and the activation roundings are off (llama.cpp does not
+emulate them; --quant puts them back).
 """
 import argparse
 import json
@@ -23,6 +29,122 @@ import sys
 import numpy as np
 
 # ---------------------------------------------------------------- checkpoint
+class GgufCkpt:
+    """A deepseek41 GGUF under the safetensors names: get() dequantizes (gguf-py), kind() is "GGUF"."""
+    gguf = True
+
+    ROOT = {"embed.weight": "token_embd.weight", "norm.weight": "output_norm.weight", "head.weight": "output.weight"}
+    LAYER = {
+        "attn_norm.weight": "attn_norm.weight", "ffn_norm.weight": "ffn_norm.weight",
+        "hc_attn_fn": "hc_attn_fn.weight", "hc_attn_base": "hc_attn_base.weight", "hc_attn_scale": "hc_attn_scale.weight",
+        "hc_ffn_fn": "hc_ffn_fn.weight", "hc_ffn_base": "hc_ffn_base.weight", "hc_ffn_scale": "hc_ffn_scale.weight",
+        "attn.q_norm.weight": "attn_q_a_norm.weight", "attn.kv_norm.weight": "attn_kv_a_norm.weight",
+        "attn.attn_sink": "attn_sinks.weight", "attn.wq_a.weight": "attn_q_a.weight", "attn.wq_b.weight": "attn_q_b.weight",
+        "attn.wkv.weight": "attn_kv.weight", "attn.wo_a.weight": "attn_output_a.weight", "attn.wo_b.weight": "attn_output_b.weight",
+        "attn.compressor.wkv.weight": "attn_compressor_kv.weight", "attn.compressor.wgate.weight": "attn_compressor_gate.weight",
+        "attn.compressor.norm.weight": "attn_compressor_norm.weight", "attn.indexer.wk.weight": "indexer.attn_k.weight",
+        "attn.indexer.k_norm.weight": "indexer.k_norm.weight", "attn.indexer.wq_b.weight": "indexer.attn_q_b.weight",
+        "attn.indexer.weights_proj.weight": "indexer.proj.weight", "ffn.gate.weight": "ffn_gate_inp.weight",
+        "ffn.gate.bias": "exp_probs_b.bias", "ffn.shared_experts.w1.weight": "ffn_gate_shexp.weight",
+        "ffn.shared_experts.w2.weight": "ffn_down_shexp.weight", "ffn.shared_experts.w3.weight": "ffn_up_shexp.weight",
+        "engram.wkv.weight": "engram_kv.weight", "engram.gate": "engram_gate.weight",
+    }
+    EXP = {"w1": "ffn_gate_exps.weight", "w2": "ffn_down_exps.weight", "w3": "ffn_up_exps.weight"}
+
+    def __init__(self, path):
+        if os.environ.get("GGUF_PY"):
+            sys.path.insert(0, os.environ["GGUF_PY"])
+        import gguf
+        import glob
+        import re
+        self.G = gguf
+        if os.path.isdir(path):
+            fs = sorted(f for f in glob.glob(os.path.join(path, "*.gguf")) if not os.path.basename(f).lower().startswith(("mmproj", "mtp")))
+        else:
+            m = re.match(r"(.*)-\d{5}-of-(\d{5})\.gguf$", path)
+            fs = [f"{m.group(1)}-{i:05d}-of-{m.group(2)}.gguf" for i in range(1, int(m.group(2)) + 1)] if m else [path]
+        self.readers = [gguf.GGUFReader(f) for f in fs]
+        self.t = {}
+        for r in self.readers:
+            for t in r.tensors:
+                self.t[t.name] = t
+        self.fields = self.readers[0].fields
+        self.cache = {}
+
+    def meta(self, key, default=None):
+        f = self.fields.get(key)
+        if f is None:
+            return default
+        if f.types and f.types[0] == self.G.GGUFValueType.ARRAY:
+            return [f.parts[i].tolist()[0] for i in f.data]
+        v = f.parts[f.data[0]]
+        return v.tobytes().decode() if f.types[0] == self.G.GGUFValueType.STRING else v.tolist()[0]
+
+    def name(self, hf):
+        if hf in self.ROOT:
+            return self.ROOT[hf], None
+        _, l, rest = hf.split(".", 2)
+        m = rest.split(".")
+        if m[0] == "ffn" and m[1] == "experts":
+            return f"blk.{l}.{self.EXP[m[3]]}", int(m[2])
+        return f"blk.{l}.{self.LAYER[rest]}", None
+
+    def has(self, hf):
+        try:
+            return self.name(hf)[0] in self.t
+        except (KeyError, ValueError, IndexError):
+            return False
+
+    def kind(self, hf):
+        return "GGUF"
+
+    def get(self, hf):
+        if hf in self.cache:
+            return self.cache[hf]
+        n, e = self.name(hf)
+        t = self.t[n]
+        data = t.data if e is None else t.data[e]
+        out = np.asarray(self.G.quants.dequantize(np.asarray(data), t.tensor_type), np.float32)
+        shape = [int(x) for x in reversed(t.shape)]
+        if e is not None:
+            shape = shape[1:]
+        out = out.reshape(shape)
+        if out.ndim == 2 and out.shape[0] == 1 and hf.endswith(("bias", "_sink", "scale", "base")):
+            out = out[0]
+        if e is None and out.size < (1 << 26):
+            self.cache[hf] = out
+        return out
+
+    def engram_rows(self, rows):
+        """Rows of per_layer_token_embd, dequantized: rows [...] -> [..., hd]."""
+        t = self.t["per_layer_token_embd.weight"]
+        r = np.asarray(rows).reshape(-1)
+        raw = np.asarray(t.data[r])
+        return np.asarray(self.G.quants.dequantize(raw, t.tensor_type), np.float32).reshape(*np.shape(rows), -1)
+
+    def config(self):
+        a = "deepseek41."
+        g = lambda k, d=None: self.meta(a + k, d)  # noqa: E731
+        sw = g("swiglu_clamp_exp", [10.0])
+        c = {
+            "hidden_size": g("embedding_length"), "num_hidden_layers": g("block_count"), "rms_norm_eps": g("attention.layer_norm_rms_epsilon"),
+            "num_attention_heads": g("attention.head_count"), "head_dim": g("attention.key_length"), "qk_rope_head_dim": g("rope.dimension_count"),
+            "sliding_window": g("attention.sliding_window"), "compress_ratios": g("attention.compress_ratios"),
+            "kv_source_layer_ids": g("attention.kv_source_layers"), "index_source_layer_ids": g("attention.indexer.source_layers"),
+            "candidate_source_layer_id": g("attention.indexer.candidate_source_layer", -1),
+            "candidate_block_size": g("attention.indexer.candidate_block_size", 0), "candidate_topk_blocks": g("attention.indexer.candidate_top_k_blocks", 0),
+            "engram_layer_ids": g("ple.layers", []), "hc_eps": g("hyper_connection.epsilon"), "hc_sinkhorn_iters": g("hyper_connection.sinkhorn_iterations"),
+            "rope_theta": g("rope.freq_base"), "compress_rope_theta": g("attention.compress_rope_freq_base"),
+            "rope_scaling": {"original_max_position_embeddings": g("rope.scaling.original_context_length"), "factor": g("rope.scaling.factor"),
+                             "beta_fast": g("rope.scaling.yarn_beta_fast", 32), "beta_slow": g("rope.scaling.yarn_beta_slow", 1)},
+            "index_n_heads": g("attention.indexer.head_count"), "index_head_dim": g("attention.indexer.key_length"), "index_topk": g("attention.indexer.top_k"),
+            "o_groups": g("attention.output_group_count"), "o_lora_rank": g("attention.output_lora_rank"),
+            "swiglu_limit": sw[0] if isinstance(sw, list) else sw, "num_experts_per_tok": g("expert_used_count"),
+            "routed_scaling_factor": g("expert_weights_scale"),
+        }
+        return c
+
+
 class Ckpt:
     def __init__(self, d):
         self.d = d
@@ -43,9 +165,17 @@ class Ckpt:
                 a, b = v["data_offsets"]
                 self.loc[k] = (f, 8 + n + a, 8 + n + b, v["dtype"], v["shape"])
 
+    gguf = False
+
     def raw(self, name):
         f, a, b, dt, shape = self.loc[name]
         return self.maps[f][a:b], dt, shape
+
+    def kind(self, name):
+        return self.loc[name][3]
+
+    def has(self, name):
+        return name in self.loc
 
     def get(self, name):
         r, dt, shape = self.raw(name)
@@ -133,8 +263,7 @@ class Lin:
     """A weight as the reference's linear() uses it."""
 
     def __init__(self, ck, prefix, fp32=False):
-        w = ck.loc.get(prefix + ".weight")
-        self.kind = w[3]
+        self.kind = ck.kind(prefix + ".weight")
         self.ck, self.p = ck, prefix
         self.fp32 = fp32
         self._w = None
@@ -154,7 +283,7 @@ class Lin:
                 w = FP4_PAIRS[r.reshape(N, K2)].reshape(N, 2 * K2)
                 s = ck.get(p + ".scale")
                 self._w = (w * np.repeat(s, 32, 1)).astype(np.float32)
-            else:
+            else:  # bf16, fp32, and every GGUF type (dequantized)
                 self._w = ck.get(p + ".weight").astype(np.float32)
         return self._w
 
@@ -201,6 +330,25 @@ def sigmoid(x):
 # ---------------------------------------------------------------- model
 class Ref:
     def __init__(self, d):
+        if d.endswith(".gguf") or (os.path.isdir(d) and not os.path.exists(os.path.join(d, "config.json"))):
+            self.ck = ck = GgufCkpt(d)
+            self.c = c = ck.config()
+            self.D = c["hidden_size"]
+            self.eps = c["rms_norm_eps"]
+            self.ratios = c["compress_ratios"]
+            self.kv_src = c["kv_source_layer_ids"]
+            self.idx_src = c["index_source_layer_ids"]
+            self.cand = c.get("candidate_source_layer_id", -1)
+            a = "deepseek41."
+            self.e_layers = len(c["engram_layer_ids"])
+            self.e_n, self.e_heads = ck.meta(a + "ple.ngram_size"), ck.meta(a + "ple.heads_per_ngram")
+            self.e_map = np.asarray(ck.meta(a + "engram.token_map"), np.int64)
+            self.e_vocab = len(self.e_map)
+            self.e_pad = int(self.e_map[ck.meta(a + "engram.pad_token_id")])
+            self.e_mult = np.asarray(ck.meta(a + "ple.layer_multipliers"), np.uint64).astype(np.int64).reshape(self.e_layers, self.e_n)
+            self.e_primes = np.asarray(ck.meta(a + "ple.head_vocab_sizes"), np.int64).reshape(self.e_layers, -1)
+            self.e_offs = np.asarray(ck.meta(a + "ple.head_offsets"), np.int64).reshape(self.e_layers, -1)  # absolute rows
+            return
         self.ck = ck = Ckpt(d)
         cfg = json.load(open(os.path.join(d, "config.json")))
         self.c = c = cfg.get("text_config", cfg)
@@ -244,18 +392,21 @@ class Ref:
         ck, p = self.ck, f"layers.{l}.engram."
         g = self.c["engram_layer_ids"].index(l)
         rows = self.engram_hashes(ids, g)
-        wraw, _, wshape = ck.raw(p + "embed.weight")
-        sraw, _, sshape = ck.raw(p + "embed.scale")
-        hd = wshape[1]
-        e = np.zeros(rows.shape + (hd,), np.float32)
-        for idx in np.ndindex(rows.shape):
-            r = int(rows[idx])
-            e[idx] = E4M3[np.asarray(wraw[r * hd:(r + 1) * hd])] * np.repeat(E8M0[np.asarray(sraw[r * (hd // 32):(r + 1) * (hd // 32)])], 32)
+        if ck.gguf:
+            e = ck.engram_rows(rows)
+        else:
+            wraw, _, wshape = ck.raw(p + "embed.weight")
+            sraw, _, sshape = ck.raw(p + "embed.scale")
+            hd = wshape[1]
+            e = np.zeros(rows.shape + (hd,), np.float32)
+            for idx in np.ndindex(rows.shape):
+                r = int(rows[idx])
+                e[idx] = E4M3[np.asarray(wraw[r * hd:(r + 1) * hd])] * np.repeat(E8M0[np.asarray(sraw[r * (hd // 32):(r + 1) * (hd // 32)])], 32)
         kv = Lin(ck, p + "wkv")(e.reshape(len(ids), -1))
         D = self.D
         key = kv[:, : 4 * D].reshape(-1, 4, D)
         value = kv[:, 4 * D:]
-        weight = ck.get(p + "q_weight") * ck.get(p + "k_weight")
+        weight = ck.get(p + "gate") if ck.gguf else ck.get(p + "q_weight") * ck.get(p + "k_weight")
         rstd = 1 / np.sqrt((h * h).mean(-1) + self.eps) / np.sqrt((key * key).mean(-1) + self.eps)
         dot = (h * weight * key).sum(-1) * rstd * D ** -0.5
         gate = sigmoid(np.copysign(np.sqrt(np.maximum(np.abs(dot), 1e-6)), dot))
@@ -394,7 +545,7 @@ class Ref:
         k = c["num_experts_per_tok"]
         idx = np.argsort(-(scores + bias), axis=-1, kind="stable")[:, :k]
         if self.force_routes is not None:
-            forced = self.force_routes[l]
+            forced = self.force_routes[l][:T]  # the prefill pass (decode steps follow in the dump)
             b = scores + bias
             for t in range(T):
                 if set(forced[t]) != set(idx[t]):
@@ -470,12 +621,13 @@ def main():
     ap.add_argument("--no-engram", action="store_true")
     ap.add_argument("--force-routes", default="", help="Espetero dump dir: use its routing (p*_route<l>.i32)")
     ap.add_argument("--no-quant", action="store_true", help="no activation rounding (parity without rounding flips)")
+    ap.add_argument("--quant", action="store_true", help="GGUF: round activations as DeepSeek's reference does")
     a = ap.parse_args()
     ids = [int(t) for t in a.tokens.split(",")]
     os.makedirs(a.out, exist_ok=True)
     global NOQUANT
-    NOQUANT = a.no_quant
     r = Ref(a.model)
+    NOQUANT = a.no_quant or (r.ck.gguf and not a.quant)
     r.no_engram = a.no_engram
     r.force_routes = None
     if a.force_routes:

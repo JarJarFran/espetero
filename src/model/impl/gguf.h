@@ -32,7 +32,7 @@ enum GGMLType : int {
   GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7,
   GGML_Q8_0 = 8, GGML_Q2_K = 10, GGML_Q3_K = 11, GGML_Q4_K = 12, GGML_Q5_K = 13, GGML_Q6_K = 14,
   GGML_IQ2_XXS = 16, GGML_IQ2_XS = 17, GGML_IQ3_XXS = 18, GGML_IQ1_S = 19, GGML_IQ4_NL = 20, GGML_IQ3_S = 21,
-  GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_IQ1_M = 29, GGML_BF16 = 30,
+  GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_IQ1_M = 29, GGML_BF16 = 30, GGML_MXFP4 = 39,
   GGML_NF4X = kGgmlNF4X,  // not a ggml type: bitsandbytes NF4 blocks (nf4.h)
 };
 
@@ -68,6 +68,9 @@ const GGMLTypeInfo* ggml_type_info(int t) {
       // NF4: 8-bit codes round(127 level) + 128, scale absmax / 127 (the levels to within 0.5 / 127 of the absmax,
       // as IQ4_NL's 8-bit codes; affine 4-bit cannot hold the uneven levels).
       {GGML_NF4X, {"NF4", 64, 36, 8, 32}},
+      // MXFP4 (e8m0 + 16 bytes of e2m1 pairs per 32): decoded natively only (DeepSeek-V4.1's experts, 86_glm5.metal
+      // gguf_piece); the engine's affine converter refuses it
+      {GGML_MXFP4, {"MXFP4", 32, 17, 8, 32}},
   };
   auto it = table.find(t);
   return it == table.end() ? nullptr : &it->second;
@@ -151,6 +154,7 @@ class GGUFFile {
     if (version_ < 2) fail(path + ": GGUF version " + std::to_string(version_) + " is not supported");
     const uint64_t n_tensors = u64();
     const uint64_t n_kv = u64();
+    bool keep_big = false;  // the array is kept whatever its length (DeepSeek-V4.1's Engram token map)
     std::function<void(Value&, uint32_t, int)> read_value = [&](Value& v, uint32_t t, int depth) {
       switch (t) {
         case 0: need(1); v.i = *(const uint8_t*)p; p += 1; v.kind = Value::Int; break;
@@ -172,7 +176,7 @@ class GGUFFile {
           v.kind = Value::Array;
           v.array_len = n;
           // Large arrays (the tokenizer's vocabulary and merges) are skipped.
-          const bool keep = n <= 4096;
+          const bool keep = n <= 4096 || (keep_big && depth == 0);
           for (uint64_t k = 0; k < n; ++k) {
             Value e;
             read_value(e, at, depth + 1);
@@ -187,6 +191,7 @@ class GGUFFile {
       const std::string key = str();
       const uint32_t t = u32();
       Value v;
+      keep_big = key.size() > 17 && key.compare(key.size() - 17, 17, ".engram.token_map") == 0;
       read_value(v, t, 0);
       kv[key] = std::move(v);
     }

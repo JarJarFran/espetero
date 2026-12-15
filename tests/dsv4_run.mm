@@ -108,9 +108,17 @@ int main(int argc, char** argv) {
     t.out_argmax = &arg;
     t.topk = 5;
     t.temperature = 1.0f;
+    // DS4_RUN_PLOGITS=file: the prefill's last-position logits (fp32), for the reference comparisons
+    const char* plog = std::getenv("DS4_RUN_PLOGITS");
+    if (plog) t.want_logits = true;
     auto t1 = std::chrono::steady_clock::now();
     m->run({t});
     const double pf = ms(t1);
+    if (plog)
+      if (FILE* f = std::fopen(plog, "wb")) {
+        std::fwrite(m->logits(0, 0), 4, size_t(m->info().vocab), f);
+        std::fclose(f);
+      }
     TopK k = m->topk(0, 0);
     // DS4_RUN_HASH=1: a hash of every logit after the prefill and each step (exact comparisons between runs).
     static const bool want_hash = std::getenv("DS4_RUN_HASH") && std::atoi(std::getenv("DS4_RUN_HASH")) != 0;
