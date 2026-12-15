@@ -11,7 +11,7 @@
 set -eu
 NATIVE=$1 GGUF=$2 IMG=$3 OUT=$4
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-[ -x "$ROOT/build/dsv4_run" ] || make -C "$ROOT" -j8 build/dsv4_run >/dev/null
+make -C "$ROOT" -j8 build/dsv4_run >/dev/null  # incremental: the kernels are in the binary
 mkdir -p "$OUT/native" "$OUT/gguf"
 (cd "$OUT/native" && env DS4_RUN_IMAGE="$IMG" ESPETERO_EXPERT_CACHE_GB=2 ESPETERO_DS4_WARM=0 "$ROOT/build/dsv4_run" "$NATIVE" 0 0 2>&1 | grep -E "image|vision|deepseek")
 (cd "$OUT/gguf" && env DS4_RUN_IMAGE="$IMG" ESPETERO_DS4_CACHE_MB=500 ESPETERO_DS4_WARM=0 "$ROOT/build/dsv4_run" "$GGUF" 0 0 2>&1 | grep -E "image|vision|deepseek")

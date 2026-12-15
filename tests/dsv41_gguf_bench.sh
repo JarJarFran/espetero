@@ -4,19 +4,19 @@
 #
 # DeepSeek-V4.1 GGUF kernel timings (docs/deepseek_v41.md §10) on a model of the real sizes and few layers
 # (tests/ref/dsv41_gguf_fake.py --real 4): a prompt of N random tokens prefilled twice (the first warms the expert
-# cache with every expert) then G greedy tokens, for the prefill variants: fp32 tiles (default), half tiles
-# (ESPETERO_DS4_GGUF_HALF=1) and the GEMVs (ESPETERO_DS4_GGUF_GEMV=1). Timings: gputurn -x.
+# cache with every expert) then G greedy tokens, for the prefill variants: half tiles (default), fp32 tiles
+# (ESPETERO_DS4_GGUF_F32TILES=1) and the GEMVs (ESPETERO_DS4_GGUF_GEMV=1). Timings: gputurn -x.
 #
 #   gputurn -x --host studio -- tests/dsv41_gguf_bench.sh MODEL.gguf [N] [G]
 set -u
 MODEL=$1 N=${2:-4500} G=${3:-32}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-[ -x "$ROOT/build/dsv4_run" ] || make -C "$ROOT" -j8 build/dsv4_run >/dev/null
+make -C "$ROOT" -j8 build/dsv4_run >/dev/null  # incremental: the kernels are in the binary
 IDS=$(python3 -I -c 'import random, sys; random.seed(3); print(",".join(str(random.randrange(3, 2048)) for _ in range(int(sys.argv[1]))))' "$N")
-for v in tiles_fp32 tiles_half gemv; do
+for v in tiles_half tiles_fp32 gemv; do
   case $v in
-    tiles_fp32) E=() ;;
-    tiles_half) E=(ESPETERO_DS4_GGUF_HALF=1) ;;
+    tiles_half) E=() ;;
+    tiles_fp32) E=(ESPETERO_DS4_GGUF_F32TILES=1) ;;
     gemv) E=(ESPETERO_DS4_GGUF_GEMV=1) ;;
   esac
   echo "== $v"

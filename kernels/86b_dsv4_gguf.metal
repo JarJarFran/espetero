@@ -109,8 +109,9 @@ GGUF_EROWS("gguf_engram_rows_mxfp4", 39)
 // ---------------------------------------------------------------------------
 // Prefill GEMMs over GGUF blocks (many rows): ds4_gemm_f8's 64 x 64 tiles, fp32 accumulation, operands fp32 (the
 // weights as decoded, exact: the GEMVs' results to the summation order) or, the "h" kernels, half (llama.cpp's
-// mul_mm numerics; ESPETERO_DS4_GGUF_HALF=1). Per K step of 32 each of 64 threads decodes one weight row's piece
+// mul_mm numerics). Per K step of 32 each of 64 threads decodes one weight row's piece
 // (gguf_piece), the other 64 load the activations; the output tile reuses the operands' threadgroup memory.
+// The half ones are the default (fp32 simdgroup products ran at a sixth of their speed on the M4 Max).
 // Dense: Y[m][n] (=|+=) sum_k W[n][k] X[m][xoff + k], grid (N / 64, ceil(M / 64)), 128 threads.
 template <typename TT>
 static inline void gguf_mma(threadgroup TT* As, threadgroup TT* Bs, thread simdgroup_float8x8* acc, int sm, int sn,
