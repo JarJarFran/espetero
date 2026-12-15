@@ -887,7 +887,7 @@ class Dsv4Model final : public NativeModel {
     static std::mutex mu;
     static std::map<std::string, std::string> names;
     std::lock_guard<std::mutex> lk(mu);
-    const std::string k = std::string(prefix) + gg_suffix(t);
+    const std::string k = t < 0 ? std::string(prefix) : std::string(prefix) + gg_suffix(t);  // t < 0: prefix is the name
     auto it = names.find(k);
     if (it == names.end()) it = names.emplace(k, k).first;
     return it->second.c_str();
@@ -2058,6 +2058,19 @@ class Dsv4Model final : public NativeModel {
             id<MTLBuffer> xrow = nil, size_t xro = 0, id<MTLBuffer> yrow = nil, size_t yro = 0, id<MTLBuffer> ysc = nil,
             size_t yso = 0) {
     if (M <= 0 || N <= 0) return;
+    static const bool gg_tiles = !env_on("ESPETERO_DS4_GGUF_GEMV");  // development: GGUF prefill through the GEMVs
+    if (fmt >= kGG && fmt != kGG + GGML_F32 && gg_tiles && M > gemm_min_ && !xrow && N % 64 == 0 && K % 32 == 0) {
+      struct {  // GGUF blocks, many rows: 64 x 64 half tiles (gguf_gemm, 86b_dsv4_gguf.metal)
+        int M, N, K, xs, ys, grp, gstr, accum;
+      } p{M, N, K, xs, ys, grp, gstr, accum ? 1 : 0};
+      E.pipe(gg_kernel("gguf_gemm_", fmt - kGG));
+      E.set(0, W);
+      E.set(2, X, xoff);
+      E.set(3, Y, yoff);
+      E.bytes(4, p);
+      E.groups(size_t(N / 64), size_t((M + 63) / 64), 1, 128);
+      return;
+    }
     if (fmt == 0 && M > gemm_min_ && !xrow && N % 64 == 0 && K % 32 == 0) {  // many rows: simdgroup GEMM
       struct {
         int M, N, K, xs, ys, grp, gstr, accum;
@@ -4204,8 +4217,26 @@ class Dsv4Model final : public NativeModel {
       uint64_t woff;
       int yoff, mode, nrow_tg, pad;
     } gp{};
+    static const bool gg_tiles = !env_on("ESPETERO_DS4_GGUF_GEMV");
     auto ggemv = [&](const GXMat& m, id<MTLBuffer> X, int xs, id<MTLBuffer> Y, int ys, int yoff, int mode) {
       gp = {m.N, m.K, xs, ys, m.woff, yoff, mode, 8, 0};
+      if (tiled && gg_tiles && m.N % 64 == 0) {  // many rows: tiles of 64, 32 or 16 rows of a group
+        static const char* sfx[3] = {"_64", "_32", "_16"};
+        for (int q = 0; q < 3; ++q) {
+          if (!nt[q]) continue;
+          const std::string nm = std::string("gguf_xgemm_") + gg_suffix(m.t) + sfx[q];
+          E.pipe(gg_kernel(nm.c_str(), -1));
+          for (int b = 0; b < 3; ++b) E.set(b, xc_.bufs[size_t(std::min<int>(b, int(xc_.bufs.size()) - 1))]);
+          E.set(3, XGRP_, go);
+          E.set(4, X);
+          E.set(5, Y);
+          E.set(6, xrow_, ao * 4);
+          E.bytes(7, gp);
+          E.set(8, XTILE_, to + size_t(2 * q * (tile_cap_ / 3)) * 4);
+          E.groups(size_t(m.N / 64), size_t(nt[q]), 1, 128);
+        }
+        return;
+      }
       E.pipe(gg_kernel("gguf_xgemv_", m.t));
       for (int b = 0; b < 3; ++b) E.set(b, xc_.bufs[size_t(std::min<int>(b, int(xc_.bufs.size()) - 1))]);
       E.set(3, XGRP_, go);
