@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import re
 import struct
 import sys
 
@@ -287,8 +288,12 @@ class Lin:
                 self._w = ck.get(p + ".weight").astype(np.float32)
         return self._w
 
+    # the matmuls whose weights DeepSeek's checkpoint stores in FP8 / FP4: their inputs are rounded to fp8 (act_quant)
+    # whatever the GGUF stores them as (--quant)
+    FP8_IN = re.compile(r"(attn\.(wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)|engram\.wkv|ffn\.(experts\.\d+|shared_experts)\.w[123])$")
+
     def __call__(self, x):
-        if self.kind in ("F8_E4M3", "I8"):
+        if self.kind in ("F8_E4M3", "I8") or (self.kind == "GGUF" and Lin.FP8_IN.search(self.p)):
             x = act_quant(x)
         return (x.astype(np.float32) @ self.dense().T).astype(np.float32)
 
