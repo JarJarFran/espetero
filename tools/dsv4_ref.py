@@ -603,6 +603,9 @@ class Ref:
             h.astype(np.float32).tofile(os.path.join(out, f"h{l}.f32"))
             np.asarray(routes[l], np.int32).tofile(os.path.join(out, f"route{l}.i32"))
             print(f"layer {l}: |h| {np.abs(h).mean():.4f}", flush=True)
+            if ck.gguf:  # a real model's dequantized layers do not fit in memory together
+                for k in [k for k in ck.cache if k.startswith(p)]:
+                    del ck.cache[k]
         if layers == self.c["num_hidden_layers"]:
             x = (pre_mix[-1:, :, None] * h[-1:]).sum(1)
             x = rmsnorm(x, ck.get("norm.weight"), self.eps)
