@@ -943,8 +943,8 @@ fp32 emulation of the same files (`tools/qwen4_rival.py` on branch tools/qwen4-r
 
 | File | Emulation | Espetero, exact (`ESPETERO_GGUF_DENSE=1`) | Δ | Espetero, default | top-1 |
 |:--|--:|--:|--:|--:|--:|
-| unsloth UD-Q4_K_XL | 0.026199 | 0.026211 | +0.05 % | Q4DEF | 0.9459 |
-| unsloth UD-Q6_K | 0.015814 | 0.015835 | +0.13 % | Q6DEF | 0.9587 |
+| unsloth UD-Q4_K_XL | 0.026199 | 0.026211 | +0.05 % | 0.026141 (−0.22 %) | 0.9459 |
+| unsloth UD-Q6_K | 0.015814 | 0.015835 | +0.13 % | 0.015690 (−0.78 %) | 0.9587 |
 
 (The default differs from the exact load only in the n-gram mix's BF16 key and value matrices, here 8-bit.)
 
@@ -964,9 +964,9 @@ a tool call and an image (the mmproj-BF16 tower: "a red circle and a blue square
 |:--|--:|--:|--:|--:|--:|--:|--:|--:|
 | MLX q8 (§11.8) | 1,917 | 21.0 s | 86 | 77 | 207 / 292 / 602 | 111.9 | 0.436 | 51.3 GB |
 | Huihui UD-Q8_K_XL | 1,893 | 21.2-22.8 s | 80-82 | 74.5 | 205 / 272 / 571 | 119.3 | 0.538 | 53.5 GB |
-| unsloth UD-Q4_K_XL | Q4SPEED |
 
-"Peak" is the job's memory footprint (bench_native; the served run's is 46 GB). Before the 8-bit copies the
+"Peak" is the job's memory footprint (bench_native; the served run's is 46 GB). UD-Q4_K_XL was not timed
+(its exclusive run waited behind a 2-hour job); its KLD run prefilled at ~1,790 tokens/s per 4K window. Before the 8-bit copies the
 same Huihui file decoded at 44 tokens/s (22.1 ms per step, 845 dispatches; now 11.8 ms, 695, as MLX q8); the MTP
 draft took 4.6 ms before the coarse draft heads, 2.2 ms after. Loading takes 29-40 s from the SSD.
 
