@@ -849,7 +849,9 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
 // A Qwen4-Exp GGUF: the trunk as load_q4 builds it, with every routed expert
 // resident in the file's own widths (Q4_K gate/up, Q5_1 or Q8_0 down in
 // unsloth's UD-Q4_K_XL: ~80 GB, converted exactly) instead of streamed.
-inline void load_q4_gguf(Model& m, const GGUFSource& src) {
+// draft_head: an MTP head will draft; its 4-bit and 2-bit coarse LM heads are built as load_q4 builds them
+// (without them a 3-token draft read the whole LM head: 4.6 ms instead of 2.2 on the M4 Max).
+inline void load_q4_gguf(Model& m, const GGUFSource& src, bool draft_head) {
   Config& c = m.cfg;
   c.validate();
   const std::string pre = "language_model.model.";
@@ -858,8 +860,16 @@ inline void load_q4_gguf(Model& m, const GGUFSource& src) {
     load_embedding(m, tmp, src, pre + "embed_tokens.weight");
     id<MTLCommandBuffer> cb = [m.queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    m.lm_head = finish(m, e, tmp, q4_mat(m, tmp, src, c.tie ? pre + "embed_tokens.weight" : "language_model.lm_head.weight",
-                                         c.V, c.D));
+    const HostMat h = q4_mat(m, tmp, src, c.tie ? pre + "embed_tokens.weight" : "language_model.lm_head.weight", c.V, c.D);
+    if (draft_head && m.mtp.head4) {
+      m.mtp.head = finish(m, e, tmp, requant4(tmp, h));
+      --m.n_q4;  // not a decoder matrix
+    }
+    if (draft_head && m.mtp.coarse_c > 0 && !h.dense) {
+      m.mtp.coarse = finish(m, e, tmp, requant<2>(tmp, h));
+      --m.n_q8;  // not a decoder matrix (finish counts widths without a counter as 8-bit)
+    }
+    m.lm_head = finish(m, e, tmp, h);
     [e endEncoding];
     commit_wait(cb);
   }

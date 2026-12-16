@@ -759,7 +759,7 @@ inline void load_q4_mtp(Model& m, const std::string& dir);
 inline void load_q4_mtp_own(Model& m, const SafetensorsSource& src);
 inline void load_q4_mtp_eq(Model& m, const SafetensorsSource& src);
 inline void load_q4_mtp_gguf(Model& m, const std::string& file);
-inline void load_q4_gguf(Model& m, const GGUFSource& src);
+inline void load_q4_gguf(Model& m, const GGUFSource& src, bool draft_head);
 inline void load_q4_mtp_gguf_own(Model& m, const GGUFSource& src);
 
 // A Qwen4-Exp MTP drafter directory (config model_type qwen4_exp_mtp, e.g.
@@ -842,7 +842,16 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     }
     m.cfg = config_from_gguf(text.file());
     if (m.cfg.q4) {
-      load_q4_gguf(m, text);
+      // The MTP head (below): --mtp PATH (an MLX drafter directory or unsloth's MTP
+      // GGUF), else one found nearby (a drafter directory first, then
+      // MTP/mtp-*.gguf), else the file's own nextn block (Qwen4-35B-A3B's
+      // GGUFs carry one; Flash-Next's do not); --mtp own takes the file's.
+      const bool has_own = text.has("mtp.fc_embedding.weight") && text.has("mtp.layers.0.mlp.gate.weight");
+      std::string head = mtp.empty() ? find_q4_drafter(path) : mtp;
+      if (mtp.empty() && head.empty()) head = find_mtp(path);
+      const bool own = mtp == "own" || (mtp.empty() && head.empty() && has_own);
+      if (own && !has_own) fail("--mtp own: " + path + " has no nextn block");
+      load_q4_gguf(m, text, (own || (!head.empty() && head != "none")) && (m.mtp.head4 || m.mtp.coarse_c > 0));
       if (want_vision && mmproj != "none") {
         if (mmproj.empty()) mmproj = find_mmproj(path);
         if (!mmproj.empty()) {
@@ -851,15 +860,7 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
           if (vc.present) load_vision(m, vsrc, vc);
         }
       }
-      // The MTP head: --mtp PATH (an MLX drafter directory or unsloth's MTP
-      // GGUF), else one found nearby (a drafter directory first, then
-      // MTP/mtp-*.gguf), else the file's own nextn block (Qwen4-35B-A3B's
-      // GGUFs carry one; Flash-Next's do not); --mtp own takes the file's.
-      const bool has_own = text.has("mtp.fc_embedding.weight") && text.has("mtp.layers.0.mlp.gate.weight");
-      std::string head = mtp.empty() ? find_q4_drafter(path) : mtp;
-      if (mtp.empty() && head.empty()) head = find_mtp(path);
-      if (mtp == "own" || (mtp.empty() && head.empty() && has_own)) {
-        if (!has_own) fail("--mtp own: " + path + " has no nextn block");
+      if (own) {
         load_q4_mtp_gguf_own(m, text);
         return;
       }
