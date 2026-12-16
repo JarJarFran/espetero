@@ -331,6 +331,7 @@ class GGUFSource : public WeightSource {
     const std::string arch = f_.get_string("general.architecture", "");
     if (!family::gguf_arch_supported(arch)) fail(family::unsupported_gguf(path, arch));
     gemma_ = arch == "gemma4";
+    arch_ = arch;
     // The multi-token-prediction (nextn) layer follows the decoder blocks.
     const int64_t nextn = f_.get_int(arch + ".nextn_predict_layers", 0);
     if (nextn > 0) mtp_block_ = int(f_.get_int(arch + ".block_count", 0) - nextn);
@@ -340,14 +341,17 @@ class GGUFSource : public WeightSource {
 
   bool has(const std::string& name) const override {
     std::string g;
-    return map(name, g) && f_.find(g) != nullptr;
+    return map(name, g) && (f_.find(g) != nullptr || fused_part(g).t != nullptr);
   }
 
   TensorView tensor(const std::string& name) const override {
     std::string g;
     if (!map(name, g)) fail("no GGUF name for " + name);
     const GGUFFile::Tensor* t = f_.find(g);
-    if (!t) fail("missing GGUF tensor " + g + " (" + name + ")");
+    if (!t) {
+      if (const Part p = fused_part(g); p.t) return part_view(p, name);
+      fail("missing GGUF tensor " + g + " (" + name + ")");
+    }
     if (ends_with(name, ".A_log")) {
       // ssm_a holds -exp(A_log); the engine consumes A_log.
       TensorView v = gguf_view(f_, *t, name);
@@ -422,6 +426,52 @@ class GGUFSource : public WeightSource {
   }
 
  private:
+  // qwen4exp files of llama.cpp b13263 on (Qwen4-35B-A3B) fuse three pairs of matrices by rows
+  // (conversion/qwen4exp.py): attn_qkv_gate = attn_qkv | attn_gate (the z rows: ssm.inner_size), ssm_beta_alpha
+  // = ssm_beta | ssm_alpha (halves), hc_{attn,ffn}_down_inject = hc_*_down | hc_*_inject (the inject rows:
+  // hyper_connection.count). A part's name, absent from the file, resolves to its rows of the fused tensor.
+  struct Part {
+    const GGUFFile::Tensor* t = nullptr;
+    int64_t row0 = 0, rows = 0;
+  };
+  Part fused_part(const std::string& g) const {
+    struct Rule { const char *part, *fused; int second, kind; };
+    static const Rule rules[] = {
+        {".attn_qkv.weight", ".attn_qkv_gate.weight", 0, 0},       {".attn_gate.weight", ".attn_qkv_gate.weight", 1, 0},
+        {".ssm_beta.weight", ".ssm_beta_alpha.weight", 0, 1},      {".ssm_alpha.weight", ".ssm_beta_alpha.weight", 1, 1},
+        {".hc_attn_down.weight", ".hc_attn_down_inject.weight", 0, 2},
+        {".hc_attn_inject.weight", ".hc_attn_down_inject.weight", 1, 2},
+        {".hc_ffn_down.weight", ".hc_ffn_down_inject.weight", 0, 2},
+        {".hc_ffn_inject.weight", ".hc_ffn_down_inject.weight", 1, 2},
+    };
+    Part p;
+    if (arch_ != "qwen4exp") return p;
+    for (const Rule& r : rules) {
+      if (!ends_with(g, r.part)) continue;
+      const GGUFFile::Tensor* t = f_.find(g.substr(0, g.size() - std::strlen(r.part)) + r.fused);
+      if (!t || t->dims.size() != 2) return p;
+      const int64_t total = t->dims[1];
+      const int64_t tail = r.kind == 0   ? f_.get_int(arch_ + ".ssm.inner_size", 0)
+                           : r.kind == 1 ? total / 2
+                                         : f_.get_int(arch_ + ".hyper_connection.count", 0);
+      if (tail <= 0 || tail >= total || (r.kind == 1 && total % 2)) fail(t->name + ": cannot split the fused rows");
+      p.t = t;
+      p.row0 = r.second ? total - tail : 0;
+      p.rows = r.second ? tail : total - tail;
+      return p;
+    }
+    return p;
+  }
+  TensorView part_view(const Part& p, const std::string& name) const {
+    TensorView v = gguf_view(f_, *p.t, name);
+    const size_t row_bytes = p.t->nbytes / size_t(p.t->dims[1]);
+    v.name = p.t->name + "[" + std::to_string(p.row0) + ":" + std::to_string(p.row0 + p.rows) + "] (" + name + ")";
+    v.shape = {p.rows, int64_t(p.t->dims[0])};
+    v.data += size_t(p.row0) * row_bytes;
+    v.nbytes = size_t(p.rows) * row_bytes;
+    return v;
+  }
+
   bool map(const std::string& name, std::string& out) const {
     static const std::string L = "language_model.model.layers.";
     static const std::string MTP = "language_model.mtp.";
@@ -564,6 +614,7 @@ class GGUFSource : public WeightSource {
   }
 
   GGUFFile f_;
+  std::string arch_;
   int mtp_block_ = -1;
   bool gemma_ = false;
   mutable std::unordered_map<std::string, std::vector<float>> owned_;

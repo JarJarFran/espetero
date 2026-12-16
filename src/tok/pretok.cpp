@@ -53,7 +53,7 @@ std::optional<SplitPattern> split_pattern_from_regex(std::string_view regex) {
 
 std::optional<SplitPattern> split_pattern_from_gguf_pre(std::string_view pre) {
   // Names from llama.cpp's llama-vocab.cpp that map to these exact regexes.
-  if (pre == "qwen35") return SplitPattern::kQwen35;
+  if (pre == "qwen35" || pre == "qwen4") return SplitPattern::kQwen35;  // qwen4: Qwen3.5's regex (Qwen4-35B-A3B)
   if (pre == "qwen2" || pre == "deepseek-r1-qwen") return SplitPattern::kQwen2;
   if (pre == "llama3" || pre == "llama-v3" || pre == "llama-bpe") return SplitPattern::kLlama3;
   // GLM-4.5 / GLM-5 (llama.cpp's CHATGLM4 type): Llama-3's pieces, contractions spelled case by case (the same

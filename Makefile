@@ -221,6 +221,11 @@ $(BUILD)/inkling2_run: tests/inkling2_run.mm $(BUILD)/kernels_src.h $(BUILD)/jso
 $(BUILD)/glm5_load_test: tests/glm5_load_test.mm $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
 
+# Qwen4-35B-A3B GGUF: fused qwen4exp matrices split by rows (a tiny GGUF in /tmp), n-gram rows of every
+# supported block type decoded as ggml does (CPU only).
+$(BUILD)/qwen4_gguf_test: tests/qwen4_gguf_test.mm $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) $^ $(FRAMEWORKS) -o $@
+
 # Load-time shape/dtype checks of quantized safetensors views (MLX affine, EQ) on tiny
 # checkpoints in a temporary directory: no model, no GPU.
 $(BUILD)/weights_check_test: tests/weights_check_test.mm $(BUILD)/json.o
@@ -333,7 +338,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
       $(BUILD)/ollama_test $(BUILD)/webui_test $(BUILD)/service_test $(BUILD)/grammar_test $(BUILD)/gemma_test $(BUILD)/glm_test $(BUILD)/minicpm_test $(BUILD)/kev_test \
       $(BUILD)/tok_load_test $(BUILD)/reply_test $(BUILD)/finite_check_test $(BUILD)/weights_check_test \
       $(BUILD)/llama_compat_test $(BUILD)/inspect_test $(BUILD)/espetero $(BUILD)/calib_mix_test $(BUILD)/quant_lora_test $(BUILD)/lora_mlx_test \
-      $(BUILD)/pass_cost_test $(BUILD)/expert_gptq_test $(BUILD)/loop_family_test
+      $(BUILD)/pass_cost_test $(BUILD)/expert_gptq_test $(BUILD)/loop_family_test $(BUILD)/qwen4_gguf_test
 	python3 tests/ref/json_ref.py $(BUILD)/json_cases.json && $(BUILD)/json_test $(BUILD)/json_cases.json
 	$(BUILD)/sampling_test
 	$(BUILD)/tmpl_test tests/ref/tmpl_fixtures
@@ -356,6 +361,7 @@ test: $(BUILD)/json_test $(BUILD)/sampling_test $(BUILD)/tmpl_test $(BUILD)/cont
 	$(BUILD)/reply_test
 	$(BUILD)/finite_check_test
 	$(BUILD)/weights_check_test
+	$(BUILD)/qwen4_gguf_test
 	$(BUILD)/inspect_test
 	sh tests/quantize_plan_test.sh $(BUILD)/espetero
 	rm -rf $(BUILD)/calib_mix && mkdir -p $(BUILD)/calib_mix && $(BUILD)/calib_mix_test $(BUILD)/calib_mix && \

@@ -36,9 +36,55 @@ inline bool q4_gguf(const Model& m) { return m.format == "gguf"; }
 inline float q4_norm_add(const Model& m) { return q4_gguf(m) ? 0.0f : 1.0f; }
 // native8: a Q8_0 matrix keeps its native scales (8.5 instead of 9 bits per
 // weight; the plain GEMVs read both), for matrices outside the fused paths.
+// GGUF matrices stored in BF16/F16 (unsloth's Q8_K_XL keeps attention, DeltaNet, shared experts and the
+// hyper-connection up matrices so) become 8-bit affine copies, as the MLX q8 files hold them: as dense fp16
+// matrices a decode step ran them as tile GEMMs at one row, 44 instead of 86 tokens/s on the M4 Max.
+// ESPETERO_GGUF_DENSE=1 keeps them exact (fp16); the routers stay as stored either way.
+inline bool q4_gguf_dense() {
+  static const bool v = env_on("ESPETERO_GGUF_DENSE");
+  return v;
+}
+// The copy: min/max affine per 32 columns, fp16 scale and bias (the group of Q8_0's affine form, so a shared
+// expert stored in BF16 beside Q8_0 routed experts keeps their layout and runs as one more expert tile).
+inline HostMat q4_gguf_requant8(Arena& tmp, const HostMat& h) {
+  HostMat o;
+  o.out = h.out;
+  o.in = h.in;
+  QW& q = o.q;
+  q.out = h.out;
+  q.in = h.in;
+  q.bits = q.src_bits = 8;
+  q.group = 32;
+  q.half_scales = true;
+  const int in = h.in, gpr = in / 32;
+  q.w = tmp.alloc(size_t(h.out) * size_t(in));
+  q.s = tmp.alloc(size_t(h.out) * size_t(gpr) * 2);
+  q.z = tmp.alloc(size_t(h.out) * size_t(gpr) * 2);
+  const __fp16* src = (const __fp16*)ptr(h.f16);
+  uint8_t* wo = (uint8_t*)ptr(q.w);
+  uint16_t* so = (uint16_t*)ptr(q.s);
+  uint16_t* zo = (uint16_t*)ptr(q.z);
+  parallel_for(size_t(h.out), [&](size_t r) {
+    for (int k = 0; k < gpr; ++k) {
+      const __fp16* v = src + r * size_t(in) + size_t(k) * 32;
+      float mn = float(v[0]), mx = mn;
+      for (int c = 1; c < 32; ++c) mn = std::min(mn, float(v[c])), mx = std::max(mx, float(v[c]));
+      const uint16_t sh = f32_to_f16_bits(mx > mn ? (mx - mn) / 255.0f : 1.0f), zh = f32_to_f16_bits(mn);
+      so[r * size_t(gpr) + size_t(k)] = sh;
+      zo[r * size_t(gpr) + size_t(k)] = zh;
+      const float sc = f16_to_f32(sh), z0 = f16_to_f32(zh);
+      for (int c = 0; c < 32; ++c)
+        wo[r * size_t(in) + size_t(k) * 32 + size_t(c)] = uint8_t(std::clamp(std::lrint((float(v[c]) - z0) / sc), 0L, 255L));
+    }
+  });
+  return o;
+}
 inline HostMat q4_mat(Model& m, Arena& tmp, const WeightSource& src, const std::string& name, int out, int in,
                       bool native8 = false) {
   HostMat h = host_mat(m, tmp, src, name, out, in);
+  if (h.dense && q4_gguf(m) && !q4_gguf_dense() && in % 32 == 0 && !ends_with(name, ".mlp.gate.weight") &&
+      !ends_with(name, ".mlp.shared_expert_gate.weight"))
+    return q4_gguf_requant8(tmp, h);
   // (EQ matrices keep their own layout: espetero quantize's Qwen4-Exp checkpoints.)
   if (!h.dense && h.q.scale_mode && !eq_mode(h.q.scale_mode) && !(native8 && h.q.scale_mode == 2)) h.q = to_affine(tmp, h.q);
   return h;
@@ -334,7 +380,8 @@ inline Layer load_q4_layer(Model& m, const WeightSource& src, const std::string&
     }
     Arena keep(m.dev);
     auto stack = [&](const std::string& name, int out, int in) {
-      if (const auto* g = dynamic_cast<const GGUFSource*>(&src)) {  // the file's widths, converted exactly
+      // The file's widths, converted exactly (a BF16 stack, as the nextn block of unsloth's Q8_K_XL: requantized below).
+      if (const auto* g = dynamic_cast<const GGUFSource*>(&src); g && g->tensor(s + name).kind != TensorView::Dense) {
         std::vector<uint8_t> raw;
         const TensorView t = g->tensor_uncached(s + name, raw);
         HostMat h;
@@ -466,6 +513,14 @@ inline void load_q4_mtp_gguf(Model& m, const std::string& file) {
   std::fprintf(stderr, "mtp: %s (%d-bit experts, %d resident)\n", T.source.c_str(), T.layer.experts_gu.bits, m.cfg.E);
 }
 
+// A qwen4exp GGUF's own nextn block (unsloth's Qwen4-35B-A3B files: the
+// head at the file's widths), as stored.
+inline void load_q4_mtp_gguf_own(Model& m, const GGUFSource& src) {
+  load_q4_mtp_from(m, src, "mtp.", 0, "own nextn block");
+  const Mtp& T = m.mtp;
+  std::fprintf(stderr, "mtp: the file's own nextn block (%d-bit experts, %d resident)\n", T.layer.experts_gu.bits, m.cfg.E);
+}
+
 // The model file's own `mtp.*` head, as stored (the oQ4e file: 4-bit g64
 // experts and fc, 5-6-bit attention and hyper-connection matrices, 8-bit
 // shared expert, bf16 router; ~1.5 GB resident).
@@ -581,7 +636,8 @@ inline void ensure_ngram_preload(const NgramTable& T) {
   const uint64_t ng = uint64_t(T.width / T.group);
   for (const NgramTable::Shard& S : T.shards) {
     const uint64_t rows = uint64_t(T.shard_rows);
-    const uint64_t rb = uint64_t(T.width) * uint64_t(T.bits) / 8;
+    const uint64_t rb = T.fmt == 1 ? uint64_t(T.width / 32) * uint64_t(ggml_type_info(T.gg)->bytes)  // GGUF blocks
+                                   : uint64_t(T.width) * uint64_t(T.bits) / 8;
     for (auto [file, off, len] : {std::tuple<int, uint64_t, uint64_t>{S.file, S.w, rows * rb}, {S.fs, S.s, rows * ng * 2},
                                   {S.fb, S.b, rows * ng * 2}}) {
       if (file < 0) continue;  // (GGUF tables: codes only)
@@ -693,7 +749,8 @@ inline void load_q4(Model& m, const SafetensorsSource& src, bool want_vision, bo
 
 // ---------------------------------------------------------------- GGUF (llama.cpp qwen4exp)
 // The n-gram mix of a GGUF file: the same matrices and norms, the table as
-// one IQ4_NL tensor (per_layer_token_embd, rows of 160) read from a mapping.
+// one tensor (per_layer_token_embd: rows of 160 in Flash-Next, 128 in
+// Qwen4-35B-A3B; IQ4_NL, Q4_0/1, Q5_0/1 or Q8_0 blocks) read from a mapping.
 inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string& p) {
   const Config& c = m.cfg;
   Ple& P = m.ple;
@@ -716,8 +773,16 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
   const std::string a = "qwen4exp.";
   NgramTable& T = P.table;
   const GGUFFile::Tensor* t = f.find("per_layer_token_embd.weight");
-  if (!t || t->type != GGML_IQ4_NL || t->dims.size() != 2) fail("qwen4exp: per_layer_token_embd.weight is not an IQ4_NL table");
+  if (!t || t->dims.size() != 2) fail("qwen4exp: per_layer_token_embd.weight missing or not a matrix");
+  switch (t->type) {
+    case GGML_IQ4_NL: case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1: case GGML_Q8_0: break;
+    default:
+      fail(std::string("qwen4exp: n-gram table of type ") +
+           (ggml_type_info(t->type) ? ggml_type_info(t->type)->name : std::to_string(t->type).c_str()) +
+           " (IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 or Q8_0 supported)");
+  }
   T.fmt = 1;
+  T.gg = t->type;
   T.width = int(t->dims[0]);
   T.group = 32;
   T.scale = 1.0f;
@@ -750,6 +815,9 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
     T.mode = 1;
     T.maps[0] = nullptr;  // every row a pread that bypasses the file cache
     ::fcntl(fd, F_NOCACHE, 1);
+  } else if (mode == "gpu" && T.gg != GGML_IQ4_NL) {
+    std::fprintf(stderr, "n-gram table: ESPETERO_NGRAM_MODE=gpu takes IQ4_NL tables only; %s rows read from the mapping\n",
+                 ggml_type_info(T.gg)->name);
   } else if (mode == "gpu") {
     T.mode = 2;
     const auto t0 = Clock::now();
@@ -781,7 +849,9 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
 // A Qwen4-Exp GGUF: the trunk as load_q4 builds it, with every routed expert
 // resident in the file's own widths (Q4_K gate/up, Q5_1 or Q8_0 down in
 // unsloth's UD-Q4_K_XL: ~80 GB, converted exactly) instead of streamed.
-inline void load_q4_gguf(Model& m, const GGUFSource& src) {
+// draft_head: an MTP head will draft; its 4-bit and 2-bit coarse LM heads are built as load_q4 builds them
+// (without them a 3-token draft read the whole LM head: 4.6 ms instead of 2.2 on the M4 Max).
+inline void load_q4_gguf(Model& m, const GGUFSource& src, bool draft_head) {
   Config& c = m.cfg;
   c.validate();
   const std::string pre = "language_model.model.";
@@ -790,8 +860,16 @@ inline void load_q4_gguf(Model& m, const GGUFSource& src) {
     load_embedding(m, tmp, src, pre + "embed_tokens.weight");
     id<MTLCommandBuffer> cb = [m.queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    m.lm_head = finish(m, e, tmp, q4_mat(m, tmp, src, c.tie ? pre + "embed_tokens.weight" : "language_model.lm_head.weight",
-                                         c.V, c.D));
+    const HostMat h = q4_mat(m, tmp, src, c.tie ? pre + "embed_tokens.weight" : "language_model.lm_head.weight", c.V, c.D);
+    if (draft_head && m.mtp.head4) {
+      m.mtp.head = finish(m, e, tmp, requant4(tmp, h));
+      --m.n_q4;  // not a decoder matrix
+    }
+    if (draft_head && m.mtp.coarse_c > 0 && !h.dense) {
+      m.mtp.coarse = finish(m, e, tmp, requant<2>(tmp, h));
+      --m.n_q8;  // not a decoder matrix (finish counts widths without a counter as 8-bit)
+    }
+    m.lm_head = finish(m, e, tmp, h);
     [e endEncoding];
     commit_wait(cb);
   }

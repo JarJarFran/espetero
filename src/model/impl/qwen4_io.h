@@ -56,22 +56,58 @@ inline void ngram_rows(const NgramTable& T, int per_ngram, int64_t c0, int64_t c
 // One table row dequantized (4- or 8-bit affine, bf16 scales and biases)
 // times the table's weight_scale, as fp16.
 inline void ngram_read_row(const NgramTable& T, int64_t row, __fp16* out) {
-  if (T.fmt == 1) {  // GGUF IQ4_NL: w = d * kIQ4NL[q] (ggml dequantize_row_iq4_nl)
+  if (T.fmt == 1) {  // one GGUF tensor of 32-value blocks, decoded as ggml's dequantize_row_* (fp32, then fp16)
+    const GGMLTypeInfo* ti = ggml_type_info(T.gg);
     const int nb = T.width / 32;
-    const size_t rb = size_t(nb) * 18;
-    uint8_t buf[18 * 16];
+    const size_t rb = size_t(nb) * size_t(ti->bytes);
+    uint8_t buf[34 * 16];
     const NgramTable::Shard& S = T.shards[0];
     const uint64_t o = S.w + uint64_t(row) * rb;
     if (const uint8_t* base = T.maps.empty() ? nullptr : T.maps[size_t(S.file)]) std::memcpy(buf, base + o, rb);
     else pread_all(T.fds[size_t(S.file)], buf, rb, o);
     for (int b = 0; b < nb; ++b) {
-      const uint8_t* x = buf + b * 18;
-      uint16_t dh;
-      std::memcpy(&dh, x, 2);
-      const float d = f16_to_f32(dh) * T.scale;
-      for (int j = 0; j < 16; ++j) {
-        out[b * 32 + j] = __fp16(d * float(kIQ4NL[x[2 + j] & 0xF]));
-        out[b * 32 + j + 16] = __fp16(d * float(kIQ4NL[x[2 + j] >> 4]));
+      const uint8_t* x = buf + size_t(b) * size_t(ti->bytes);
+      __fp16* y = out + b * 32;
+      const float d = h2f(x) * T.scale;
+      switch (T.gg) {
+        case GGML_IQ4_NL:
+          for (int j = 0; j < 16; ++j) {
+            y[j] = __fp16(d * float(kIQ4NL[x[2 + j] & 0xF]));
+            y[j + 16] = __fp16(d * float(kIQ4NL[x[2 + j] >> 4]));
+          }
+          break;
+        case GGML_Q8_0:
+          for (int j = 0; j < 32; ++j) y[j] = __fp16(d * float(int8_t(x[2 + j])));
+          break;
+        case GGML_Q4_0:
+        case GGML_Q4_1: {
+          const bool one = T.gg == GGML_Q4_1;
+          const float mn = one ? h2f(x + 2) * T.scale : 0.0f;
+          const uint8_t* qs = x + (one ? 4 : 2);
+          for (int j = 0; j < 16; ++j) {
+            const int lo = qs[j] & 0xF, hi = qs[j] >> 4;
+            y[j] = __fp16(one ? float(lo) * d + mn : float(lo - 8) * d);
+            y[j + 16] = __fp16(one ? float(hi) * d + mn : float(hi - 8) * d);
+          }
+          break;
+        }
+        case GGML_Q5_0:
+        case GGML_Q5_1: {
+          const bool one = T.gg == GGML_Q5_1;
+          const float mn = one ? h2f(x + 2) * T.scale : 0.0f;
+          uint32_t qh;
+          std::memcpy(&qh, x + (one ? 4 : 2), 4);
+          const uint8_t* qs = x + (one ? 8 : 6);
+          for (int j = 0; j < 16; ++j) {
+            const int lo = (qs[j] & 0xF) | int(((qh >> j) << 4) & 0x10);
+            const int hi = (qs[j] >> 4) | int((qh >> (j + 12)) & 0x10);
+            y[j] = __fp16(one ? float(lo) * d + mn : float(lo - 16) * d);
+            y[j + 16] = __fp16(one ? float(hi) * d + mn : float(hi - 16) * d);
+          }
+          break;
+        }
+        default:
+          fail(std::string("n-gram table: unsupported GGUF block type ") + ti->name);
       }
     }
     return;
