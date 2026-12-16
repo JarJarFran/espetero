@@ -334,7 +334,8 @@ inline Layer load_q4_layer(Model& m, const WeightSource& src, const std::string&
     }
     Arena keep(m.dev);
     auto stack = [&](const std::string& name, int out, int in) {
-      if (const auto* g = dynamic_cast<const GGUFSource*>(&src)) {  // the file's widths, converted exactly
+      // The file's widths, converted exactly (a BF16 stack, as the nextn block of unsloth's Q8_K_XL: requantized below).
+      if (const auto* g = dynamic_cast<const GGUFSource*>(&src); g && g->tensor(s + name).kind != TensorView::Dense) {
         std::vector<uint8_t> raw;
         const TensorView t = g->tensor_uncached(s + name, raw);
         HostMat h;
