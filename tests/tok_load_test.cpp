@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/tok/pretok.h"
 #include "../src/tok/tokenizer.h"
 #include "../src/util/json.h"
 
@@ -295,6 +296,12 @@ int main() {
     // Its regex without the digit Split is not a family of its own either.
     CHECK(contains(load_error(dir_with("minicpm5_nodigits", tokenizer_json(kMiniCPM5, false, false), "")), "unsupported pre-tokenizer regex"));
   }
+
+  // ---- GGUF pre-tokenizer names: llama.cpp's converter names DeepSeek-V4.1's tokenizer joyai-llm (the same
+  // regexes as deepseek-v3 in llama-vocab.cpp).
+  CHECK(tok::split_pattern_from_gguf_pre("deepseek-v3") == tok::SplitPattern::kDeepSeekV3);
+  CHECK(tok::split_pattern_from_gguf_pre("joyai-llm") == tok::SplitPattern::kDeepSeekV3);
+  CHECK(!tok::split_pattern_from_gguf_pre("joyai"));
 
   std::printf("tok_load_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails ? 1 : 0;
