@@ -44,12 +44,47 @@ inline bool q4_gguf_dense() {
   static const bool v = env_on("ESPETERO_GGUF_DENSE");
   return v;
 }
+// The copy: min/max affine per 32 columns, fp16 scale and bias (the group of Q8_0's affine form, so a shared
+// expert stored in BF16 beside Q8_0 routed experts keeps their layout and runs as one more expert tile).
+inline HostMat q4_gguf_requant8(Arena& tmp, const HostMat& h) {
+  HostMat o;
+  o.out = h.out;
+  o.in = h.in;
+  QW& q = o.q;
+  q.out = h.out;
+  q.in = h.in;
+  q.bits = q.src_bits = 8;
+  q.group = 32;
+  q.half_scales = true;
+  const int in = h.in, gpr = in / 32;
+  q.w = tmp.alloc(size_t(h.out) * size_t(in));
+  q.s = tmp.alloc(size_t(h.out) * size_t(gpr) * 2);
+  q.z = tmp.alloc(size_t(h.out) * size_t(gpr) * 2);
+  const __fp16* src = (const __fp16*)ptr(h.f16);
+  uint8_t* wo = (uint8_t*)ptr(q.w);
+  uint16_t* so = (uint16_t*)ptr(q.s);
+  uint16_t* zo = (uint16_t*)ptr(q.z);
+  parallel_for(size_t(h.out), [&](size_t r) {
+    for (int k = 0; k < gpr; ++k) {
+      const __fp16* v = src + r * size_t(in) + size_t(k) * 32;
+      float mn = float(v[0]), mx = mn;
+      for (int c = 1; c < 32; ++c) mn = std::min(mn, float(v[c])), mx = std::max(mx, float(v[c]));
+      const uint16_t sh = f32_to_f16_bits(mx > mn ? (mx - mn) / 255.0f : 1.0f), zh = f32_to_f16_bits(mn);
+      so[r * size_t(gpr) + size_t(k)] = sh;
+      zo[r * size_t(gpr) + size_t(k)] = zh;
+      const float sc = f16_to_f32(sh), z0 = f16_to_f32(zh);
+      for (int c = 0; c < 32; ++c)
+        wo[r * size_t(in) + size_t(k) * 32 + size_t(c)] = uint8_t(std::clamp(std::lrint((float(v[c]) - z0) / sc), 0L, 255L));
+    }
+  });
+  return o;
+}
 inline HostMat q4_mat(Model& m, Arena& tmp, const WeightSource& src, const std::string& name, int out, int in,
                       bool native8 = false) {
   HostMat h = host_mat(m, tmp, src, name, out, in);
-  if (h.dense && q4_gguf(m) && !q4_gguf_dense() && in % 64 == 0 && !ends_with(name, ".mlp.gate.weight") &&
+  if (h.dense && q4_gguf(m) && !q4_gguf_dense() && in % 32 == 0 && !ends_with(name, ".mlp.gate.weight") &&
       !ends_with(name, ".mlp.shared_expert_gate.weight"))
-    return requant<8>(tmp, h);
+    return q4_gguf_requant8(tmp, h);
   // (EQ matrices keep their own layout: espetero quantize's Qwen4-Exp checkpoints.)
   if (!h.dense && h.q.scale_mode && !eq_mode(h.q.scale_mode) && !(native8 && h.q.scale_mode == 2)) h.q = to_affine(tmp, h.q);
   return h;
