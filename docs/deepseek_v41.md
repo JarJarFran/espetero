@@ -512,6 +512,37 @@ model: ~13 s, from §5's 57 s for 19.7 K tokens); decode 5.9 ms per token for 4 
 0.5 ms), against 1.05 ms for the FP8 model. The reads: Mix-256G's experts are
 ~22 % smaller than the FP8 / FP4 ones (≈ 225 GB against 289 GB).
 
+**Real weights** (Mix-256G of orcarouter/DeepSeek-V4.1-Flash-1214-abliterated-GGUF, revision 5eb4c98,
+M4 Max 128 GB, 2026-12-16). The converter names the tokenizer `joyai-llm` (llama.cpp gives it the
+`deepseek-v3` regexes), which Espetero now takes as `deepseek-v3`. `espetero serve` (40 GB expert cache) answers
+greedy chat in Spanish and English, thinking on and off (reasoning apart from the content, `reasoning_effort`
+reaching the template), DSML tool calls with and without thinking, and describes images through the BF16 mmproj.
+Parity against `tools/dsv4_ref.py` (Espetero's routes forced):
+
+| run | residual streams, relative | logits |
+|:--|:--|:--|
+| 14 tokens, all 40 layers (GEMVs) | 5·10⁻⁷ – 4·10⁻⁶ | 5·10⁻⁵, same top 5 |
+| 300 tokens, layers 0–15 (half tiles, 7 router near-ties ≤ 5·10⁻⁵) | 1–2.5·10⁻⁴ | |
+| 14 tokens, `ESPETERO_DS4_GGUF_QUANT=1` / `--quant` | 2.5·10⁻⁴ (layer 0) – 10⁻² | 7·10⁻², same top 5 |
+
+With the roundings, layer 0's rows on no rounding boundary agree to 10⁻⁶ and the others by the roundings' chaos
+(the roundings themselves move the reference by 2·10⁻² a layer, 0.11 on the logits). `--quant` on a GGUF rounds the
+inputs of the matmuls DeepSeek's checkpoint keeps in FP8 / FP4 (before: only the KV and index keys).
+Teacher-forced perplexity (`DS4_RUN_NLL=1`, 466 English / 196 Spanish tokens): GGUF 13.95 / 1.99 (with the
+roundings 14.05 / 1.98), the 1017 safetensors 16.11 / 2.14 (another checkpoint). Speed against the 1017
+(`build/dsv4_run`, exclusive, default cache):
+
+| | Mix-256G GGUF | 1017 FP8 / FP4 |
+|:--|:--|:--|
+| decode, 128 tokens after 512 | 9.96 tok/s (GPU 50 ms a token, 55 GB read) | 7.42 tok/s (GPU 42 ms, 75 GB read) |
+| prefill 4.5 K (warm) | 32.0 s, 141 tok/s | 29.2 s, 154 tok/s |
+| prefill 32 K | 117 s, 273 tok/s (GPU 105 s) | 106 s, 301 tok/s (GPU 95 s) |
+| peak memory footprint | 113 GB (8.7 GB dense, ~100 GB experts) | 113 GB (10.8 GB dense, 98 GB experts) |
+
+Pass streaming is off on these files: it needs every slot class to hold its streamed window (5 layers' 384
+experts), and the 100 GB cache split over four classes gives that to the 16-layer one only; long prompts read
+their experts as misses instead (4.5 K: 268 GB of misses against 405 GB streamed), still GPU-bound.
+
 Switches: `ESPETERO_DS4_GGUF_QUANT=1`, `ESPETERO_DS4_GGUF_F32TILES=1`,
 `ESPETERO_DS4_GGUF_GEMV=1`, `ESPETERO_DS4_CACHE_MB=n` (tests: an expert cache
 under 1 GB). Tests: `tests/dsv41_gguf_parity.sh`, `tests/dsv41_gguf_serve.sh`
