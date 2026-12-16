@@ -36,9 +36,20 @@ inline bool q4_gguf(const Model& m) { return m.format == "gguf"; }
 inline float q4_norm_add(const Model& m) { return q4_gguf(m) ? 0.0f : 1.0f; }
 // native8: a Q8_0 matrix keeps its native scales (8.5 instead of 9 bits per
 // weight; the plain GEMVs read both), for matrices outside the fused paths.
+// GGUF matrices stored in BF16/F16 (unsloth's Q8_K_XL keeps attention, DeltaNet, shared experts and the
+// hyper-connection up matrices so) become 8-bit affine copies, as the MLX q8 files hold them: as dense fp16
+// matrices a decode step ran them as tile GEMMs at one row, 44 instead of 86 tokens/s on the M4 Max.
+// ESPETERO_GGUF_DENSE=1 keeps them exact (fp16); the routers stay as stored either way.
+inline bool q4_gguf_dense() {
+  static const bool v = env_on("ESPETERO_GGUF_DENSE");
+  return v;
+}
 inline HostMat q4_mat(Model& m, Arena& tmp, const WeightSource& src, const std::string& name, int out, int in,
                       bool native8 = false) {
   HostMat h = host_mat(m, tmp, src, name, out, in);
+  if (h.dense && q4_gguf(m) && !q4_gguf_dense() && in % 64 == 0 && !ends_with(name, ".mlp.gate.weight") &&
+      !ends_with(name, ".mlp.shared_expert_gate.weight"))
+    return requant<8>(tmp, h);
   // (EQ matrices keep their own layout: espetero quantize's Qwen4-Exp checkpoints.)
   if (!h.dense && h.q.scale_mode && !eq_mode(h.q.scale_mode) && !(native8 && h.q.scale_mode == 2)) h.q = to_affine(tmp, h.q);
   return h;
