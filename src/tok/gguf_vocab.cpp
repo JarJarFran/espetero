@@ -123,6 +123,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_vocab(std::vector<std::string> tokens
   const bool llama = *pattern == tok::SplitPattern::kLlama3 || *pattern == tok::SplitPattern::kLfm2;  // LFM2: as Llama-3
   in.nfc = !llama;
   in.ignore_merges = llama;
+  if (pre == "qwen4") in.nfc = false;  // Qwen4's tokenizer.json has no normalizer (docs/qwen4_exp.md 11.3)
   size_t total = 0;
   for (const auto& t : tokens) total += t.size();
   in.arena.reserve(total);

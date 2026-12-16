@@ -466,6 +466,14 @@ inline void load_q4_mtp_gguf(Model& m, const std::string& file) {
   std::fprintf(stderr, "mtp: %s (%d-bit experts, %d resident)\n", T.source.c_str(), T.layer.experts_gu.bits, m.cfg.E);
 }
 
+// A qwen4exp GGUF's own nextn block (unsloth's Qwen4-35B-A3B files: the
+// head at the file's widths), as stored.
+inline void load_q4_mtp_gguf_own(Model& m, const GGUFSource& src) {
+  load_q4_mtp_from(m, src, "mtp.", 0, "own nextn block");
+  const Mtp& T = m.mtp;
+  std::fprintf(stderr, "mtp: the file's own nextn block (%d-bit experts, %d resident)\n", T.layer.experts_gu.bits, m.cfg.E);
+}
+
 // The model file's own `mtp.*` head, as stored (the oQ4e file: 4-bit g64
 // experts and fc, 5-6-bit attention and hyper-connection matrices, 8-bit
 // shared expert, bf16 router; ~1.5 GB resident).
@@ -581,7 +589,8 @@ inline void ensure_ngram_preload(const NgramTable& T) {
   const uint64_t ng = uint64_t(T.width / T.group);
   for (const NgramTable::Shard& S : T.shards) {
     const uint64_t rows = uint64_t(T.shard_rows);
-    const uint64_t rb = uint64_t(T.width) * uint64_t(T.bits) / 8;
+    const uint64_t rb = T.fmt == 1 ? uint64_t(T.width / 32) * uint64_t(ggml_type_info(T.gg)->bytes)  // GGUF blocks
+                                   : uint64_t(T.width) * uint64_t(T.bits) / 8;
     for (auto [file, off, len] : {std::tuple<int, uint64_t, uint64_t>{S.file, S.w, rows * rb}, {S.fs, S.s, rows * ng * 2},
                                   {S.fb, S.b, rows * ng * 2}}) {
       if (file < 0) continue;  // (GGUF tables: codes only)
@@ -693,7 +702,8 @@ inline void load_q4(Model& m, const SafetensorsSource& src, bool want_vision, bo
 
 // ---------------------------------------------------------------- GGUF (llama.cpp qwen4exp)
 // The n-gram mix of a GGUF file: the same matrices and norms, the table as
-// one IQ4_NL tensor (per_layer_token_embd, rows of 160) read from a mapping.
+// one tensor (per_layer_token_embd: rows of 160 in Flash-Next, 128 in
+// Qwen4-35B-A3B; IQ4_NL, Q4_0/1, Q5_0/1 or Q8_0 blocks) read from a mapping.
 inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string& p) {
   const Config& c = m.cfg;
   Ple& P = m.ple;
@@ -716,8 +726,16 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
   const std::string a = "qwen4exp.";
   NgramTable& T = P.table;
   const GGUFFile::Tensor* t = f.find("per_layer_token_embd.weight");
-  if (!t || t->type != GGML_IQ4_NL || t->dims.size() != 2) fail("qwen4exp: per_layer_token_embd.weight is not an IQ4_NL table");
+  if (!t || t->dims.size() != 2) fail("qwen4exp: per_layer_token_embd.weight missing or not a matrix");
+  switch (t->type) {
+    case GGML_IQ4_NL: case GGML_Q4_0: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q5_1: case GGML_Q8_0: break;
+    default:
+      fail(std::string("qwen4exp: n-gram table of type ") +
+           (ggml_type_info(t->type) ? ggml_type_info(t->type)->name : std::to_string(t->type).c_str()) +
+           " (IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 or Q8_0 supported)");
+  }
   T.fmt = 1;
+  T.gg = t->type;
   T.width = int(t->dims[0]);
   T.group = 32;
   T.scale = 1.0f;
@@ -750,6 +768,9 @@ inline void load_q4_ple_gguf(Model& m, const GGUFSource& src, const std::string&
     T.mode = 1;
     T.maps[0] = nullptr;  // every row a pread that bypasses the file cache
     ::fcntl(fd, F_NOCACHE, 1);
+  } else if (mode == "gpu" && T.gg != GGML_IQ4_NL) {
+    std::fprintf(stderr, "n-gram table: ESPETERO_NGRAM_MODE=gpu takes IQ4_NL tables only; %s rows read from the mapping\n",
+                 ggml_type_info(T.gg)->name);
   } else if (mode == "gpu") {
     T.mode = 2;
     const auto t0 = Clock::now();

@@ -120,13 +120,15 @@ struct NgramTable {
   int width = 160, group = 32, bits = 4;  // MLX affine 4-bit (oQ4e) or 8-bit (espetero quantize --ple-bits 8)
   float scale = 1.0f;
   // 0: MLX 4-bit affine shards (codes, bf16 scales, bf16 biases); 1: one GGUF
-  // IQ4_NL tensor (rows of width / 32 blocks: fp16 d + 16 bytes of codebook
-  // indices) at shards[0].w, the weight scale already folded in.
+  // tensor of 32-value blocks at shards[0].w (type gg: IQ4_NL in Flash-Next
+  // and unsloth's Q4_K_XL and below, Q5_1 / Q8_0 in their Q5 / Q6-Q8 files;
+  // rows of width / 32 blocks), the weight scale already folded in.
   int fmt = 0;
+  int gg = 20;  // GGML_IQ4_NL
   // Where the rows come from (ESPETERO_NGRAM_MODE): 0 ram (the file mapping,
   // pages in the file cache once read), 1 disk (F_NOCACHE preads, every row
   // from the SSD), 2 gpu (the whole table in Metal buffers, rows gathered and
-  // dequantized by q4_ngram_gather; GGUF IQ4_NL tables only).
+  // dequantized by q4_ngram_gather; GGUF IQ4_NL tables only, others read as ram).
   int mode = 0;
   std::vector<id<MTLBuffer>> gpu;
   int64_t gpu_rows_per = 0;

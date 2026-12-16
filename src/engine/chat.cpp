@@ -862,11 +862,14 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   if (g.pre_split > 0) g.pre_hash = fnv(g.pre_split);
   // (Gemma 4's <|channel> is a special token: parsed as one, as the prompt was.)
   // DeepSeek-V4.1's template opens the block with "<think>", no newline.
-  for (const std::string& open : {mk.think_prompt, std::string("<think>")}) {
-    const std::vector<int32_t> think = tok.encode(open, mk.gemma);
-    job.reasoning_open = job.reasoning_open ||
-                         (!think.empty() && ids.size() >= think.size() && std::equal(think.begin(), think.end(), ids.end() - long(think.size())));
-  }
+  // Qwen4's <think> is a special token (Qwen3.5's an ordinary added one): the template's text parsed as
+  // the prompt was, with its special tokens, as well.
+  for (const std::string& open : {mk.think_prompt, std::string("<think>")})
+    for (const bool special : {mk.gemma, true}) {
+      const std::vector<int32_t> think = tok.encode(open, special);
+      job.reasoning_open = job.reasoning_open || (!think.empty() && ids.size() >= think.size() &&
+                                                  std::equal(think.begin(), think.end(), ids.end() - long(think.size())));
+    }
   // A reasoning budget: a reply that reasons this long without closing the block is cut there and
   // continued with the budget message and the close (run_chat_stream). It needs the close as one
   // token, and a reply whose reasoning the prompt opened or (Gemma 4) the model opens with its first

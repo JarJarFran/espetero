@@ -760,6 +760,7 @@ inline void load_q4_mtp_own(Model& m, const SafetensorsSource& src);
 inline void load_q4_mtp_eq(Model& m, const SafetensorsSource& src);
 inline void load_q4_mtp_gguf(Model& m, const std::string& file);
 inline void load_q4_gguf(Model& m, const GGUFSource& src);
+inline void load_q4_mtp_gguf_own(Model& m, const GGUFSource& src);
 
 // A Qwen4-Exp MTP drafter directory (config model_type qwen4_exp_mtp, e.g.
 // Qwen3.8-Flash-Next-MTP-Drafter-MLX-bf16) beside the model, or one level up
@@ -850,11 +851,18 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
           if (vc.present) load_vision(m, vsrc, vc);
         }
       }
-      // llama.cpp's qwen4exp files carry no MTP head here: an MLX drafter
-      // directory or unsloth's MTP GGUF (--mtp PATH, or found nearby: a
-      // drafter directory first, then MTP/mtp-*.gguf).
+      // The MTP head: --mtp PATH (an MLX drafter directory or unsloth's MTP
+      // GGUF), else one found nearby (a drafter directory first, then
+      // MTP/mtp-*.gguf), else the file's own nextn block (Qwen4-35B-A3B's
+      // GGUFs carry one; Flash-Next's do not); --mtp own takes the file's.
+      const bool has_own = text.has("mtp.fc_embedding.weight") && text.has("mtp.layers.0.mlp.gate.weight");
       std::string head = mtp.empty() ? find_q4_drafter(path) : mtp;
       if (mtp.empty() && head.empty()) head = find_mtp(path);
+      if (mtp == "own" || (mtp.empty() && head.empty() && has_own)) {
+        if (!has_own) fail("--mtp own: " + path + " has no nextn block");
+        load_q4_mtp_gguf_own(m, text);
+        return;
+      }
       if (head.empty() || head == "none") return;
       if (ends_with(head, ".gguf")) load_q4_mtp_gguf(m, head);
       else load_q4_mtp(m, head);
