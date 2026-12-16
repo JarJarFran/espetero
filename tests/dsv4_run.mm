@@ -97,6 +97,17 @@ int main(int argc, char** argv) {
       std::fclose(f);
       return 0;
     }
+    // DS4_RUN_REPEAT=n: the prompt's prefill n - 1 times first in a slot of its own (warms the expert cache: the
+    // measured prefill after them reads nothing a warm server would not)
+    for (int r = 1, rep = std::getenv("DS4_RUN_REPEAT") ? std::atoi(std::getenv("DS4_RUN_REPEAT")) : 1; r < rep; ++r) {
+      const int s0 = m->slot_alloc();
+      TreeSpec w;
+      w.parent = -1, w.save = s0, w.root = ids.data(), w.root_len = int(ids.size()), w.score_root = true;
+      auto tw = std::chrono::steady_clock::now();
+      m->run({w});
+      std::printf("prefill %d of the repeats: %.1f s\n%s\n", r, ms(tw) / 1e3, m->profile_json().c_str());
+      m->slot_free(s0);
+    }
     const int s = m->slot_alloc();
     TreeSpec t;
     t.parent = -1;
@@ -108,9 +119,17 @@ int main(int argc, char** argv) {
     t.out_argmax = &arg;
     t.topk = 5;
     t.temperature = 1.0f;
+    // DS4_RUN_PLOGITS=file: the prefill's last-position logits (fp32), for the reference comparisons
+    const char* plog = std::getenv("DS4_RUN_PLOGITS");
+    if (plog) t.want_logits = true;
     auto t1 = std::chrono::steady_clock::now();
     m->run({t});
     const double pf = ms(t1);
+    if (plog)
+      if (FILE* f = std::fopen(plog, "wb")) {
+        std::fwrite(m->logits(0, 0), 4, size_t(m->info().vocab), f);
+        std::fclose(f);
+      }
     TopK k = m->topk(0, 0);
     // DS4_RUN_HASH=1: a hash of every logit after the prefill and each step (exact comparisons between runs).
     static const bool want_hash = std::getenv("DS4_RUN_HASH") && std::atoi(std::getenv("DS4_RUN_HASH")) != 0;

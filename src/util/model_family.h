@@ -49,7 +49,7 @@ inline bool mlx_type_supported(std::string_view t) {
 }
 
 inline bool gguf_arch_supported(std::string_view a) {
-  return a == "qwen35" || a == "qwen35moe" || a == "gemma4" || a == "qwen4exp" || a == "glm5-next";
+  return a == "qwen35" || a == "qwen35moe" || a == "gemma4" || a == "qwen4exp" || a == "glm5-next" || a == "deepseek41";
 }
 
 inline std::string unsupported_mlx(const std::string& path, const std::string& model_type) {
@@ -65,7 +65,7 @@ inline std::string unsupported_gguf(const std::string& path, const std::string& 
   return path + ": GGUF architecture '" + arch + "' is not supported by Espetero " + kVersion +
          "; it runs the Qwen3.5 family (qwen35, qwen35moe: Qwen3.5, Qwen3.6, Qwen3.8, and finetunes such as "
          "Ornith 1.5), Qwen3.8-Flash-Next (qwen4exp; MLX: qwen4_exp), Gemma 4 (gemma4: 31B, 26B-A4B, 12B) and "
-         "GLM-5.3-Flash (glm5-next); "
+         "GLM-5.3-Flash (glm5-next), DeepSeek-V4.1 (deepseek41); "
          "LFM2 / LFM2-VL (lfm2, lfm2_vl) and Cloudflare Clef classifiers run from MLX directories";
 }
 

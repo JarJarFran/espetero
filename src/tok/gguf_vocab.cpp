@@ -113,7 +113,7 @@ std::unique_ptr<Tokenizer> Tokenizer::from_vocab(std::vector<std::string> tokens
                                                  const std::vector<std::string>& merges, const std::string& pre) {
   const auto pattern = tok::split_pattern_from_gguf_pre(pre);
   if (!pattern)
-    fail("unsupported tokenizer.ggml.pre '" + pre + "' (supported: qwen35, qwen2, deepseek-r1-qwen, llama3, llama-bpe, glm4, glm5, lfm2)");
+    fail("unsupported tokenizer.ggml.pre '" + pre + "' (supported: qwen35, qwen2, deepseek-r1-qwen, deepseek-v3, llama3, llama-bpe, glm4, glm5, lfm2)");
   if (!types.empty() && types.size() != tokens.size()) fail("token_type count does not match the token count");
 
   tok::BuildInput in;
@@ -121,7 +121,8 @@ std::unique_ptr<Tokenizer> Tokenizer::from_vocab(std::vector<std::string> tokens
   // Match the reference tokenizer.json of these families: Qwen normalizes to NFC
   // and merges strictly; Llama-3 has no normalizer and uses ignore_merges.
   const bool llama = *pattern == tok::SplitPattern::kLlama3 || *pattern == tok::SplitPattern::kLfm2;  // LFM2: as Llama-3
-  in.nfc = !llama;
+  // DeepSeek-V3 / V4.1's tokenizer.json has an empty normalizer sequence: no NFC either.
+  in.nfc = !llama && *pattern != tok::SplitPattern::kDeepSeekV3;
   in.ignore_merges = llama;
   if (pre == "qwen4") in.nfc = false;  // Qwen4's tokenizer.json has no normalizer (docs/qwen4_exp.md 11.3)
   size_t total = 0;

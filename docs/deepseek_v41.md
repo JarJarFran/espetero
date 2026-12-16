@@ -401,3 +401,120 @@ sequences per pass all give bit-identical logits that way; `build/dsv4_run` with
 `DS4_RUN_LOGITS=file` writes every decode step's logits and `DS4_RUN_SUM=1` one
 profile over all steps. (`make` builds only
 `build/espetero`; `make build/dsv4_run` for the driver.)
+
+## 10. GGUF (llama.cpp's `deepseek41`)
+
+Espetero also runs DeepSeek-V4.1 from the GGUF files of llama.cpp's converter
+(b13263, `conversion/deepseek41.py`) and their requantizations, such as
+orcarouter/DeepSeek-V4.1-Flash-1214-abliterated-GGUF (Mix-256G: 346 GB in 7
+parts; Mix-128G). The decoder is the one above; only the weights' formats, the
+expert cache's slots and where the Engram constants come from differ.
+
+    espetero serve --model .../Mix-256G/DeepSeek-V4.1-Flash-1214-abliterated-Mix-256G-00001-of-00007.gguf
+
+Any part (or the directory) names the model; `NativeModel::load` picks
+`Dsv4Model` for `general.architecture` `deepseek41`. The vision projector is the
+`mmproj*.gguf` next to the parts or one directory up (the repository's layout;
+BF16 before F16), or `--mmproj PATH|none`.
+
+* **Tensors**: llama.cpp's names (`blk.N.attn_q_a`, `attn_q_b`, `attn_kv`,
+  `attn_output_a` / `_b`, `attn_sinks`, `attn_q_a_norm`, `attn_kv_a_norm`,
+  `hc_{attn,ffn}_{fn,base,scale}`, `attn_compressor_{kv,gate,norm}`,
+  `indexer.{attn_k,k_norm,attn_q_b,proj}`, `ffn_gate_inp` (F32), `exp_probs_b`
+  (`_vl`), `ffn_{gate,up,down}_shexp`, `ffn_{gate,up,down}_exps` [E][N][K],
+  `engram_kv`, `engram_gate` (q_weight · k_weight, folded, F32 [4][D]),
+  `per_layer_token_embd`, `token_embd`, `output`, `output_norm`). Every matrix
+  keeps its own type as stored: fp32 and bf16 run through the ds4 GEMVs, every
+  ggml type through `gguf_gemv_*` (86_glm5.metal: a piece of 32 values decoded
+  in registers exactly as ggml's `dequantize_row_*`; MXFP4, IQ4_NL, BF16, F16
+  and F32 added to the GLM-5 kernels' Q8_0, K-quants, IQ2_S/XS, IQ3_XXS/S,
+  IQ4_XS). Shared gate and up are stacked when their types agree (one GEMV),
+  else two GEMVs into the halves of the same rows.
+* **MXFP4** (ggml type 39, 17 bytes per 32: one e8m0, 16 bytes of e2m1): byte j
+  holds value j in its low nibble and value j + 16 in its high one (DeepSeek's
+  checkpoint packs values 2i, 2i + 1 into byte i: `repack_mxfp4_blocks` moves
+  the bits); ggml's `kvalues_mxfp4` are twice the e2m1 values, so the scale is
+  2^(e − 128). Exact against gguf-py's dequantizer (below).
+* **Prefill** (more than 16 rows): `gguf_gemm_*` and the routed experts'
+  `gguf_xgemm_*` (86b_dsv4_gguf.metal), ds4's 64 x 64 tiles with each weight
+  row's piece decoded by one thread per K step of 32, **half operands** and
+  fp32 accumulation (llama.cpp's `mul_mm` numerics; ~5·10⁻⁴ relative on the
+  synthetic model). fp32 operands are exact but ran at a sixth of the speed on
+  the M4 Max (`ESPETERO_DS4_GGUF_F32TILES=1`; `ESPETERO_DS4_GGUF_GEMV=1`: the
+  GEMVs for every row count).
+* **Routed experts**: three reads per expert (gate, up and down are separate
+  tensors, possibly in different parts), each into its page-aligned place in the
+  slot; one `gguf_xgemv` / `gguf_xgemm` dispatch per matrix (types differ by
+  layer and projection: Mix-256G has MXFP4 in layers 24–30 and 32 and in some
+  down projections, IQ2_S gate / up in 0–3, 6, 7, IQ3_XXS / IQ3_S elsewhere).
+* **Expert cache with slots of several sizes**: a layer's expert size depends
+  on its types (12–19 MB in Mix-256G). Layers whose experts are within 8 % of
+  each other share a class sized for the largest; classes of fewer than 4
+  layers join the next larger one. Each class has its own LRU over its own
+  slots, and the cache is shared out so every class keeps the same fraction of
+  its layers' experts (at least one layer's worth). One class of equal slots
+  sized for the largest expert would hold ~22 % fewer experts. Streaming,
+  prefetch, the warm file and pass-aware eviction work per class.
+* **Engram**: the GGUF holds one table, `per_layer_token_embd` (every Engram
+  layer's rows concatenated; IQ4_NL rows of 256 in Mix-256G, 144 bytes), and
+  the constants of `tools/dsv4_engram_prep.py` in its metadata:
+  `deepseek41.engram.token_map` (129,280 → 99,092 ids), `engram.pad_token_id`,
+  `ple.layers`, `ple.ngram_size`, `ple.heads_per_ngram`, `ple.layer_multipliers`,
+  `ple.head_offsets` (absolute rows) and `ple.head_vocab_sizes` (the primes). No
+  `espetero_engram.bin` is needed. Rows are read as stored and decoded on the GPU
+  (`gguf_engram_rows_*`).
+* **Activation rounding**: llama.cpp does not emulate `act_quant` (fp8 inputs of
+  the quantized matmuls, fp8 window KV, fp4 compressed KV and index keys), so on
+  GGUF files Espetero does not either; `ESPETERO_DS4_GGUF_QUANT=1` puts the
+  roundings back.
+* **Tokenizer and template** from the GGUF: `tokenizer.ggml.pre` `deepseek-v3`
+  (the same pieces as tokenizer.json's, now without NFC, as its empty normalizer),
+  and the embedded chat template (unsloth's port, DSML tool calls, `thinking_mode`
+  chat / thinking, `reasoning_effort`). The template drops the reasoning of earlier
+  turns itself (`drop_thinking`, llama-server's `--no-reasoning-preserve`), and
+  renders DeepSeek's `encoding/encoding.py` golden cases identically
+  (`tests/ref/dsv41_template_check.py`: cases 1–2, both modes; 3–5 use roles and
+  image paths outside the OpenAI API). Requests choose the mode with
+  `chat_template_kwargs.thinking_mode` (or `enable_thinking`).
+* **Vision** (`deepseek41v` mmproj): `v.patch_embd`, `v.blk.N.{ln1,ln2,attn_qkv,
+  attn_out,ffn_gate,ffn_up,ffn_down}`, `v.post_ln`, `mm.1` / `mm.2` (the aligner),
+  `v.image_newline`, `v.token_embd.img_start` / `img_end`, held as bf16 like the
+  safetensors tower (gate | up stacked back into the fused w1). The image token
+  is `<｜deepseek_image｜>`'s id in the GGUF vocabulary. On carrots.jpeg the
+  preprocessed pixels and the 444 run embeddings are bit-identical to the
+  safetensors path (an mmproj written from the 1017 checkpoint with llama.cpp's
+  names and types, `tests/ref/dsv41_mmproj_from_hf.py`).
+* DSpark is not in these files: off.
+
+**Parity** (`tests/dsv41_gguf_parity.sh`): a synthetic 6-layer deepseek41 GGUF
+in the Mix-256G types (`tests/ref/dsv41_gguf_fake.py`: random blocks, every code
+valid; layers 0–5 with IQ2_S / IQ3_S / IQ3_XXS / MXFP4 experts, gate and up of
+different types in one layer, Q5_K / Q8_0 dense, shared gate and up of different
+types, IQ4_NL Engram table, Q6_K embeddings; one file and 3 parts with a layer's
+experts in two) against `tools/dsv4_ref.py` on the same GGUF dequantized by
+gguf-py (b13263), Espetero's routes forced, per layer:
+
+| run | residual streams, relative | logits |
+|:--|:--|:--|
+| 12 tokens (decode GEMVs) | 5·10⁻⁷ – 1·10⁻⁶ | 8·10⁻⁷, same top 5 |
+| 300 tokens, GEMVs, half the experts cached | 5·10⁻⁷ – 6·10⁻⁷ | 6·10⁻⁷ |
+| 300 tokens, fp32 tiles | 6·10⁻⁷ – 9·10⁻⁷ | 7·10⁻⁷ |
+| 300 tokens, half tiles (default) | 5·10⁻⁴ – 9·10⁻⁴ | 3·10⁻⁴, same top 5 |
+| one decode step after 300 | | 8·10⁻⁶ |
+
+**Speed** of the kernels on a 4-layer model of the real sizes (384 experts of
+2304, 64 heads, Mix-256G types; `--real 4`; M4 Max, every expert cached,
+`tests/dsv41_gguf_bench.sh`): prefill of 4,500 tokens 1.6 s for the 3 layers that
+run every row (half tiles; fp32 tiles 7.7 s, GEMVs 23.5 s), ≈ 0.5 s a layer: an
+estimated ~12 s of GPU for the 40 layers with the encoder-decoder (the safetensors
+model: ~13 s, from §5's 57 s for 19.7 K tokens); decode 5.9 ms per token for 4 layers, 1.1 ms a layer of GPU work
+(dispatches timed alone: dense GEMVs 0.58 ms a layer, ~240 GB/s, routed experts
+0.5 ms), against 1.05 ms for the FP8 model. The reads: Mix-256G's experts are
+~22 % smaller than the FP8 / FP4 ones (≈ 225 GB against 289 GB).
+
+Switches: `ESPETERO_DS4_GGUF_QUANT=1`, `ESPETERO_DS4_GGUF_F32TILES=1`,
+`ESPETERO_DS4_GGUF_GEMV=1`, `ESPETERO_DS4_CACHE_MB=n` (tests: an expert cache
+under 1 GB). Tests: `tests/dsv41_gguf_parity.sh`, `tests/dsv41_gguf_serve.sh`
+(`espetero serve` end to end: chat, thinking, a tool call, images;
+`ENCODING=…` adds the template check), `tests/dsv41_gguf_vision_parity.sh`,
+`tests/dsv41_gguf_bench.sh`, `tests/dsv41_gguf_profile.sh`.

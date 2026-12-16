@@ -259,22 +259,35 @@ struct Ckpt {
 };
 
 // ---------------------------------------------------------------- weights
-struct Mat8 {  // fp8 e4m3 [N, K], e8m0 scales [N/32, K/32]
+// Matrix formats (Dsv4Model::gemv): 0 fp8 e4m3 + e8m0 32 x 32 scales, 2 bf16, 3 fp32; kGG + t: a GGUF matrix of
+// ggml type t as stored (gguf_gemv_*, decoded in registers exactly as ggml's dequantize_row_*).
+constexpr int kGG = 100;
+struct Mat8 {  // fp8 e4m3 [N, K], e8m0 scales [N/32, K/32] (or another format: fmt)
   Buf w, s;
   int N = 0, K = 0;
+  int fmt = 0;
 };
-struct MatB {  // bf16 [N, K]
+struct MatB {  // bf16 [N, K] (or another format: fmt)
   Buf w;
   int N = 0, K = 0;
+  int fmt = 2;
 };
 struct XLoc {  // a routed expert in the checkpoint: w1 | w2 | w3 codes, then w1 | w2 | w3 scales
   int file = -1;
   uint64_t w = 0, s = 0;
 };
+// GGUF: one matrix of a layer's routed experts (ffn_{gate,up,down}_exps, [E][N][K] of ggml type t): expert e's
+// rows at off + e * bytes in its file, at woff in the expert's cache slot (gate | up | down, 256-byte aligned).
+struct GXMat {
+  int t = -1, N = 0, K = 0, file = -1;
+  uint64_t off = 0, bytes = 0, woff = 0;
+};
 struct ETable {  // an Engram n-gram table: fp8 rows [rows, hd], e8m0 scales [rows, hd / 32]
   int file = -1;
   uint64_t w = 0, s = 0;
   int64_t rows = 0;
+  int gg = -1;     // GGUF: the rows' ggml type (one table for every Engram layer, per_layer_token_embd)
+  uint64_t rb = 0; // GGUF: bytes per row
 };
 
 struct LayerW {
@@ -292,7 +305,10 @@ struct LayerW {
   MatB gate;
   Buf gate_bias, gate_bias_vl;  // the VL bias picks the experts of image-span rows
   Mat8 sh13, sh2;  // shared expert: [w1; w3] stacked, w2
+  Mat8 sh3;        // GGUF: w3 on its own when its type is not w1's (sh13 is then w1 only)
   std::vector<XLoc> x;
+  GXMat gx[3];            // GGUF: gate, up, down of the routed experts
+  uint64_t xbytes = 0;    // GGUF: bytes of one expert's slot
   int eg = -1;  // Engram index, -1: none
   Mat8 e_wkv;
   Buf e_wqk;
@@ -364,9 +380,20 @@ inline void engram_rows(const EngramConst& e, int g, const int64_t* tokens, int6
 // ---------------------------------------------------------------- expert cache
 // Slots of one expert each (w1 | w2 | w3 codes, then scales, as in the file)
 // in GPU-private buffers; LRU over (layer, expert).
+// GGUF files give each layer's experts their own types, so their sizes differ: the slots come in classes of one
+// size (a class serves the layers whose experts fit it), each with its own LRU over its own slots.
 struct ExpertCache {
   size_t slot_bytes = 0, wbytes = 0, sbytes = 0;
   int per_buf = 0, n = 0;
+  struct Cls {
+    size_t bytes = 0;  // slot size
+    int s0 = 0, n = 0; // slots [s0, s0 + n)
+    int layers = 0;
+  };
+  std::vector<Cls> cls;          // one class (every slot slot_bytes) for the safetensors checkpoint
+  std::vector<int> lcls;         // layer -> class
+  std::vector<uint8_t> spart;    // GGUF classes: slot -> buffer
+  std::vector<size_t> soff;      // and byte offset in it
   std::vector<id<MTLBuffer>> bufs;
   std::vector<int> key;          // slot -> layer * E + expert, -1 free
   std::vector<uint64_t> stamp;   // slot -> last use
@@ -383,10 +410,11 @@ struct ExpertCache {
   uint64_t hits = 0, misses = 0;
   double read_ms = 0, read_gb = 0;
 
-  Buf slot(int s) const { return Buf{bufs[size_t(s / per_buf)], size_t(s % per_buf) * slot_bytes}; }
-  int part(int s) const { return s / per_buf; }
-  size_t offset(int s) const { return size_t(s % per_buf) * slot_bytes; }
-  uint8_t* host_ptr(int s) const { return host[size_t(s / per_buf)] + offset(s); }
+  int part(int s) const { return soff.empty() ? s / per_buf : int(spart[size_t(s)]); }
+  size_t offset(int s) const { return soff.empty() ? size_t(s % per_buf) * slot_bytes : soff[size_t(s)]; }
+  Buf slot(int s) const { return Buf{bufs[size_t(part(s))], offset(s)}; }
+  uint8_t* host_ptr(int s) const { return host[size_t(part(s))] + offset(s); }
+  const Cls& cls_of(int layer) const { return cls[size_t(lcls.empty() ? 0 : lcls[size_t(layer)])]; }
 };
 
 // ---------------------------------------------------------------- sequence slots

@@ -706,6 +706,19 @@ Geometry geometry_from_gguf(const GgufHeader& h) {
   Geometry g;
   const std::string arch = h.get_string("general.architecture", "");
   const std::string a = arch + ".";
+  if (arch == "deepseek41") {  // DeepSeek-V4.1 (impl/dsv4_model.h): a model of its own, none of the Qwen3.5 checks
+    g.ds4 = true;
+    g.D = int(h.get_int(a + "embedding_length", 0));
+    g.L = int(h.get_int(a + "block_count", 0));
+    g.H = int(h.get_int(a + "attention.head_count", 0));
+    g.E = int(h.get_int(a + "expert_count", 0));
+    g.k = int(h.get_int(a + "expert_used_count", 0));
+    g.Ie = int(h.get_int(a + "expert_feed_forward_length", 0));
+    for (const Tensor& t : h.tensors)
+      if (t.name == "token_embd.weight" && t.shape.size() == 2) g.V = int(t.shape[1]);
+    g.known = g.D > 0 && g.L > 0 && g.V > 0;
+    return g;
+  }
   if (arch == "gemma4") {
     // Gemma 4: the per-layer arrays are not read here; each layer's
     // kind and KV heads come from its attention matrices (q: H x head size,
@@ -861,6 +874,22 @@ Footprint footprint_gguf(const FileRef& model, const FileRef* mmproj, const File
   if (b.tied && b.embed_type >= 0)  // a tied LM head is a second, GEMM-layout copy of the embedding
     f.weights += b.embed_type == 0 ? b.embed_elements * 2 : gguf_engine_bytes(b.embed_type, b.embed_elements);
   f.base = f.weights;
+  if (f.geo.ds4) {  // DeepSeek-V4.1: the routed experts and the Engram table stay on the SSD; the rest as stored
+    static const std::map<int, std::pair<int, int>> blk = {  // ggml type -> (values, bytes) per block
+        {0, {1, 4}},     {1, {1, 2}},      {30, {1, 2}},     {8, {32, 34}},    {10, {256, 84}},  {11, {256, 110}},
+        {12, {256, 144}}, {13, {256, 176}}, {14, {256, 210}}, {16, {256, 66}},  {17, {256, 74}},  {18, {256, 98}},
+        {19, {256, 50}},  {20, {32, 18}},   {21, {256, 110}}, {22, {256, 82}},  {23, {256, 136}}, {29, {256, 56}},
+        {39, {32, 17}}};
+    f.weights = f.streamed = 0;
+    for (const Tensor& t : h.tensors) {
+      const auto it = blk.find(t.gguf_type);
+      const int64_t bytes = it == blk.end() ? t.elements() : t.elements() / it->second.first * it->second.second;
+      if (contains(t.name, "_exps.") || t.name == "per_layer_token_embd.weight") f.streamed += bytes;
+      else f.weights += bytes;
+    }
+    f.base = f.weights;
+    f.mtp = 0;
+  }
   f.arch = arch;
   f.quant = file_type_name(h.get_int("general.file_type", -1));
   if (f.quant.empty() || b.dense_elements > b.quant_elements) f.quant = b.dense_elements > b.quant_elements ? b.dense_type : dominant(b.by_type);

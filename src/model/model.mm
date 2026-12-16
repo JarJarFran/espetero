@@ -1232,6 +1232,9 @@ std::unique_ptr<NativeModel> NativeModel::load(const std::string& path, const Lo
       native::GGUFFile g(gguf_split::first(path), true);  // the metadata part only
       if (g.get_string("general.architecture", "") == "glm5-next")
         return std::make_unique<native::glm5::Glm5Model>(native::dirname_of(path), options, kernel_source_text());
+      // DeepSeek-V4.1 GGUF (llama.cpp's deepseek41): its parts hold everything (impl/dsv4_model.h)
+      if (g.get_string("general.architecture", "") == "deepseek41")
+        return std::make_unique<native::ds4::Dsv4Model>(path, options, kernel_source_text());
     }
     return std::make_unique<MetalModel>(path, options);
   }

@@ -8,7 +8,11 @@
 #pragma once
 
 #include <array>
+#include <cctype>
 #include <condition_variable>
+#include <dirent.h>
+#include <map>
+#include <mutex>
 #include <deque>
 #include <thread>
 #include <unordered_set>
@@ -16,8 +20,10 @@
 #include <sys/sysctl.h>
 
 #include "../api.h"
+#include "../../util/gguf_split.h"
 #include "../../util/paths.h"
 #include "dsv4.h"
+#include "gguf.h"
 
 namespace espetero::native::ds4 {
 
@@ -36,8 +42,11 @@ class Dsv4Model final : public NativeModel {
         sys_avail = (double(vs.free_count) + double(vs.inactive_count) + double(vs.speculative_count) +
                      double(vs.purgeable_count)) * double(vm_kernel_page_size);
     }
-    const json::Value root = json::parse(read_file(path + "/config.json"));
-    c_ = read_cfg(root);
+    gguf_ = is_gguf(path);
+    if (gguf_) open_gguf(path);  // llama.cpp's deepseek41 files: config, tensors and Engram constants from the GGUF
+    else c_ = read_cfg(json::parse(read_file(path + "/config.json")));
+    nq_ = env_on("ESPETERO_DS4_NOQUANT") ||
+          (gguf_ && !env_on("ESPETERO_DS4_GGUF_QUANT"));  // llama.cpp does not round activations to fp8 / fp4
     rt_.init(kernels);
     rt_.serial = true;
     {  // ESPETERO_CHECK_FINITE's reports
@@ -54,8 +63,12 @@ class Dsv4Model final : public NativeModel {
     }
     no_engram_ = env_on("ESPETERO_DS4_NO_ENGRAM");
     want_vision_ = o.vision;
-    ck_.open(path, partial_);
-    eng_ = read_engram_const(path + "/espetero_engram.bin", c_);
+    mmproj_ = o.mmproj;
+    gguf_path_ = path;
+    if (!gguf_) {
+      ck_.open(path, partial_);
+      eng_ = read_engram_const(path + "/espetero_engram.bin", c_);
+    }
     max_ctx_ = std::max(256, o.max_ctx > 0 ? o.max_ctx : 32768);
     // Rows of a pass (a prompt up to T_ tokens runs as one, layer by layer) and
     // of a GPU sub-chunk (P_).
@@ -94,8 +107,10 @@ class Dsv4Model final : public NativeModel {
           std::fprintf(stderr, "deepseek_v41: only %.1f GB of memory available for the expert cache (%.1f GB free "
                                "before loading): every token will read most experts from the SSD\n", gb, sys_avail / 1e9);
       }
-      const double all = double(c_.L) * c_.E * double(xc_.slot_bytes) / 1e9;
+      double all = 0;
+      for (int l = 0; l < c_.L; ++l) all += double(c_.E) * double(expert_bytes(l)) / 1e9;
       gb = std::max(1.0, std::min(gb, all));
+      if (const char* v = std::getenv("ESPETERO_DS4_CACHE_MB")) gb = std::atof(v) / 1e3;  // tests: a cache smaller than 1 GB
       make_cache(gb);
       if (!partial_) {
         uint64_t hsh = 1469598103934665603ull;
@@ -108,11 +123,14 @@ class Dsv4Model final : public NativeModel {
         warm_load();
       }
       std::fprintf(stderr, "deepseek_v41: %.1f GB of weights in memory, %d of %d experts (%.1f GB) cached in GPU memory, "
-                           "the rest read from the SSD; Engram tables (%.0f GB) read from the SSD\n",
-                   wgb, xc_.n, c_.L * c_.E, double(xc_.n) * double(xc_.slot_bytes) / 1e9, engram_gb_);
+                           "the rest read from the SSD; Engram tables (%.0f GB) read from the SSD%s\n",
+                   wgb, xc_.n, c_.L * c_.E, cache_gb(), engram_gb_, gguf_ ? " (GGUF)" : "");
+      if (gguf_ && xc_.cls.size() > 1)
+        for (const ExpertCache::Cls& k : xc_.cls)
+          std::fprintf(stderr, "deepseek_v41:   %d layers with %.2f MB experts: %d slots\n", k.layers, double(k.bytes) / 1e6, k.n);
     }
     info_.device = [[rt_.dev name] UTF8String];
-    info_.format = "deepseek_v41";
+    info_.format = gguf_ ? "deepseek_v41 (GGUF)" : "deepseek_v41";
     info_.path = path;
     info_.hidden = c_.D;
     info_.intermediate = c_.IE;
@@ -152,7 +170,7 @@ class Dsv4Model final : public NativeModel {
     info_.load_ms = ms_since(t0);
     json::Value ex = json::Value::object();
     ex.set("expert_cache_slots", xc_.n);
-    ex.set("expert_cache_gb", double(xc_.n) * double(xc_.slot_bytes) / 1e9);
+    ex.set("expert_cache_gb", cache_gb());
     info_.extra = ex;
   }
 
@@ -809,6 +827,610 @@ class Dsv4Model final : public NativeModel {
     return m;
   }
 
+  // ---------------------------------------------------------------- GGUF (llama.cpp's deepseek41, docs §10)
+  // The files of llama.cpp's converter (conversion/deepseek41.py) and their requantizations: the same tensors under
+  // llama.cpp's names, each matrix of its own ggml type (decoded in registers by gguf_gemv_*), the routed experts as
+  // [E][N][K] tensors of a type per layer and projection, every Engram table in one per_layer_token_embd, the Engram
+  // constants (token map, multipliers, primes, offsets) in the metadata.
+  bool gguf_ = false;
+  bool nq_ = false;  // no activation rounding (ESPETERO_DS4_NOQUANT; GGUF files unless ESPETERO_DS4_GGUF_QUANT=1)
+  std::vector<std::unique_ptr<GGUFFile>> gf_;
+  std::unordered_map<std::string, int> gtype_;  // tensor -> ggml type
+  int embed_gg_ = -1;   // token_embd's type (-1: the safetensors' bf16 rows)
+  int head_fmt_ = 2;    // the LM head's gemv format
+  ETable gtab_;         // per_layer_token_embd
+
+  static bool is_gguf(const std::string& path) {
+    if (path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0 && !is_dir(path)) return true;
+    return is_dir(path) && !file_exists(path + "/config.json") && !gguf_in_dir(path).empty();
+  }
+  // The model's first .gguf part in a directory (not an mmproj or MTP file).
+  static std::string gguf_in_dir(const std::string& dir) {
+    std::vector<std::string> v;
+    if (DIR* d = ::opendir(dir.c_str())) {
+      while (dirent* e = ::readdir(d)) {
+        const std::string n = e->d_name;
+        std::string l = n;
+        for (char& ch : l) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (l.size() > 5 && l.compare(l.size() - 5, 5, ".gguf") == 0 && l.rfind("mmproj", 0) != 0 && l.rfind("mtp", 0) != 0)
+          v.push_back(dir + "/" + n);
+      }
+      ::closedir(d);
+    }
+    std::sort(v.begin(), v.end());
+    return v.empty() ? std::string() : gguf_split::first(v[0]);
+  }
+  static const char* gg_suffix(int t) {
+    switch (t) {
+      case GGML_F32: return "f32";
+      case GGML_F16: return "f16";
+      case GGML_BF16: return "bf16";
+      case GGML_Q8_0: return "q8_0";
+      case GGML_Q2_K: return "q2_k";
+      case GGML_Q3_K: return "q3_k";
+      case GGML_Q4_K: return "q4_k";
+      case GGML_Q5_K: return "q5_k";
+      case GGML_Q6_K: return "q6_k";
+      case GGML_IQ2_XS: return "iq2_xs";
+      case GGML_IQ3_XXS: return "iq3_xxs";
+      case GGML_IQ4_NL: return "iq4_nl";
+      case GGML_IQ3_S: return "iq3_s";
+      case GGML_IQ2_S: return "iq2_s";
+      case GGML_IQ4_XS: return "iq4_xs";
+      case GGML_MXFP4: return "mxfp4";
+    }
+    const GGMLTypeInfo* ti = ggml_type_info(t);
+    fail(std::string("deepseek_v41: GGUF type ") + (ti ? ti->name : std::to_string(t).c_str()) + " has no kernel here");
+  }
+  // A kernel name for a ggml type (persistent: the encoder keeps the pointer for its profile).
+  static const char* gg_kernel(const char* prefix, int t) {
+    static std::mutex mu;
+    static std::map<std::string, std::string> names;
+    std::lock_guard<std::mutex> lk(mu);
+    const std::string k = t < 0 ? std::string(prefix) : std::string(prefix) + gg_suffix(t);  // t < 0: prefix is the name
+    auto it = names.find(k);
+    if (it == names.end()) it = names.emplace(k, k).first;
+    return it->second.c_str();
+  }
+  static uint64_t gg_row_bytes(int t, int64_t K, const std::string& n) {
+    const GGMLTypeInfo* ti = ggml_type_info(t);
+    if (!ti) fail("deepseek_v41: GGUF " + n + ": unknown type " + std::to_string(t));
+    if (K % ti->block) fail("deepseek_v41: GGUF " + n + ": rows of " + std::to_string(K) + " are not whole " + ti->name + " blocks");
+    return uint64_t(K / ti->block) * uint64_t(ti->bytes);
+  }
+
+  void open_gguf(const std::string& path) {
+    const std::string first = is_dir(path) ? gguf_in_dir(path) : gguf_split::first(path);
+    const std::vector<std::string> parts = gguf_split::parts(first);
+    for (const std::string& f : parts)
+      if (::access(f.c_str(), R_OK) != 0) fail("deepseek_v41: " + f + " is missing (download incomplete?)");
+    for (const std::string& f : parts) gf_.push_back(std::make_unique<GGUFFile>(f, true));  // each part on its own
+    const GGUFFile& m = *gf_[0];
+    const std::string arch = m.get_string("general.architecture", "");
+    if (arch != "deepseek41") fail("deepseek_v41: " + first + " is a " + arch + " GGUF, not deepseek41");
+    ck_.dir = dirname_of(first);
+    for (size_t i = 0; i < gf_.size(); ++i) {
+      ck_.files.push_back(parts[i]);
+      const int fd = ::open(parts[i].c_str(), O_RDONLY);
+      if (fd < 0) fail("deepseek_v41: cannot open " + parts[i]);
+      ck_.fds.push_back(fd);
+      const int nc = ::open(parts[i].c_str(), O_RDONLY);
+      if (nc >= 0) ::fcntl(nc, F_NOCACHE, 1);
+      ck_.fds_nc.push_back(nc);
+      for (const auto& [n, t] : gf_[i]->tensors()) {
+        TInfo ti;
+        ti.file = int(i), ti.off = t.offset, ti.nbytes = t.nbytes, ti.shape = t.dims;
+        ti.dtype = "GGUF";
+        ck_.t[n] = ti;
+        gtype_[n] = t.type;
+      }
+    }
+    const std::string a = "deepseek41.";
+    auto I = [&](const std::string& k, int64_t d) { return m.get_int(a + k, d); };
+    auto F = [&](const std::string& k, double d) { return m.get_float(a + k, d); };
+    auto ints = [&](const std::string& k) {
+      std::vector<int> v;
+      for (int64_t x : m.get_ints(a + k)) v.push_back(int(x));
+      return v;
+    };
+    Cfg c;
+    c.D = int(I("embedding_length", c.D));
+    c.L = int(I("block_count", c.L));
+    c.H = int(I("attention.head_count", c.H));
+    c.HD = int(I("attention.key_length", c.HD));
+    c.RD = int(I("rope.dimension_count", c.RD));
+    c.QR = int(I("attention.q_lora_rank", c.QR));
+    c.OR = int(I("attention.output_lora_rank", c.OR));
+    c.OG = int(I("attention.output_group_count", c.OG));
+    c.WIN = int(I("attention.sliding_window", c.WIN));
+    c.E = int(I("expert_count", c.E));
+    c.K = int(I("expert_used_count", c.K));
+    {
+      const std::vector<int> ie = ints("expert_feed_forward_length");
+      c.IE = ie.empty() ? int(I("expert_feed_forward_length", c.IE)) : ie[0];
+    }
+    c.NSH = int(I("expert_shared_count", c.NSH));
+    c.IH = int(I("attention.indexer.head_count", c.IH));
+    c.IHD = int(I("attention.indexer.key_length", c.IHD));
+    c.ITOPK = int(I("attention.indexer.top_k", c.ITOPK));
+    c.cand_src = int(I("attention.indexer.candidate_source_layer", -1));
+    c.cand_blocks = c.cand_src >= 0 ? int(I("attention.indexer.candidate_top_k_blocks", 0)) : 0;
+    c.cand_bs = c.cand_src >= 0 ? int(I("attention.indexer.candidate_block_size", 0)) : 0;
+    c.hc = int(I("hyper_connection.count", c.hc));
+    c.hc_iters = int(I("hyper_connection.sinkhorn_iterations", c.hc_iters));
+    c.hc_eps = float(F("hyper_connection.epsilon", c.hc_eps));
+    c.eps = float(F("attention.layer_norm_rms_epsilon", c.eps));
+    c.route_scale = float(F("expert_weights_scale", c.route_scale));
+    {
+      const std::vector<double> sw = m.get_floats(a + "swiglu_clamp_exp");
+      c.swiglu = sw.empty() ? float(F("swiglu_clamp_exp", c.swiglu)) : float(sw[0]);
+      for (double x : sw)
+        if (float(x) != c.swiglu) fail("deepseek_v41: GGUF swiglu_clamp_exp differs between layers (not supported)");
+    }
+    c.ratio = ints("attention.compress_ratios");
+    c.kv_src = ints("attention.kv_source_layers");
+    c.idx_src = ints("attention.indexer.source_layers");
+    c.engram_layers = ints("ple.layers");
+    c.eng_heads = int(I("ple.heads_per_ngram", c.eng_heads));
+    c.eng_hd = int(I("embedding_length_per_layer_input", c.eng_hd));
+    c.eng_max_n = int(I("ple.ngram_size", c.eng_max_n));
+    c.rope_theta = F("rope.freq_base", c.rope_theta);
+    c.crope_theta = F("attention.compress_rope_freq_base", c.crope_theta);
+    c.rope_factor = F("rope.scaling.factor", c.rope_factor);
+    c.beta_fast = F("rope.scaling.yarn_beta_fast", c.beta_fast);
+    c.beta_slow = F("rope.scaling.yarn_beta_slow", c.beta_slow);
+    c.orig_len = int(I("rope.scaling.original_context_length", c.orig_len));
+    c.bos = int(m.get_int("tokenizer.ggml.bos_token_id", c.bos));
+    c.eos = int(m.get_int("tokenizer.ggml.eos_token_id", c.eos));
+    c.n_mtp = 0;  // no DSpark in these files
+    {
+      const auto it = ck_.t.find("token_embd.weight");
+      if (it == ck_.t.end() || it->second.shape.size() != 2) fail("deepseek_v41: GGUF without token_embd");
+      c.V = int(it->second.shape[1]);
+    }
+    if (I("expert_gating_func", 4) != 4) fail("deepseek_v41: GGUF expert gating is not sqrtsoftplus");
+    if (I("hash_layer_count", 0) != 0) fail("deepseek_v41: GGUF with hash-routed layers (DeepSeek-V4) is not supported");
+    if (int(c.ratio.size()) < c.L) fail("deepseek_v41: GGUF compress_ratios has fewer entries than layers");
+    if (c.HD != 512 || c.hc != 4 || c.IHD != 128 || c.IH > 32 || c.K > 8 || c.E > 512 || c.RD != 64 || c.D % 256)
+      fail("deepseek_v41: unsupported GGUF geometry");
+    c_ = c;
+    // Engram constants (deepseek41.py set_gguf_parameters): absolute row offsets into the one table
+    if (!c.engram_layers.empty()) {
+      EngramConst e;
+      const std::vector<int64_t> map = m.get_ints(a + "engram.token_map");
+      const std::vector<int64_t> mult = m.get_ints(a + "ple.layer_multipliers");
+      const std::vector<int64_t> offs = m.get_ints(a + "ple.head_offsets");
+      const std::vector<int64_t> primes = m.get_ints(a + "ple.head_vocab_sizes");
+      e.layers = int(c.engram_layers.size()), e.max_n = c.eng_max_n, e.heads = c.eng_heads;
+      const size_t per = size_t((e.max_n - 1) * e.heads);
+      if (map.empty() || mult.size() != size_t(e.layers * e.max_n) || primes.size() != size_t(e.layers) * per ||
+          offs.size() != primes.size())
+        fail("deepseek_v41: GGUF Engram metadata is inconsistent");
+      e.vocab = int(map.size());
+      e.map.resize(map.size());
+      int64_t cv = 0;
+      for (size_t i = 0; i < map.size(); ++i) e.map[i] = uint32_t(map[i]), cv = std::max(cv, map[i] + 1);
+      e.cvocab = int(cv);
+      const int64_t pad_id = I("engram.pad_token_id", 2);
+      if (pad_id < 0 || pad_id >= int64_t(map.size())) fail("deepseek_v41: GGUF Engram pad token out of range");
+      e.pad = int(map[size_t(pad_id)]);
+      e.mult = mult, e.primes = primes, e.offs = offs;
+      for (int64_t p : primes)
+        if (p < 2) fail("deepseek_v41: GGUF Engram bucket count < 2");
+      eng_ = std::move(e);
+    }
+  }
+
+  int gg_type(const std::string& n) const {
+    const auto it = gtype_.find(n);
+    if (it == gtype_.end()) fail("deepseek_v41: GGUF tensor " + n + " missing");
+    return it->second;
+  }
+  // A vector of n floats (F32, F16 or BF16 in the file).
+  Buf gvec(const std::string& n, size_t cnt) {
+    const TInfo& t = ck_.at(n);
+    const int ty = gg_type(n);
+    std::vector<uint8_t> tmp(size_t(t.nbytes));
+    ck_.read(t, tmp.data());
+    std::vector<float> f(cnt);
+    if (ty == GGML_F32 && t.nbytes == 4 * cnt) std::memcpy(f.data(), tmp.data(), 4 * cnt);
+    else if (ty == GGML_BF16 && t.nbytes == 2 * cnt)
+      for (size_t i = 0; i < cnt; ++i) f[i] = bf16_to_f32(reinterpret_cast<const uint16_t*>(tmp.data())[i]);
+    else if (ty == GGML_F16 && t.nbytes == 2 * cnt)
+      for (size_t i = 0; i < cnt; ++i) f[i] = h2f(tmp.data() + 2 * i);
+    else
+      fail("deepseek_v41: GGUF " + n + ": " + std::to_string(t.nbytes) + " bytes of type " + std::to_string(ty) + ", expected " +
+           std::to_string(cnt) + " floats");
+    return rt_.arena->copy(f.data(), 4 * cnt);
+  }
+  // A matrix [N, K] (ggml dims [K, N, ...]) as stored: fp32 and bf16 through the ds4 GEMVs, the rest gguf_gemv_*.
+  int gfmt(const std::string& n, int N, int K) const {
+    const TInfo& t = ck_.at(n);
+    const int ty = gg_type(n);
+    int64_t rows = 1;
+    for (size_t i = 1; i < t.shape.size(); ++i) rows *= t.shape[i];
+    if (t.shape.empty() || t.shape[0] != K || rows != N)
+      fail("deepseek_v41: GGUF " + n + " is not [" + std::to_string(N) + ", " + std::to_string(K) + "]");
+    if (gg_row_bytes(ty, K, n) * uint64_t(N) != t.nbytes) fail("deepseek_v41: GGUF " + n + ": wrong size");
+    if (K % 32) fail("deepseek_v41: GGUF " + n + ": rows not a multiple of 32");
+    const int fmt = ty == GGML_F32 ? 3 : ty == GGML_BF16 ? 2 : kGG + ty;
+    if (fmt >= kGG) gg_suffix(ty);  // fails early for a type without a kernel
+    return fmt;
+  }
+  Mat8 gmat(const std::string& n, int N, int K) {
+    Mat8 m;
+    m.N = N, m.K = K;
+    m.fmt = gfmt(n, N, K);
+    const TInfo& t = ck_.at(n);
+    m.w = rt_.arena->alloc(size_t(t.nbytes));
+    ck_.read(t, ptr(m.w));
+    return m;
+  }
+  MatB gmatb(const std::string& n, int N, int K) {
+    const Mat8 a = gmat(n, N, K);
+    MatB b;
+    b.w = a.w, b.N = N, b.K = K, b.fmt = a.fmt;
+    return b;
+  }
+
+  void load_layer_gguf(LayerW& w, int l) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    const int D = c_.D, W4 = 4 * D;
+    w.nE = c_.E, w.topk = c_.K;
+    w.attn_norm = gvec(p + "attn_norm.weight", size_t(D));
+    w.ffn_norm = gvec(p + "ffn_norm.weight", size_t(D));
+    w.hca_fn = gvec(p + "hc_attn_fn.weight", size_t(24) * size_t(W4));
+    w.hca_base = gvec(p + "hc_attn_base.weight", 24);
+    w.hca_scale = gvec(p + "hc_attn_scale.weight", 3);
+    w.hcf_fn = gvec(p + "hc_ffn_fn.weight", size_t(24) * size_t(W4));
+    w.hcf_base = gvec(p + "hc_ffn_base.weight", 24);
+    w.hcf_scale = gvec(p + "hc_ffn_scale.weight", 3);
+    w.q_norm = gvec(p + "attn_q_a_norm.weight", size_t(c_.QR));
+    w.kv_norm = gvec(p + "attn_kv_a_norm.weight", size_t(c_.HD));
+    w.sink = gvec(p + "attn_sinks.weight", size_t(c_.H));
+    w.wq_a = gmat(p + "attn_q_a.weight", c_.QR, D);
+    w.wq_b = gmat(p + "attn_q_b.weight", c_.H * c_.HD, c_.QR);
+    w.wkv = gmat(p + "attn_kv.weight", c_.HD, D);
+    w.wo_a = gmat(p + "attn_output_a.weight", c_.OG * c_.OR, c_.H * c_.HD / c_.OG);
+    w.wo_b = gmat(p + "attn_output_b.weight", D, c_.OG * c_.OR);
+    w.gate = gmatb(p + "ffn_gate_inp.weight", c_.E, D);
+    w.gate_bias = gvec(p + "exp_probs_b.bias", size_t(c_.E));
+    w.gate_bias_vl = ck_.has(p + "exp_probs_b_vl.bias") ? gvec(p + "exp_probs_b_vl.bias", size_t(c_.E)) : w.gate_bias;
+    const int IS = c_.IE * c_.NSH;
+    if (gg_type(p + "ffn_gate_shexp.weight") == gg_type(p + "ffn_up_shexp.weight")) {  // stacked: one GEMV
+      const TInfo &tg = ck_.at(p + "ffn_gate_shexp.weight"), &tu = ck_.at(p + "ffn_up_shexp.weight");
+      w.sh13.fmt = gfmt(p + "ffn_gate_shexp.weight", IS, D);
+      gfmt(p + "ffn_up_shexp.weight", IS, D);
+      w.sh13.N = 2 * IS, w.sh13.K = D;
+      w.sh13.w = rt_.arena->alloc(size_t(tg.nbytes + tu.nbytes));
+      ck_.read(tg, ptr(w.sh13.w));
+      ck_.read(tu, static_cast<uint8_t*>(ptr(w.sh13.w)) + tg.nbytes);
+    } else {
+      w.sh13 = gmat(p + "ffn_gate_shexp.weight", IS, D);
+      w.sh3 = gmat(p + "ffn_up_shexp.weight", IS, D);
+    }
+    w.sh2 = gmat(p + "ffn_down_shexp.weight", D, IS);
+    // the routed experts stay in the files: [E][N][K] per projection, expert e's rows contiguous (three reads)
+    uint64_t at = 0;
+    const char* nm[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    for (int k = 0; k < 3; ++k) {
+      const std::string n = p + nm[k];
+      const TInfo& t = ck_.at(n);
+      const int N = k < 2 ? c_.IE : D, K = k < 2 ? D : c_.IE;
+      if (t.shape.size() != 3 || t.shape[0] != K || t.shape[1] != N || t.shape[2] != c_.E)
+        fail("deepseek_v41: GGUF " + n + " is not [E, N, K] of the config's sizes");
+      GXMat& x = w.gx[k];
+      x.t = gg_type(n), x.N = N, x.K = K, x.file = t.file, x.off = t.off;
+      x.bytes = gg_row_bytes(x.t, K, n) * uint64_t(N);
+      if (x.bytes * uint64_t(c_.E) != t.nbytes) fail("deepseek_v41: GGUF " + n + ": wrong size");
+      gg_kernel("gguf_xgemv_", x.t);
+      x.woff = at;
+      at += (x.bytes + 4095) / 4096 * 4096;  // page-aligned: direct reads (F_NOCACHE) straight into the slot
+    }
+    w.xbytes = at;
+  }
+
+  void load_weights_gguf() {
+    const auto t0 = Clock::now();
+    const int D = c_.D;
+    {
+      const int ty = gg_type("token_embd.weight");
+      embed_gg_ = ty;
+      if (ty != GGML_BF16) gg_kernel("gguf_embed_", ty);
+      const TInfo& t = ck_.at("token_embd.weight");
+      if (gg_row_bytes(ty, D, "token_embd") * uint64_t(c_.V) != t.nbytes) fail("deepseek_v41: GGUF token_embd: wrong size");
+      embed_ = raw("token_embd.weight");
+    }
+    if (!partial_ || ck_.has("output.weight")) {
+      const Mat8 h = gmat("output.weight", c_.V, D);
+      head_ = h.w;
+      head_fmt_ = h.fmt;
+      norm_ = gvec("output_norm.weight", size_t(D));
+    }
+    {
+      const std::vector<float> a = inv_freq(c_.RD, 0, c_.rope_theta, 1, c_.beta_fast, c_.beta_slow);
+      const std::vector<float> b = inv_freq(c_.RD, c_.orig_len, c_.crope_theta, c_.rope_factor, c_.beta_fast, c_.beta_slow);
+      invf_plain_ = rt_.arena->copy(a.data(), a.size() * 4);
+      invf_yarn_ = rt_.arena->copy(b.data(), b.size() * 4);
+    }
+    if (!c_.engram_layers.empty() && !no_engram_) {
+      const std::string n = "per_layer_token_embd.weight";
+      const TInfo& t = ck_.at(n);
+      gtab_.gg = gg_type(n);
+      gg_kernel("gguf_engram_rows_", gtab_.gg);
+      if (t.shape.size() != 2 || t.shape[0] != c_.eng_hd) fail("deepseek_v41: GGUF " + n + " rows are not engram head_dim wide");
+      gtab_.file = t.file, gtab_.w = gtab_.s = t.off, gtab_.rows = t.shape[1];
+      gtab_.rb = gg_row_bytes(gtab_.gg, c_.eng_hd, n);
+      for (size_t i = 0; i < eng_.primes.size(); ++i)
+        if (eng_.offs[i] + eng_.primes[i] > gtab_.rows) fail("deepseek_v41: GGUF Engram heads reach past " + n);
+      engram_gb_ = double(t.nbytes) / 1e9;
+    }
+    L_.resize(size_t(c_.L));
+    int cur_src = -1;
+    for (int l = 0; l < c_.L; ++l) {
+      LayerW& w = L_[size_t(l)];
+      const std::string p = "blk." + std::to_string(l) + ".";
+      w.ratio = c_.ratio[size_t(l)];
+      w.kv_src = std::find(c_.kv_src.begin(), c_.kv_src.end(), l) != c_.kv_src.end();
+      w.idx_src = std::find(c_.idx_src.begin(), c_.idx_src.end(), l) != c_.idx_src.end();
+      w.cand_src = l == c_.cand_src;
+      w.uses_cand = c_.cand_src >= 0 && c_.cand_src < l;
+      if (w.kv_src) {
+        cur_src = int(src_ratio_.size());
+        src_ratio_.push_back(w.ratio);
+      }
+      if (w.ratio > 0) {
+        if (cur_src < 0 || src_ratio_[size_t(cur_src)] != w.ratio)
+          fail("deepseek_v41: layer " + std::to_string(l) + " compresses without a KV source of its ratio");
+        w.src = cur_src;
+      }
+      load_layer_gguf(w, l);
+      if (w.kv_src) {
+        w.c_wkv = gmatb(p + "attn_compressor_kv.weight", c_.HD, D);
+        if (w.ratio > 1) w.c_wgate = gmatb(p + "attn_compressor_gate.weight", c_.HD, D);
+        w.c_norm = gvec(p + "attn_compressor_norm.weight", size_t(c_.HD));
+        w.i_wk = gmatb(p + "indexer.attn_k.weight", c_.IHD, c_.HD);
+        w.i_knorm = gvec(p + "indexer.k_norm.weight", size_t(c_.IHD));
+      }
+      if (w.idx_src) {
+        w.i_wq_b = gmat(p + "indexer.attn_q_b.weight", c_.IH * c_.IHD, c_.QR);
+        w.i_wproj = gmatb(p + "indexer.proj.weight", c_.IH, D);
+      }
+      const auto eit = std::find(c_.engram_layers.begin(), c_.engram_layers.end(), l);
+      if (eit != c_.engram_layers.end() && !no_engram_) {
+        w.eg = int(eit - c_.engram_layers.begin());
+        const int ncols = (c_.eng_max_n - 1) * c_.eng_heads;
+        w.e_wkv = gmat(p + "engram_kv.weight", D * (c_.hc + 1), ncols * c_.eng_hd);
+        w.e_wqk = gvec(p + "engram_gate.weight", size_t(4) * size_t(D));  // q_weight * k_weight, folded by the converter
+        w.tab = gtab_;
+      }
+    }
+    if (want_vision_ && !partial_) load_vision_gguf();
+    xc_.wbytes = xc_.sbytes = 0;
+    xc_.slot_bytes = 0;
+    for (int l = 0; l < c_.L; ++l) xc_.slot_bytes = std::max(xc_.slot_bytes, size_t(L_[size_t(l)].xbytes));
+    if (verbose_) std::fprintf(stderr, "deepseek_v41: dense GGUF weights loaded in %.1f s\n", ms_since(t0) / 1e3);
+  }
+  // ---- vision from llama.cpp's mmproj (projector deepseek41v, conversion/deepseek41.py DeepseekV41VisionModel): the
+  // same ViT, 3 x 3 aligner and start / newline / end rows as the safetensors' vision.* / aligner.*, under clip names;
+  // matrices to bf16 as the native tower holds them (the BF16 / F16 files' values are bf16 values: exact).
+  std::string mmproj_, gguf_path_;
+  std::string find_mmproj_gguf() const {
+    if (mmproj_ == "none") return "";
+    if (!mmproj_.empty()) return mmproj_;
+    const std::string d = is_dir(gguf_path_) ? gguf_path_ : dirname_of(gguf_path_);
+    for (const std::string& dir : {d, dirname_of(d)}) {  // next to the model, or one up (a repo's Mix-*/ subfolder)
+      std::vector<std::string> v;
+      if (DIR* dd = ::opendir(dir.c_str())) {
+        while (dirent* e = ::readdir(dd)) {
+          std::string n = e->d_name, l = n;
+          for (char& ch : l) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+          if (l.rfind("mmproj", 0) == 0 && l.size() > 5 && l.compare(l.size() - 5, 5, ".gguf") == 0) v.push_back(n);
+        }
+        ::closedir(dd);
+      }
+      std::sort(v.begin(), v.end(), [](const std::string& a, const std::string& b) {  // BF16 first, then F16, F32
+        auto rank = [](const std::string& x) {
+          return x.find("BF16") != std::string::npos ? 0 : x.find("F16") != std::string::npos ? 1 : x.find("F32") != std::string::npos ? 2 : 3;
+        };
+        return rank(a) != rank(b) ? rank(a) < rank(b) : a < b;
+      });
+      if (!v.empty()) return dir + "/" + v[0];
+    }
+    return "";
+  }
+  // The id of a token in the GGUF's vocabulary (tokenizer.ggml.tokens, read from the first part's header), -1: none.
+  static int32_t gguf_token_id(const std::string& path, const std::string& want) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return -1;
+    std::vector<char> buf(size_t(1) << 20);
+    std::setvbuf(f, buf.data(), _IOFBF, buf.size());
+    bool ok = true;
+    auto rd = [&](void* p, size_t n) { ok = ok && std::fread(p, 1, n, f) == n; };
+    auto u32 = [&]() { uint32_t v = 0; rd(&v, 4); return v; };
+    auto u64 = [&]() { uint64_t v = 0; rd(&v, 8); return v; };
+    auto str = [&]() {
+      const uint64_t n = u64();
+      std::string s;
+      if (!ok || n > (uint64_t(1) << 30)) return ok = false, s;
+      s.resize(size_t(n));
+      rd(s.data(), size_t(n));
+      return s;
+    };
+    std::function<void(uint32_t)> skip = [&](uint32_t t) {
+      static const int sz[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+      if (t == 8) (void)str();
+      else if (t == 9) {
+        const uint32_t at = u32();
+        const uint64_t n = u64();
+        for (uint64_t i = 0; ok && i < n; ++i) skip(at);
+      } else if (t < 13) std::fseek(f, sz[t], SEEK_CUR);
+      else ok = false;
+    };
+    int32_t id = -1;
+    char magic[4];
+    rd(magic, 4);
+    if (ok && std::memcmp(magic, "GGUF", 4) == 0) {
+      (void)u32();
+      (void)u64();
+      const uint64_t nkv = u64();
+      for (uint64_t k = 0; ok && k < nkv && id < 0; ++k) {
+        const std::string key = str();
+        const uint32_t t = u32();
+        if (key == "tokenizer.ggml.tokens" && t == 9) {
+          const uint32_t at = u32();
+          const uint64_t n = u64();
+          for (uint64_t i = 0; ok && i < n; ++i) {
+            if (at != 8) {
+              skip(at);
+              continue;
+            }
+            if (str() == want) {
+              id = int32_t(i);
+              break;
+            }
+          }
+        } else {
+          skip(t);
+        }
+      }
+    }
+    std::fclose(f);
+    return id;
+  }
+  void load_vision_gguf() {
+    const std::string mp = find_mmproj_gguf();
+    if (mp.empty()) return;
+    GGUFFile vf(mp, true);
+    const std::string pt = vf.get_string("clip.vision.projector_type", vf.get_string("clip.projector_type", ""));
+    if (pt != "deepseek41v") {
+      std::fprintf(stderr, "deepseek_v41: %s is a %s projector, not deepseek41v: text only\n", mp.c_str(), pt.c_str());
+      return;
+    }
+    c_.v_layers = int(vf.get_int("clip.vision.block_count", 32));
+    c_.v_dim = int(vf.get_int("clip.vision.embedding_length", 1024));
+    c_.v_heads = int(vf.get_int("clip.vision.attention.head_count", 16));
+    c_.v_inter = int(vf.get_int("clip.vision.feed_forward_length", 2816));
+    c_.v_patch = int(vf.get_int("clip.vision.patch_size", 14));
+    c_.v_down = int(vf.get_int("clip.vision.projector.scale_factor", 3));
+    c_.v_min_px = int(vf.get_int("clip.vision.image_min_pixels", c_.v_min_px));
+    c_.v_max_tok = 1024;  // hard-coded for deepseek41v (tools/mtmd), as its rope theta
+    c_.v_theta = 10000;
+    c_.image_token = gguf_token_id(gf_[0]->path(), "<\xef\xbd\x9c" "deepseek_image" "\xef\xbd\x9c>");
+    if (c_.image_token < 0) {
+      std::fprintf(stderr, "deepseek_v41: no <｜deepseek_image｜> token in the GGUF's vocabulary: text only\n");
+      return;
+    }
+    auto T = [&](const std::string& n) -> const GGUFFile::Tensor& {
+      const GGUFFile::Tensor* t = vf.find(n);
+      if (!t) t = vf.find(n + ".weight");
+      if (!t) fail("deepseek_v41: " + mp + ": tensor " + n + " missing");
+      return *t;
+    };
+    auto floats = [&](const GGUFFile::Tensor& t, size_t n) {  // F32 / F16 / BF16 values
+      std::vector<float> f(n);
+      const uint8_t* d = vf.data(t);
+      size_t have = t.type == GGML_F32 ? t.nbytes / 4 : t.nbytes / 2;
+      if ((t.type != GGML_F32 && t.type != GGML_F16 && t.type != GGML_BF16) || have != n)
+        fail("deepseek_v41: " + mp + ": " + t.name + " is not " + std::to_string(n) + " F32 / F16 / BF16 values");
+      for (size_t i = 0; i < n; ++i)
+        f[i] = t.type == GGML_F32 ? reinterpret_cast<const float*>(d)[i]
+               : t.type == GGML_BF16 ? bf16_to_f32(reinterpret_cast<const uint16_t*>(d)[i])
+                                    : h2f(d + 2 * i);
+      return f;
+    };
+    auto vec = [&](const std::string& n, size_t cnt) {
+      const std::vector<float> f = floats(T(n), cnt);
+      return rt_.arena->copy(f.data(), cnt * 4);
+    };
+    auto bf = [&](const std::vector<std::string>& ns, size_t rows, size_t cols, size_t pad_cols) {  // rows stacked
+      std::vector<uint16_t> w(rows * pad_cols, 0);
+      size_t r0 = 0;
+      for (const std::string& n : ns) {
+        const GGUFFile::Tensor& t = T(n);
+        const size_t r = (t.type == GGML_F32 ? t.nbytes / 4 : t.nbytes / 2) / cols;
+        const std::vector<float> f = floats(t, r * cols);
+        for (size_t i = 0; i < r && r0 + i < rows; ++i)
+          for (size_t j = 0; j < cols; ++j) {
+            uint32_t u;
+            std::memcpy(&u, &f[i * cols + j], 4);
+            w[(r0 + i) * pad_cols + j] = uint16_t((u + 0x7FFF + ((u >> 16) & 1)) >> 16);  // exact for bf16 values
+          }
+        r0 += r;
+      }
+      if (r0 != rows) fail("deepseek_v41: " + mp + ": " + ns[0] + " has " + std::to_string(r0) + " rows, expected " + std::to_string(rows));
+      return rt_.arena->copy(w.data(), w.size() * 2);
+    };
+    const int VD = c_.v_dim, P = c_.v_patch, K = 3 * P * P, D = c_.D, VI = c_.v_inter;
+    vis_.kpad = (K + 31) / 32 * 32;
+    vis_.pe_w = bf({"v.patch_embd.weight"}, size_t(VD), size_t(K), size_t(vis_.kpad));
+    vis_.pe_b = vec("v.patch_embd.bias", size_t(VD));
+    for (int b = 0; b < c_.v_layers; ++b) {
+      const std::string p = "v.blk." + std::to_string(b) + ".";
+      VBlk B;
+      B.n1 = vec(p + "ln1.weight", size_t(VD));
+      B.n2 = vec(p + "ln2.weight", size_t(VD));
+      B.qkv_w = bf({p + "attn_qkv.weight"}, size_t(3 * VD), size_t(VD), size_t(VD));
+      B.qkv_b = vec(p + "attn_qkv.bias", size_t(3 * VD));
+      B.wo_w = bf({p + "attn_out.weight"}, size_t(VD), size_t(VD), size_t(VD));
+      B.wo_b = vec(p + "attn_out.bias", size_t(VD));
+      B.w1 = bf({p + "ffn_gate.weight", p + "ffn_up.weight"}, size_t(2 * VI), size_t(VD), size_t(VD));  // the fused w1: gate | up
+      B.w2 = bf({p + "ffn_down.weight"}, size_t(VD), size_t(VI), size_t(VI));
+      vis_.blocks.push_back(B);
+    }
+    vis_.norm = vec("v.post_ln.weight", size_t(VD));
+    const int r2 = c_.v_down * c_.v_down;
+    vis_.al_w1 = bf({"mm.1.weight"}, size_t(D), size_t(VD * r2), size_t(VD * r2));
+    vis_.al_b1 = vec("mm.1.bias", size_t(D));
+    vis_.al_w2 = bf({"mm.2.weight"}, size_t(D), size_t(D), size_t(D));
+    vis_.al_b2 = vec("mm.2.bias", size_t(D));
+    vis_.img_start = vec("v.token_embd.img_start", size_t(D));
+    vis_.img_end = vec("v.token_embd.img_end", size_t(D));
+    vis_.img_nl = vec("v.image_newline", size_t(D));
+    {
+      const int rd = VD / c_.v_heads / 2;
+      std::vector<float> f(size_t(rd / 2));
+      for (int i = 0; i < rd / 2; ++i) f[size_t(i)] = 1.0f / std::pow(float(c_.v_theta), float(2 * i) / float(rd));
+      vis_.inv_freq = rt_.arena->copy(f.data(), f.size() * 4);
+    }
+    if (VD % 64 || c_.D % 64 || (2 * VI) % 64 || VI % 32 || VD / c_.v_heads != 64)
+      fail("deepseek_v41: unsupported vision geometry in " + mp);
+    vision_ = true;
+    std::fprintf(stderr, "deepseek_v41: vision tower from %s (image token %d)\n", mp.c_str(), c_.image_token);
+  }
+  // Bytes of one of layer l's experts in the cache.
+  size_t expert_bytes(int l) const {
+    const LayerW& w = l < c_.L ? L_[size_t(l)] : M_[size_t(l - c_.L)];
+    return gguf_ ? size_t(w.xbytes) : xc_.wbytes + xc_.sbytes;
+  }
+  bool stream_ok_ = false;  // the cache can hold a streamed pass's window (make_cache)
+  double cache_gb() const {
+    double b = 0;
+    for (const ExpertCache::Cls& k : xc_.cls) b += double(k.n) * double(k.bytes);
+    return b / 1e9;
+  }
+  // The reads of expert e of layer lw into a slot at dst: (file offset, bytes, offset in the slot).
+  struct XPiece {
+    uint64_t off, n, dst;
+    int fd;  // the piece's file (a split GGUF may put a layer's three expert tensors in different parts)
+  };
+  int expert_pieces(const LayerW& lw, int e, XPiece* out, int& fd) const {
+    if (gguf_) {
+      for (int k = 0; k < 3; ++k) {
+        const GXMat& x = lw.gx[k];
+        const int f = ck_.fds_nc[size_t(x.file)] >= 0 ? ck_.fds_nc[size_t(x.file)] : ck_.fds[size_t(x.file)];
+        out[k] = XPiece{x.off + uint64_t(e) * x.bytes, x.bytes, x.woff, f};
+      }
+      fd = out[0].fd;
+      return 3;
+    }
+    const XLoc& loc = lw.x[size_t(e)];
+    fd = ck_.fds_nc[size_t(loc.file)] >= 0 ? ck_.fds_nc[size_t(loc.file)] : ck_.fds[size_t(loc.file)];
+    out[0] = XPiece{loc.w, xc_.wbytes, 0, fd};
+    out[1] = XPiece{loc.s, xc_.sbytes, xc_.wbytes, fd};
+    return 2;
+  }
+
   // What every layer has: hyper-connections, attention projections, router,
   // shared expert, routed experts' locations.
   void load_layer(LayerW& w, const std::string& p, int nE, int topk) {
@@ -863,6 +1485,7 @@ class Dsv4Model final : public NativeModel {
   }
 
   void load_weights() {
+    if (gguf_) return load_weights_gguf();
     const auto t0 = Clock::now();
     const int D = c_.D;
     embed_ = raw("embed.weight", uint64_t(c_.V) * uint64_t(D) * 2);
@@ -962,19 +1585,88 @@ class Dsv4Model final : public NativeModel {
   // GPU-private pool whenever the GPU went idle under memory pressure, then
   // decompressed tens of GB at the next pass), at most 3 buffers (the grouped
   // expert kernel binds them all).
+  // GGUF: classes of slot sizes. Layers whose experts are within 8 % of each other share a class (sized for the
+  // largest), classes of fewer than 4 layers join the next larger one; each class gets the share of the cache its
+  // layers' experts have of all experts (the same fraction of every layer cached), at least one layer's experts.
+  void make_classes(double gb) {
+    ExpertCache& x = xc_;
+    const int nl = c_.L;
+    x.lcls.assign(size_t(nl), 0);
+    std::vector<size_t> sz;
+    for (int l = 0; l < nl; ++l) sz.push_back(expert_bytes(l));
+    std::vector<size_t> u = sz;
+    std::sort(u.begin(), u.end());
+    u.erase(std::unique(u.begin(), u.end()), u.end());
+    std::vector<std::pair<size_t, size_t>> grp;  // [min, max] sizes
+    for (size_t b : u)
+      if (!grp.empty() && double(b) <= double(grp.back().first) * 1.08) grp.back().second = b;
+      else grp.push_back({b, b});
+    auto layers_in = [&](size_t g) {
+      int n = 0;
+      for (size_t b : sz) n += b >= grp[g].first && b <= grp[g].second;
+      return n;
+    };
+    for (size_t g = 0; g + 1 < grp.size();)
+      if (layers_in(g) < 4) grp[g + 1].first = grp[g].first, grp.erase(grp.begin() + long(g));
+      else ++g;
+    while (grp.size() > 1 && layers_in(grp.size() - 1) < 4) grp[grp.size() - 2].second = grp.back().second, grp.pop_back();
+    x.cls.assign(grp.size(), ExpertCache::Cls{});
+    double wsum = 0;
+    for (size_t g = 0; g < grp.size(); ++g) {
+      x.cls[g].bytes = (grp[g].second + 4095) / 4096 * 4096;
+      x.cls[g].layers = layers_in(g);
+      wsum += double(x.cls[g].layers) * double(x.cls[g].bytes);
+    }
+    for (int l = 0; l < nl; ++l)
+      for (size_t g = 0; g < grp.size(); ++g)
+        if (sz[size_t(l)] >= grp[g].first && sz[size_t(l)] <= grp[g].second) x.lcls[size_t(l)] = int(g);
+    for (ExpertCache::Cls& k : x.cls) {
+      const double share = gb * 1e9 * double(k.layers) * double(k.bytes) / wsum;
+      k.n = std::min(k.layers * c_.E, std::max(c_.E + 16, int(share / double(k.bytes))));
+    }
+  }
+
   void make_cache(double gb) {
     ExpertCache& x = xc_;
-    x.n = int(gb * 1e9 / double(x.slot_bytes));
-    x.n = std::max(x.n, c_.E + 16);
     const size_t maxlen = std::min<size_t>(size_t([rt_.dev maxBufferLength]), size_t(64) << 30);
-    x.per_buf = std::max(int((size_t(x.n) + 2) / 3), 1);
-    x.per_buf = std::min(x.per_buf, int(maxlen / x.slot_bytes));
-    if ((x.n + x.per_buf - 1) / x.per_buf > 3) x.n = 3 * x.per_buf;
+    std::vector<size_t> blen;  // the pool's buffers (at most 3: the expert kernels bind them all)
+    if (!gguf_) {
+      x.n = int(gb * 1e9 / double(x.slot_bytes));
+      x.n = std::max(x.n, c_.E + 16);
+      x.per_buf = std::max(int((size_t(x.n) + 2) / 3), 1);
+      x.per_buf = std::min(x.per_buf, int(maxlen / x.slot_bytes));
+      if ((x.n + x.per_buf - 1) / x.per_buf > 3) x.n = 3 * x.per_buf;
+      x.cls.assign(1, ExpertCache::Cls{x.slot_bytes, 0, x.n, c_.L + int(M_.size())});
+      for (int s0 = 0; s0 < x.n; s0 += x.per_buf) blen.push_back(size_t(std::min(x.per_buf, x.n - s0)) * x.slot_bytes);
+    } else {
+      make_classes(gb);
+      for (;;) {  // slots packed class by class into 3 buffers of about a third each; fewer slots if they do not fit
+        size_t total = 0, big = 0;
+        for (const ExpertCache::Cls& k : x.cls) total += size_t(k.n) * k.bytes, big = std::max(big, k.bytes);
+        const size_t cap = std::min(maxlen, (total + 2) / 3 + big);
+        blen.assign(1, 0);
+        x.spart.clear(), x.soff.clear();
+        int s = 0;
+        for (ExpertCache::Cls& k : x.cls) {
+          k.s0 = s;
+          for (int i = 0; i < k.n; ++i, ++s) {
+            if (blen.back() + k.bytes > cap) blen.push_back(0);
+            x.spart.push_back(uint8_t(blen.size() - 1));
+            x.soff.push_back(blen.back());
+            blen.back() += k.bytes;
+          }
+        }
+        x.n = s;
+        if (blen.size() <= 3) break;
+        for (ExpertCache::Cls& k : x.cls) k.n = std::max(c_.E + 16, k.n * 9 / 10);
+      }
+      x.per_buf = std::max(1, x.n);
+    }
     const size_t pg = size_t(::getpagesize());
     const auto t0 = Clock::now();
     bool locked = true;
-    for (int s0 = 0; s0 < x.n; s0 += x.per_buf) {
-      const size_t len = align_up(size_t(std::min(x.per_buf, x.n - s0)) * x.slot_bytes, pg);
+    for (size_t bi = 0; bi < blen.size(); ++bi) {
+      const size_t len = align_up(blen[bi], pg);
       void* p = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
       if (p == MAP_FAILED) fail("deepseek_v41: cannot map the expert pool");
       if (locked) {  // in 1 GB pieces on every core (faulting 100 GB in on one thread is slow)
@@ -1005,6 +1697,9 @@ class Dsv4Model final : public NativeModel {
     for (int i = 0; i < x.n; ++i) x.loading[size_t(i)].store(0);
     x.where.assign(size_t(c_.L + c_.n_mtp) * size_t(c_.E), -1);  // (layer, expert); draft layers after the backbone
     x.stage_n = 32;  // pipelined rounds: experts read per round
+    stream_ok_ = true;  // every class holds its streamed window (kStreamAhead + 3 layers) with room to spare
+    for (const ExpertCache::Cls& k : x.cls)
+      stream_ok_ = stream_ok_ && k.n >= std::min(k.layers, kStreamAhead + 3) * c_.E + 64;
     if (verbose_ || ms_since(t0) > 2000)
       std::fprintf(stderr, "deepseek_v41: expert pool %s in %.1f s\n", locked ? "locked in memory" : "mapped", ms_since(t0) / 1e3);
   }
@@ -1036,7 +1731,7 @@ class Dsv4Model final : public NativeModel {
     XGRP_ = rt_.buffer(2 * nsub * size_t(2 * c_.E) * 24);
     XTILE_ = rt_.buffer(2 * nsub * size_t(tile_cap_) * 8);
     YT_ = F(T * D);  // a pipelined layer's MoE output, all rows
-    const size_t ecols = size_t((c_.eng_max_n - 1) * c_.eng_heads), erow = ecols * size_t(c_.eng_hd + c_.eng_hd / 32);
+    const size_t ecols = size_t((c_.eng_max_n - 1) * c_.eng_heads), erow = ecols * eng_rb();
     ERAW_[0] = rt_.buffer(T * erow), ERAW_[1] = rt_.buffer(T * erow);
     // sub-chunk scratch
     X_ = F(P * D), XQ_ = F(P * D), Y_ = F(P * D);
@@ -1364,6 +2059,22 @@ class Dsv4Model final : public NativeModel {
             id<MTLBuffer> xrow = nil, size_t xro = 0, id<MTLBuffer> yrow = nil, size_t yro = 0, id<MTLBuffer> ysc = nil,
             size_t yso = 0) {
     if (M <= 0 || N <= 0) return;
+    static const bool gg_tiles = !env_on("ESPETERO_DS4_GGUF_GEMV");  // development: GGUF prefill through the GEMVs
+    if (fmt >= kGG && fmt != kGG + GGML_F32 && gg_tiles && M > gemm_min_ && !xrow && N % 64 == 0 && K % 32 == 0) {
+      struct {  // GGUF blocks, many rows: 64 x 64 half tiles (gguf_gemm, 86b_dsv4_gguf.metal)
+        int M, N, K, xs, ys, grp, gstr, accum;
+      } p{M, N, K, xs, ys, grp, gstr, accum ? 1 : 0};
+      // half operands (llama.cpp's mul_mm numerics; 6x the fp32 tiles' speed on the M4 Max), fp32 ones (exact) with
+      // ESPETERO_DS4_GGUF_F32TILES=1
+      static const bool hf = !env_on("ESPETERO_DS4_GGUF_F32TILES");
+      E.pipe(gg_kernel(hf ? "hgguf_gemm_" : "gguf_gemm_", fmt - kGG));
+      E.set(0, W);
+      E.set(2, X, xoff);
+      E.set(3, Y, yoff);
+      E.bytes(4, p);
+      E.groups(size_t(N / 64), size_t((M + 63) / 64), 1, 128);
+      return;
+    }
     if (fmt == 0 && M > gemm_min_ && !xrow && N % 64 == 0 && K % 32 == 0) {  // many rows: simdgroup GEMM
       struct {
         int M, N, K, xs, ys, grp, gstr, accum;
@@ -1378,7 +2089,8 @@ class Dsv4Model final : public NativeModel {
       return;
     }
     static const char* names[4] = {"ds4_gemv_f8", "ds4_gemv_f4", "ds4_gemv_bf16", "ds4_gemv_f32"};
-    E.pipe(names[fmt]);
+    if (fmt >= kGG) E.pipe(gg_kernel("gguf_gemv_", fmt - kGG));  // GGUF blocks: one output row per simdgroup
+    else E.pipe(names[fmt]);
     static const bool g1 = env_on("ESPETERO_DS4_GEMV1");  // one output row per simdgroup always
     const int nrow = fmt == 0 && M == 1 && !grp && !g1 ? 32 : 8;  // one row of X: 4 output rows per simdgroup
     GemvP p{N, K, M, xs, ys, grp, gstr, accum ? 1 : 0, xrow ? 1 : 0, nrow};
@@ -1394,15 +2106,14 @@ class Dsv4Model final : public NativeModel {
   }
   void gemv8(Enc2& E, const Mat8& w, id<MTLBuffer> X, int xs, id<MTLBuffer> Y, int ys, int M, size_t xoff = 0,
              size_t yoff = 0) {
-    gemv(E, 0, w.w, w.s, X, xoff, xs, Y, yoff, ys, w.N, w.K, M);
+    gemv(E, w.fmt, w.w, w.s, X, xoff, xs, Y, yoff, ys, w.N, w.K, M);
   }
   void gemvb(Enc2& E, const MatB& w, id<MTLBuffer> X, int xs, id<MTLBuffer> Y, int ys, int M, size_t xoff = 0,
              size_t yoff = 0) {
-    gemv(E, 2, w.w, Buf{}, X, xoff, xs, Y, yoff, ys, w.N, w.K, M);
+    gemv(E, w.fmt, w.w, Buf{}, X, xoff, xs, Y, yoff, ys, w.N, w.K, M);
   }
   void quant(Enc2& E, id<MTLBuffer> x, size_t off, int rows, int K, int stride, int mode) {
-    static const bool off_ = env_on("ESPETERO_DS4_NOQUANT");  // development: parity without rounding flips
-    if (off_) return;
+    if (nq_) return;  // ESPETERO_DS4_NOQUANT (parity without rounding flips) and GGUF files
     struct {
       int rows, K, stride, mode;
     } p{rows, K, stride, mode};
@@ -1412,10 +2123,7 @@ class Dsv4Model final : public NativeModel {
     const int B = mode == 2 ? 16 : 32;
     E.threads(size_t(rows) * size_t(K / B), 1, 1, 256);
   }
-  static bool noquant() {
-    static const bool v = env_on("ESPETERO_DS4_NOQUANT");
-    return v;
-  }
+  bool noquant() const { return nq_; }
   // In place, one simdgroup per vector: RMSNorm (w non-null), RoPE on the last dims (npair > 0), fp8 rounding.
   void vec_post(Enc2& E, id<MTLBuffer> x, size_t off, const Buf* w, id<MTLBuffer> posb, size_t poff, const Buf* invf,
                 int rows, int heads, int n, int stride, bool rope, bool inverse, bool q) {
@@ -1815,6 +2523,8 @@ class Dsv4Model final : public NativeModel {
   }
 
   // ---------------------------------------------------------------- engram (host)
+  // Bytes of one Engram row as read: fp8 codes then e8m0 scales, or the GGUF table's row.
+  size_t eng_rb() const { return gguf_ ? size_t(gtab_.rb ? gtab_.rb : 1) : size_t(c_.eng_hd + c_.eng_hd / 32); }
   // The table rows of Engram layer g for T tokens after `hist` (the last max_n - 1 ids before
   // position len), [T][ncol]; dead[i] (optional): row i is inside an image span (no n-gram reaches across one).
   void engram_ids(const std::vector<int32_t>& hist, int64_t len, const int32_t* toks, int T, const uint8_t* dead, int g,
@@ -1848,7 +2558,7 @@ class Dsv4Model final : public NativeModel {
   // the SSD into ERAW_[g] ([T][cols][hd + hd / 32] bytes); the GPU dequantizes them.
   void engram_gather(const Seq& s, const int32_t* toks, int T, int row0, const uint8_t* dead, int g) {
     const auto t0 = Clock::now();
-    const int ncol = (eng_.max_n - 1) * eng_.heads, hd = c_.eng_hd, rb = hd + hd / 32;
+    const int ncol = (eng_.max_n - 1) * eng_.heads, hd = c_.eng_hd, rb = int(eng_rb());
     const LayerW* lw = engram_layer(g);
     if (!lw) return;
     std::vector<int64_t> rows(size_t(T) * size_t(ncol));
@@ -1866,8 +2576,10 @@ class Dsv4Model final : public NativeModel {
     parallel_for(order.size(), [&](size_t k) {
       const int64_t r = order[k];
       uint8_t* o = vals.data() + k * size_t(rb);
-      if (r < 0 || r >= Tb.rows || !pread_all(fd, o, size_t(hd), size_t(Tb.w + uint64_t(r) * uint64_t(hd))) ||
-          !pread_all(fd, o + hd, size_t(hd / 32), size_t(Tb.s + uint64_t(r) * uint64_t(hd / 32))))
+      if (Tb.gg >= 0) {  // GGUF: one row of the table's type
+        if (r < 0 || r >= Tb.rows || !pread_all(fd, o, size_t(Tb.rb), size_t(Tb.w + uint64_t(r) * Tb.rb))) ok = false;
+      } else if (r < 0 || r >= Tb.rows || !pread_all(fd, o, size_t(hd), size_t(Tb.w + uint64_t(r) * uint64_t(hd))) ||
+                 !pread_all(fd, o + hd, size_t(hd / 32), size_t(Tb.s + uint64_t(r) * uint64_t(hd / 32))))
         ok = false;
     });
     if (!ok) fail("deepseek_v41: Engram table read failed (row out of range or I/O error)");
@@ -1944,7 +2656,8 @@ class Dsv4Model final : public NativeModel {
       const int fd = eng_fd(Tb.file), hd = c_.eng_hd;
       for (int64_t r : rows)
         if (r >= 0 && r < Tb.rows && eng_pf_set_.insert(eng_key(g, r)).second)
-          rd.push_back({fd, Tb.w + uint64_t(r) * uint64_t(hd), Tb.s + uint64_t(r) * uint64_t(hd / 32)});
+          rd.push_back(Tb.gg >= 0 ? Rd{fd, Tb.w + uint64_t(r) * Tb.rb, Tb.w + uint64_t(r) * Tb.rb}
+                                  : Rd{fd, Tb.w + uint64_t(r) * uint64_t(hd), Tb.s + uint64_t(r) * uint64_t(hd / 32)});
     }
     eng_pf_issued_ += rd.size();
     const int hd = c_.eng_hd;
@@ -2002,7 +2715,17 @@ class Dsv4Model final : public NativeModel {
     const int nl = c_.L + int(M_.size());
     keys.erase(std::remove_if(keys.begin(), keys.end(), [&](int32_t k) { return k < 0 || k / c_.E >= nl || k % c_.E >= (k / c_.E < c_.L ? c_.E : c_.ds_E); }),
                keys.end());
-    if (keys.size() > size_t(xc_.n)) keys.resize(size_t(xc_.n));  // the most recent ones
+    {  // the most recent ones each class holds
+      std::vector<int> room;
+      for (const ExpertCache::Cls& k : xc_.cls) room.push_back(k.n);
+      std::vector<int32_t> kept;
+      for (int32_t k : keys) {
+        const int l = k / c_.E;
+        int& r = room[size_t(xc_.lcls.empty() ? 0 : xc_.lcls[size_t(std::min(l, int(xc_.lcls.size()) - 1))])];
+        if (r > 0) --r, kept.push_back(k);
+      }
+      keys.swap(kept);
+    }
     if (keys.empty()) return;
     const auto t0 = Clock::now();
     // stamps: the file's order (most recent first gets the newest stamp); reads sorted by layer for locality
@@ -2025,8 +2748,10 @@ class Dsv4Model final : public NativeModel {
     }
     xc_.hits = xc_.misses = 0;
     xc_.read_ms = xc_.read_gb = 0;
-    std::fprintf(stderr, "deepseek_v41: expert cache warmed with %zu experts (%.1f GB) in %.1f s\n", ks.size(),
-                 double(ks.size()) * double(xc_.slot_bytes) / 1e9, ms_since(t0) / 1e3);
+    double wb = 0;
+    for (const auto& k : ks) wb += double(expert_bytes(k.first / c_.E));
+    std::fprintf(stderr, "deepseek_v41: expert cache warmed with %zu experts (%.1f GB) in %.1f s\n", ks.size(), wb / 1e9,
+                 ms_since(t0) / 1e3);
   }
 
   // ---- expert reads go straight into their cache slots (the pool is host
@@ -2044,12 +2769,16 @@ class Dsv4Model final : public NativeModel {
     };
     std::vector<Job> jobs;
     const size_t piece = size_t(1) << 20;
+    double bytes = 0;
     for (const auto& [e, sl] : es) {
-      const XLoc& loc = lw.x[size_t(e)];
       uint8_t* dst = x.host_ptr(sl);
-      const int fd = ck_.fds_nc[size_t(loc.file)] >= 0 ? ck_.fds_nc[size_t(loc.file)] : ck_.fds[size_t(loc.file)];
-      for (size_t o = 0; o < x.wbytes; o += piece) jobs.push_back({fd, dst + o, std::min(piece, x.wbytes - o), loc.w + o});
-      jobs.push_back({fd, dst + x.wbytes, x.sbytes, loc.s});
+      XPiece pc[3];
+      int fd = -1;
+      const int np = expert_pieces(lw, e, pc, fd);
+      for (int k = 0; k < np; ++k) {
+        for (size_t o = 0; o < pc[k].n; o += piece) jobs.push_back({pc[k].fd, dst + pc[k].dst + o, std::min<size_t>(piece, pc[k].n - o), pc[k].off + o});
+        bytes += double(pc[k].n);
+      }
     }
     std::atomic<bool> ok{true};
     parallel_for(jobs.size(), [&](size_t i) {
@@ -2057,7 +2786,7 @@ class Dsv4Model final : public NativeModel {
     });
     if (!ok) fail("deepseek_v41: expert read failed");
     x.read_ms += ms_since(t0);
-    x.read_gb += double(es.size()) * double(x.slot_bytes) / 1e9;
+    x.read_gb += bytes / 1e9;
   }
 
   // The least recently used slot not used by this layer (stamp `now`) and not being read.
@@ -2066,11 +2795,12 @@ class Dsv4Model final : public NativeModel {
   // In a streamed pass, first the experts this pass streamed in for layers it is done with: a pass cycles
   // through more experts than the cache holds, and LRU would evict the coming layers' cached experts (and
   // what decoding uses) to make room for ones the pass needs no more.
-  int evict_slot(uint64_t now) {
+  int evict_slot(uint64_t now, int layer) {
     ExpertCache& x = xc_;
     int best = -1, done = -1;
     double bs = 1e300, ds = 1e300;
-    for (int sl = 0; sl < x.n; ++sl) {
+    const ExpertCache::Cls& kc = x.cls_of(layer);  // a slot of the layer's size class
+    for (int sl = kc.s0; sl < kc.s0 + kc.n; ++sl) {
       if (x.key[size_t(sl)] < 0) return sl;
       if (x.stamp[size_t(sl)] == now || x.loading[size_t(sl)].load() == 1) continue;
       const int kl = x.key[size_t(sl)] / c_.E;
@@ -2098,7 +2828,8 @@ class Dsv4Model final : public NativeModel {
   struct SJob {
     int fd;
     uint8_t* dst;
-    uint64_t w, s;
+    int np;
+    XPiece pc[3];
     std::atomic<int>* flag;
   };
   std::thread st_th_;
@@ -2121,18 +2852,29 @@ class Dsv4Model final : public NativeModel {
         while (!st_q_.empty() && b.size() < kStreamBatch) b.push_back(st_q_.front()), st_q_.pop_front();
       }
       const auto t0 = Clock::now();
-      const size_t wb = xc_.wbytes, sb = xc_.sbytes, piece = size_t(1) << 20, np = (wb + piece - 1) / piece + 1;
+      const size_t piece = size_t(1) << 20;
+      struct Rd {
+        size_t job;
+        int fd;
+        uint8_t* dst;
+        size_t n;
+        uint64_t off;
+      };
+      std::vector<Rd> rd;
+      uint64_t bytes = 0;
+      for (size_t i = 0; i < b.size(); ++i)
+        for (int k = 0; k < b[i].np; ++k) {
+          const XPiece& q = b[i].pc[k];
+          for (size_t o = 0; o < q.n; o += piece) rd.push_back({i, q.fd, b[i].dst + q.dst + o, std::min<size_t>(piece, q.n - o), q.off + o});
+          bytes += q.n;
+        }
       std::vector<std::atomic<char>> ok(b.size());
       for (auto& o : ok) o.store(1);
-      parallel_for(b.size() * np, [&](size_t i) {
-        const SJob& j = b[i / np];
-        const size_t q = i % np;
-        const bool r = q + 1 < np ? pread_all(j.fd, j.dst + q * piece, std::min(piece, wb - q * piece), size_t(j.w + q * piece))
-                                  : pread_all(j.fd, j.dst + wb, sb, size_t(j.s));
-        if (!r) ok[i / np].store(0);
+      parallel_for(rd.size(), [&](size_t i) {
+        if (!pread_all(rd[i].fd, rd[i].dst, rd[i].n, size_t(rd[i].off))) ok[rd[i].job].store(0);
       });
       for (size_t i = 0; i < b.size(); ++i) b[i].flag->store(ok[i].load() ? 0 : 2);
-      st_bytes_ += uint64_t(b.size()) * uint64_t(xc_.slot_bytes);
+      st_bytes_ += bytes;
       st_us_ += uint64_t(ms_since(t0) * 1000.0);
     }
   }
@@ -2150,7 +2892,7 @@ class Dsv4Model final : public NativeModel {
       for (int e = 0; e < lw.nE; ++e) {
         const int k = l * c_.E + e;
         if (x.where[size_t(k)] >= 0) continue;
-        const int sl = evict_slot(now);
+        const int sl = evict_slot(now, l);
         if (x.pref[size_t(sl)]) ++pf_wasted_;
         x.key[size_t(sl)] = k;
         x.where[size_t(k)] = sl;
@@ -2159,9 +2901,11 @@ class Dsv4Model final : public NativeModel {
         x.spass[size_t(sl)] = x.pass;
         x.loading[size_t(sl)].store(1);
         ++st_issued_;
-        const XLoc& loc = lw.x[size_t(e)];
-        const int fd = ck_.fds_nc[size_t(loc.file)] >= 0 ? ck_.fds_nc[size_t(loc.file)] : ck_.fds[size_t(loc.file)];
-        jobs.push_back({fd, x.host_ptr(sl), loc.w, loc.s, &x.loading[size_t(sl)]});
+        SJob j{};
+        j.np = expert_pieces(lw, e, j.pc, j.fd);
+        j.dst = x.host_ptr(sl);
+        j.flag = &x.loading[size_t(sl)];
+        jobs.push_back(j);
       }
     }
     if (jobs.empty()) return;
@@ -2199,13 +2943,13 @@ class Dsv4Model final : public NativeModel {
 
   void prefetch(int l, const LayerW& lw, const std::vector<int>& experts) {
     ExpertCache& x = xc_;
-    if (x.n < 2 * c_.E + kPfMax) return;  // a small cache needs every slot for the layer at hand
+    if (x.cls_of(l).n < 2 * c_.E + kPfMax) return;  // a small cache needs every slot for the layer at hand
     const uint64_t now = x.clock;
     for (int e : experts) {
       if (pf_inflight_.load() >= kPfMax) return;
       const int k = l * c_.E + e;
       if (x.where[size_t(k)] >= 0) continue;
-      const int sl = evict_slot(now);
+      const int sl = evict_slot(now, l);
       x.key[size_t(sl)] = k;
       x.where[size_t(k)] = sl;
       x.stamp[size_t(sl)] = now;  // kept from eviction until the next layer runs
@@ -2213,20 +2957,27 @@ class Dsv4Model final : public NativeModel {
       x.loading[size_t(sl)].store(1);
       ++pf_issued_;
       ++pf_inflight_;
-      const XLoc loc = lw.x[size_t(e)];
-      const int fd = ck_.fds_nc[size_t(loc.file)] >= 0 ? ck_.fds_nc[size_t(loc.file)] : ck_.fds[size_t(loc.file)];
+      struct Pcs {
+        XPiece q[3];
+        size_t nq[3];
+        size_t tot;
+      } pcs{};
+      int fd0 = -1;
+      expert_pieces(lw, e, pcs.q, fd0);  // unused pieces stay empty
+      const size_t piece = size_t(1) << 20;
+      for (int k = 0; k < 3; ++k) pcs.nq[k] = (pcs.q[k].n + piece - 1) / piece, pcs.tot += pcs.nq[k];
+      (void)fd0;
       uint8_t* dst = x.host_ptr(sl);
-      const size_t wb = x.wbytes, sb = x.sbytes;
       std::atomic<int>* flag = &x.loading[size_t(sl)];
       std::atomic<int>* inflight = &pf_inflight_;
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        const size_t piece = size_t(1) << 20, np = (wb + piece - 1) / piece;
         std::atomic<bool>* ok = new std::atomic<bool>(true);
-        dispatch_apply(np + 1, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-          bool r;
-          if (i < np) r = pread_all(fd, dst + i * piece, std::min(piece, wb - i * piece), size_t(loc.w + i * piece));
-          else r = pread_all(fd, dst + wb, sb, size_t(loc.s));
-          if (!r) ok->store(false);
+        dispatch_apply(pcs.tot, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+          int k = 0;
+          while (i >= pcs.nq[k]) i -= pcs.nq[k], ++k;
+          const size_t o = i * piece;
+          if (!pread_all(pcs.q[k].fd, dst + pcs.q[k].dst + o, std::min<size_t>(piece, pcs.q[k].n - o), size_t(pcs.q[k].off + o)))
+            ok->store(false);
         });
         flag->store(ok->load() ? 0 : 2);
         delete ok;
@@ -2288,7 +3039,7 @@ class Dsv4Model final : public NativeModel {
     }
     for (size_t i : miss) {
       if (slot[i] >= 0) continue;  // a failed prefetch keeps its slot
-      const int sl = evict_slot(now);
+      const int sl = evict_slot(now, l);
       const int k = l * c_.E + need[i];
       if (x.pref[size_t(sl)]) x.pref[size_t(sl)] = 0, ++pf_wasted_;
       x.key[size_t(sl)] = k;
@@ -2521,7 +3272,7 @@ class Dsv4Model final : public NativeModel {
     std::vector<char> dense(LW.size(), 0);
     bool streaming = false;
     st_next_ = 0, prot_lo_ = -1, prot_hi_ = -2;
-    if (stream_on && !draft && xc_.n >= (kStreamAhead + 3) * c.E + 64)
+    if (stream_on && !draft && stream_ok_)
       for (int l = 0; l < int(LW.size()); ++l)
         if (full_rows(l) >= kStreamRows) dense[size_t(l)] = 1, streaming = true;
     Enc2 E(rt_);
@@ -2539,12 +3290,21 @@ class Dsv4Model final : public NativeModel {
     if (gaps_on && !draft && T <= 4) E.cbl = &cbl, E.cbs = &cbs_all;
     {
       const int32_t p[2] = {D, 4};
-      E.pipe("ds4_embed");
-      E.set(0, ids_);
-      E.set(1, embed_);
-      E.set(2, H_);
-      E.bytes(3, p);
-      E.threads(size_t(D), size_t(T), 1, 256);
+      if (embed_gg_ >= 0 && embed_gg_ != GGML_BF16) {  // GGUF rows of another type: decoded 32 values a thread
+        E.pipe(gg_kernel("gguf_embed_", embed_gg_));
+        E.set(0, embed_);
+        E.set(1, ids_);
+        E.set(2, H_);
+        E.bytes(3, D);
+        E.threads(size_t(D / 32), size_t(T), 1, 64);
+      } else {
+        E.pipe("ds4_embed");
+        E.set(0, ids_);
+        E.set(1, embed_);
+        E.set(2, H_);
+        E.bytes(3, p);
+        E.threads(size_t(D), size_t(T), 1, 256);
+      }
     }
     for (const Run& rn : runs) {
       const int32_t p[4] = {D, rn.n, rn.row, 0};
@@ -2735,14 +3495,23 @@ class Dsv4Model final : public NativeModel {
           if (hand && !eng_ready(w.eg)) settle();
           if (!drive) eng_wait(w.eg);  // its rows must be in ERAW_ before this command buffer is committed (drive: before its signal)
           const int ncol = (c.eng_max_n - 1) * c.eng_heads, Ke = w.e_wkv.K;
-          struct {
-            int rows, ncol, hd;
-          } ep{M, ncol, c.eng_hd};
-          E.pipe("ds4_engram_rows");
-          E.set(0, ERAW_[w.eg], size_t(r0) * size_t(ncol) * size_t(c.eng_hd + c.eng_hd / 32));
-          E.set(1, EE_);
-          E.bytes(2, ep);
-          E.threads(size_t(Ke), size_t(M), 1, 256);
+          if (w.tab.gg >= 0) {  // GGUF rows (IQ4_NL in the Mix builds), 32 values a thread
+            const int32_t ep[4] = {M, ncol, c.eng_hd, int(w.tab.rb)};
+            E.pipe(gg_kernel("gguf_engram_rows_", w.tab.gg));
+            E.set(0, ERAW_[w.eg], size_t(r0) * size_t(ncol) * eng_rb());
+            E.set(1, EE_);
+            E.raw(2, ep, sizeof ep);
+            E.threads(size_t(ncol * c.eng_hd / 32), size_t(M), 1, 64);
+          } else {
+            struct {
+              int rows, ncol, hd;
+            } ep{M, ncol, c.eng_hd};
+            E.pipe("ds4_engram_rows");
+            E.set(0, ERAW_[w.eg], size_t(r0) * size_t(ncol) * eng_rb());
+            E.set(1, EE_);
+            E.bytes(2, ep);
+            E.threads(size_t(Ke), size_t(M), 1, 256);
+          }
           quant(E, EE_, 0, M, Ke, Ke, 0);
           gemv8(E, w.e_wkv, EE_, Ke, EKV_, 5 * D, M);
           E.pipe("ds4_engram");
@@ -2890,7 +3659,7 @@ class Dsv4Model final : public NativeModel {
         hc_pre(E, prev, draft ? ds_norm_ : norm_, XN_, size_t(R) * size_t(D) * 4, g.r0 + g.n - g.nlog, g.nlog);
         R += g.nlog;
       }
-    if (R && head_.b) gemv(E, 2, Buf(head_), Buf{}, XN_, 0, D, LOG_, 0, c.V, c.V, D, R);
+    if (R && head_.b) gemv(E, head_fmt_, Buf(head_), Buf{}, XN_, 0, D, LOG_, 0, c.V, c.V, D, R);
     if (R && head_.b) E.check(draft ? "draft_logits" : "logits", -1, LOG_, 0, R, c.V, c.V, FDtype::F32);
     if (drive) {
       // ---- the whole pass is committed; the host follows the GPU layer by layer: route, slots (reads), tables, signal
@@ -3027,7 +3796,7 @@ class Dsv4Model final : public NativeModel {
     vec_post(E, KVp_, 0, &w.kv_norm, pos_, po, &invf, M, 1, HD, HD, true, false, true);
     for (Part& pt : bk.parts) attention_seq(E, w, l, segs[size_t(pt.seg)], bk.r0, pt, draft);
     vec_post(E, Q_, 0, nullptr, pos_, po, &invf, M, c.H, HD, HQ, true, true, true);
-    gemv(E, 0, w.wo_a.w, w.wo_a.s, Q_, 0, HQ, OA_, 0, c.OG * c.OR, w.wo_a.N, w.wo_a.K, M, c.OR, w.wo_a.K);
+    gemv(E, w.wo_a.fmt, w.wo_a.w, w.wo_a.s, Q_, 0, HQ, OA_, 0, c.OG * c.OR, w.wo_a.N, w.wo_a.K, M, c.OR, w.wo_a.K);
     quant(E, OA_, 0, M, c.OG * c.OR, c.OG * c.OR, 0);
     gemv8(E, w.wo_b, OA_, c.OG * c.OR, Y_, D, M);
   }
@@ -3392,6 +4161,7 @@ class Dsv4Model final : public NativeModel {
     quant_copy(E, XF_, size_t(r0) * size_t(D) * 4, D, XQ_, 0, D, M, D);
     if (shared) {
       gemv8(E, w.sh13, XQ_, D, SG_, 2 * IE, M);  // gate | up in one matrix
+      if (w.sh3.N) gemv8(E, w.sh3, XQ_, D, SG_, 2 * IE, M, 0, size_t(IE) * 4);  // GGUF: up of another type
       swiglu_q(E, SG_, 0, SG_, size_t(IE) * 4, 2 * IE, SH_, IE, M, IE, nil, 0);
       gemv8(E, w.sh2, SH_, IE, Yb ? Yb : Y_, D, M, 0, ybo);
     }
@@ -3445,10 +4215,52 @@ class Dsv4Model final : public NativeModel {
         E.groups(size_t((rows + q.nrow_tg - 1) / q.nrow_tg), size_t(ngroups), 1, 256);
       }
     };
-    xgemv(XQ_, XG_);
+    // GGUF experts: one dispatch per matrix (gate, up, down: each its own type), every row count
+    struct {
+      int N, K, xs, ys;
+      uint64_t woff;
+      int yoff, mode, nrow_tg, pad;
+    } gp{};
+    static const bool gg_tiles = !env_on("ESPETERO_DS4_GGUF_GEMV");
+    auto ggemv = [&](const GXMat& m, id<MTLBuffer> X, int xs, id<MTLBuffer> Y, int ys, int yoff, int mode) {
+      gp = {m.N, m.K, xs, ys, m.woff, yoff, mode, 8, 0};
+      if (tiled && gg_tiles && m.N % 64 == 0) {  // many rows: tiles of 64, 32 or 16 rows of a group
+        static const char* sfx[3] = {"_64", "_32", "_16"};
+        for (int q = 0; q < 3; ++q) {
+          if (!nt[q]) continue;
+          static const bool hf = !env_on("ESPETERO_DS4_GGUF_F32TILES");
+          const std::string nm = std::string(hf ? "hgguf_xgemm_" : "gguf_xgemm_") + gg_suffix(m.t) + sfx[q];
+          E.pipe(gg_kernel(nm.c_str(), -1));
+          for (int b = 0; b < 3; ++b) E.set(b, xc_.bufs[size_t(std::min<int>(b, int(xc_.bufs.size()) - 1))]);
+          E.set(3, XGRP_, go);
+          E.set(4, X);
+          E.set(5, Y);
+          E.set(6, xrow_, ao * 4);
+          E.bytes(7, gp);
+          E.set(8, XTILE_, to + size_t(2 * q * (tile_cap_ / 3)) * 4);
+          E.groups(size_t(m.N / 64), size_t(nt[q]), 1, 128);
+        }
+        return;
+      }
+      E.pipe(gg_kernel("gguf_xgemv_", m.t));
+      for (int b = 0; b < 3; ++b) E.set(b, xc_.bufs[size_t(std::min<int>(b, int(xc_.bufs.size()) - 1))]);
+      E.set(3, XGRP_, go);
+      E.set(4, X);
+      E.set(5, Y);
+      E.set(6, xrow_, ao * 4);
+      E.bytes(7, gp);
+      E.groups(size_t((m.N + 7) / 8), size_t(ngroups), 1, 256);
+    };
+    if (gguf_) {
+      ggemv(w.gx[0], XQ_, D, XG_, 2 * IE, 0, 0);
+      ggemv(w.gx[1], XQ_, D, XG_, 2 * IE, IE, 0);
+    } else {
+      xgemv(XQ_, XG_);
+    }
     swiglu_q(E, XG_, 0, XG_, size_t(IE) * 4, 2 * IE, XH_, IE, A, IE, wsc_, ao * 4);
     xp = {D, IE, IE, D, xp.wbytes, xp.sbytes, 1, 8};
-    xgemv(XH_, XP_);
+    if (gguf_) ggemv(w.gx[2], XH_, IE, XP_, D, 0, 1);
+    else xgemv(XH_, XP_);
     const int32_t p[2] = {D, K};
     E.pipe("ds4_moe_sum");
     E.set(0, XP_);
