@@ -904,6 +904,76 @@ the tokenizer under `tokenizer-compat/`, which `--model` and `espetero pull`
 skipped (they took top-level files only); `select_files` (hub.cpp) now takes
 it too (`tests/hub_test`).
 
+### 11.11 GGUF (llama.cpp `qwen4exp`, unsloth's quantizations; 2026-12-16)
+
+`espetero serve --model FILE-00001-of-0000N.gguf` runs llama.cpp's Qwen4-35B-A3B files (b13263's conversion,
+`Qwen4MoeForConditionalGeneration` → architecture `qwen4exp`, Flash-Next's) of any quantization unsloth
+publishes, the mmproj beside it (`mmproj*.gguf`, or `--mmproj PATH`) adding vision. The loader is Flash-Next's
+GGUF route (`load_q4_gguf`): the geometry comes from the metadata (`config_from_gguf`), every routed expert is
+resident at the file's own widths. What Qwen4-35B-A3B's files needed beyond Flash-Next's:
+
+* **Fused matrices.** b13263 writes three pairs as one tensor each, rows concatenated:
+  `attn_qkv_gate` = `attn_qkv` | `attn_gate` (the z rows: `ssm.inner_size`), `ssm_beta_alpha` = `ssm_beta` |
+  `ssm_alpha` (halves), `hc_{attn,ffn}_down_inject` = `hc_*_down` | `hc_*_inject` (the inject rows:
+  `hyper_connection.count`). `GGUFSource` resolves a part's name, absent from the file, to its rows of the fused
+  tensor (`fused_part`; whole blocks, any type). Value heads stay in llama.cpp's tiled order (`tiled_heads`), as
+  for Flash-Next.
+* **The n-gram table** (`per_layer_token_embd`, 160,003,584 rows of 128 in the second shard) is IQ4_NL up to
+  UD-Q4_K_XL, Q5_1 in UD-Q5_K_XL, Q8_0 in UD-Q6_K and UD-Q8_K_XL (21.8 GB). `NgramTable` takes one tensor of
+  IQ4_NL, Q4_0/1, Q5_0/1 or Q8_0 blocks (`gg`), rows decoded on the host as ggml's `dequantize_row_*`, then fp16
+  (`tests/qwen4_gguf_test`). The table is read through a mapping: keep that shard on an SSD (from the HDD every
+  token's 16 random rows wait for the disk). `ESPETERO_NGRAM_MODE=gpu` stays IQ4_NL-only.
+* **The MTP head.** Unlike Flash-Next's, these files carry the nextn block (`blk.40`: a QSA layer with its 256
+  experts, `eh_proj`, the norms and the head mixer); it drafts by default (`--mtp none` turns it off, `--mtp
+  PATH` takes another), with the 4-bit and 2-bit coarse draft heads built from the LM head as for MLX files.
+  UD-Q8_K_XL stores that block's experts in BF16: they load as 8-bit copies.
+* **BF16 matrices.** UD-Q8_K_XL keeps attention, DeltaNet in/out, the shared experts, the hyper-connection
+  up matrices and the MTP block in BF16. Kept dense (fp16) they ran as one-row tile GEMMs: 22 ms per decode
+  step, 44 tokens/s. They load as 8-bit affine copies per 32 columns (`q4_gguf_requant8`; Q8_0's group, so a
+  BF16 shared expert beside Q8_0 experts still runs as one more expert tile); `ESPETERO_GGUF_DENSE=1` keeps them
+  exact. Routers (F32) stay as stored.
+* **Tokenizer and template.** `tokenizer.ggml.pre` is `qwen4`: Qwen3.5's split regex without NFC (§11.3). The
+  template is the file's own; `<think>` is a special token in Qwen4 (an ordinary added token in Qwen3.5), so the
+  server now also matches the prompt's end against the special-parsed `<think>` to know the reply opens in
+  reasoning (before, xhigh/high/low replies came back as content with a literal `</think>`).
+
+**Parity** (c64 of §11.6: 64 windows of 4,096 tokens, 258,048 tokens, the BF16 reference; Espetero's final
+hidden states scored with each file's own LM head dequantized in fp32; `tests/qwen4_gguf_kld.sh`). Against the
+fp32 emulation of the same files (`tools/qwen4_rival.py` on branch tools/qwen4-rivals):
+
+| File | Emulation | Espetero, exact (`ESPETERO_GGUF_DENSE=1`) | Δ | Espetero, default | top-1 |
+|:--|--:|--:|--:|--:|--:|
+| unsloth UD-Q4_K_XL | 0.026199 | 0.026211 | +0.05 % | Q4DEF | 0.9459 |
+| unsloth UD-Q6_K | 0.015814 | 0.015835 | +0.13 % | Q6DEF | 0.9587 |
+
+(The default differs from the exact load only in the n-gram mix's BF16 key and value matrices, here 8-bit.)
+
+**Huihui-Qwen4-35B-A3B-abliterated, UD-Q8_K_XL** (huihui-ai's GGUF, rev cd4a6a66: unsloth's file with
+`ssm_out`, `attn_output`, `ffn_down_shexp` and `ffn_down_exps` of layers 3-31 abliterated; the table shard is
+unsloth's). Against the *original* model's BF16 reference the KLD measures the abliteration and the
+quantization together, not the engine: **0.03941** (default; exact load 0.03916), top-1 0.9358, p99 0.503,
+perplexity ratio 1.0061. For scale, unsloth's own UD-Q6_K scores 0.0158 and UD-Q4_K_XL 0.0262 on the same set,
+so most of it is the abliteration. Greedy chat, the four efforts (xhigh, high, low with reasoning; off without),
+a tool call and an image (the mmproj-BF16 tower: "a red circle and a blue square") all pass
+(`tests/qwen4_gguf_serve.sh` + `tests/qwen4_gguf_smoke.py`).
+
+**Speed** (M4 Max 128 GB, exclusive runs, `tests/qwen4_gguf_bench.sh`: bench_native and `espetero batch` on the
+16 prompts of §11.7, served defaults; MLX q8 run again in the same session):
+
+| File | Prefill 2K (tok/s) | Prompt 32K | Decode 1 seq. (tok/s) | after 32K | 4 / 16 / 64 seq. | Served, MTP (tok/s) | Draft acceptance | Peak |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|
+| MLX q8 (§11.8) | 1,917 | 21.0 s | 86 | 77 | 207 / 292 / 602 | 111.9 | 0.436 | 51.3 GB |
+| Huihui UD-Q8_K_XL | 1,893 | 21.2-22.8 s | 80-82 | 74.5 | 205 / 272 / 571 | 119.3 | 0.538 | 53.5 GB |
+| unsloth UD-Q4_K_XL | Q4SPEED |
+
+"Peak" is the job's memory footprint (bench_native; the served run's is 46 GB). Before the 8-bit copies the
+same Huihui file decoded at 44 tokens/s (22.1 ms per step, 845 dispatches; now 11.8 ms, 695, as MLX q8); the MTP
+draft took 4.6 ms before the coarse draft heads, 2.2 ms after. Loading takes 29-40 s from the SSD.
+
+Recipe: put both shards and the mmproj in one directory on an SSD (or the experts' shard anywhere and the table's
+shard on the SSD), then `espetero serve --model DIR/…-00001-of-00002.gguf`. With gputurn on studio:
+`gputurn -s --host studio -- build/espetero serve --model … --port P`.
+
 ## Appendix A. Tensor inventory (oQ4e names; logical shapes `[out, in]`)
 
 Quantized matrices have `.weight` (U32 codes), `.scales`, `.biases` (BF16).
