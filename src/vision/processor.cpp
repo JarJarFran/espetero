@@ -400,6 +400,142 @@ Prepared preprocess_deepseek(const RGBImage& image, int patch, int down, int max
   return out;
 }
 
+// ---- Pixtral images ------------------------------------------------------------------
+
+namespace {
+template <class F>
+void par_for(size_t n, F& fn) {
+  dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &fn, [](void* p, size_t i) { (*static_cast<F*>(p))(i); });
+}
+}  // namespace
+
+std::array<int, 2> pixtral_plan(int width, int height, int patch, int merge, int max_side) {
+  if (width <= 0 || height <= 0 || patch <= 0 || merge <= 0 || max_side <= 0) throw std::invalid_argument("image: bad size");
+  long w = width, h = height;
+  const double ratio = std::max(double(h) / max_side, double(w) / max_side);
+  if (ratio > 1) {
+    w = std::max(py_round(double(w) / ratio), 1L);
+    h = std::max(py_round(double(h) / ratio), 1L);
+  }
+  const long cell = long(patch) * merge;
+  return {int((h - 1) / cell + 1), int((w - 1) / cell + 1)};
+}
+
+std::vector<float> resize_area(const float* src, int sw, int sh, int cn, int dw, int dh) {
+  std::vector<float> dst(size_t(dw) * size_t(dh) * size_t(cn));
+  if (sw == dw && sh == dh) {
+    std::memcpy(dst.data(), src, dst.size() * 4);
+    return dst;
+  }
+  const double inv_x = double(dw) / sw, inv_y = double(dh) / sh;
+  const double scale_x = 1.0 / inv_x, scale_y = 1.0 / inv_y;
+  if (scale_x >= 1 && scale_y >= 1) {
+    // resizeArea_: separable tables (computeResizeAreaTab), rows of x sums weighted per destination row
+    struct Tab {
+      int d, s;
+      float a;
+    };
+    auto tabs = [](int ss, int ds, double scale) {
+      std::vector<Tab> t;
+      for (int dx = 0; dx < ds; ++dx) {
+        const double f1 = dx * scale, f2 = f1 + scale;
+        const double cw = std::min(scale, ss - f1);
+        int s1 = int(std::ceil(f1)), s2 = int(std::floor(f2));
+        s2 = std::min(s2, ss - 1);
+        s1 = std::min(s1, s2);
+        if (s1 - f1 > 1e-3) t.push_back({dx, s1 - 1, float((s1 - f1) / cw)});
+        for (int s = s1; s < s2; ++s) t.push_back({dx, s, float(1.0 / cw)});
+        if (f2 - s2 > 1e-3) t.push_back({dx, s2, float(std::min(std::min(f2 - s2, 1.0), cw) / cw)});
+      }
+      return t;
+    };
+    const std::vector<Tab> xt = tabs(sw, dw, scale_x), yt = tabs(sh, dh, scale_y);
+    // yt is ordered by destination row: split it into per-row ranges and fill rows in parallel
+    std::vector<size_t> ystart(size_t(dh) + 1, yt.size());
+    for (size_t k = yt.size(); k-- > 0;) ystart[size_t(yt[k].d)] = k;
+    for (int d = dh - 1; d >= 0; --d) ystart[size_t(d)] = std::min(ystart[size_t(d)], ystart[size_t(d) + 1]);
+    auto row = [&](size_t dy) {
+      std::vector<float> buf(size_t(dw) * size_t(cn)), sum(size_t(dw) * size_t(cn), 0.0f);
+      bool first = true;
+      for (size_t j = ystart[dy]; j < ystart[dy + 1]; ++j) {
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        const float* S = src + size_t(yt[j].s) * size_t(sw) * size_t(cn);
+        for (const Tab& x : xt)
+          for (int c = 0; c < cn; ++c) buf[size_t(x.d) * size_t(cn) + size_t(c)] += S[size_t(x.s) * size_t(cn) + size_t(c)] * x.a;
+        const float b = yt[j].a;
+        for (size_t i = 0; i < buf.size(); ++i) sum[i] = first ? buf[i] * b : sum[i] + buf[i] * b;
+        first = false;
+      }
+      std::memcpy(dst.data() + dy * size_t(dw) * size_t(cn), sum.data(), sum.size() * 4);
+    };
+    par_for(size_t(dh), row);
+    return dst;
+  }
+  // resizeGeneric_ with INTER_LINEAR coefficients in area mode (one or both sides grow)
+  std::vector<int> xo(static_cast<size_t>(dw)), yo(static_cast<size_t>(dh));
+  std::vector<float> xa(static_cast<size_t>(dw)), ya(static_cast<size_t>(dh));
+  for (int dx = 0; dx < dw; ++dx) {
+    int sx = int(std::floor(dx * scale_x));
+    float fx = float((dx + 1) - (sx + 1) * inv_x);
+    fx = fx <= 0 ? 0.0f : fx - std::floor(fx);
+    if (sx >= sw - 1) fx = 0, sx = sw - 1;
+    xo[size_t(dx)] = sx, xa[size_t(dx)] = fx;
+  }
+  for (int dy = 0; dy < dh; ++dy) {
+    const int sy = int(std::floor(dy * scale_y));
+    float fy = float((dy + 1) - (sy + 1) * inv_y);
+    fy = fy <= 0 ? 0.0f : fy - std::floor(fy);
+    yo[size_t(dy)] = sy, ya[size_t(dy)] = fy;
+  }
+  auto row = [&](size_t dy) {
+    const int r0 = std::clamp(yo[dy], 0, sh - 1), r1 = std::clamp(yo[dy] + 1, 0, sh - 1);
+    const float b1 = ya[dy], b0 = 1.0f - b1;
+    const float* S0 = src + size_t(r0) * size_t(sw) * size_t(cn);
+    const float* S1 = src + size_t(r1) * size_t(sw) * size_t(cn);
+    float* D = dst.data() + dy * size_t(dw) * size_t(cn);
+    for (int dx = 0; dx < dw; ++dx) {
+      const int sx = xo[size_t(dx)];
+      const float a1 = xa[size_t(dx)], a0 = 1.0f - a1;
+      const size_t i0 = size_t(sx) * size_t(cn), i1 = size_t(std::min(sx + 1, sw - 1)) * size_t(cn);
+      for (int c = 0; c < cn; ++c) {
+        const float h0 = sx >= sw - 1 ? S0[i0 + size_t(c)] : S0[i0 + size_t(c)] * a0 + S0[i1 + size_t(c)] * a1;
+        const float h1 = sx >= sw - 1 ? S1[i0 + size_t(c)] : S1[i0 + size_t(c)] * a0 + S1[i1 + size_t(c)] * a1;
+        D[size_t(dx) * size_t(cn) + size_t(c)] = h0 * b0 + h1 * b1;
+      }
+    }
+  };
+  par_for(size_t(dh), row);
+  return dst;
+}
+
+Prepared preprocess_pixtral(const RGBImage& image, int patch, int merge, int max_side) {
+  const auto plan = pixtral_plan(image.width, image.height, patch, merge, max_side);
+  const int W = plan[1] * patch * merge, H = plan[0] * patch * merge;
+  std::vector<float> f(image.rgb.size());
+  for (size_t i = 0; i < f.size(); ++i) f[i] = float(image.rgb[i]);
+  const std::vector<float> r = resize_area(f.data(), image.width, image.height, 3, W, H);
+  static const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f}, stdv[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  Prepared out;
+  const int gh = H / patch, gw = W / patch, K = 3 * patch * patch;
+  out.grid_t = 1, out.grid_h = gh, out.grid_w = gw;
+  out.pixels.resize(size_t(gh) * size_t(gw) * size_t(K));
+  for (int py = 0; py < gh; ++py)
+    for (int px = 0; px < gw; ++px) {
+      float* o = out.pixels.data() + (size_t(py) * size_t(gw) + size_t(px)) * size_t(K);
+      for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < patch; ++i)
+          for (int j = 0; j < patch; ++j) {
+            const float v = r[((size_t(py) * patch + size_t(i)) * size_t(W) + size_t(px) * patch + size_t(j)) * 3 + size_t(c)];
+            float x = v / 255.0f;  // np.divide(img, float32(255)), then -= mean, /= std (float32)
+            x -= mean[c];
+            x /= stdv[c];
+            o[(size_t(c) * patch + size_t(i)) * patch + size_t(j)] = x;
+          }
+    }
+  out.digest = digest(out.pixels.data(), out.pixels.size(), out.grid());
+  return out;
+}
+
 // ---- tokens and positions ---------------------------------------------------------
 
 int image_tokens(std::array<int, 3> grid, int merge) {

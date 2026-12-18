@@ -386,6 +386,12 @@ Engine::Engine(const EngineOptions& options) : opt_(options) {
   if (I.vision && I.vision_layout == "deepseek") {  // one placeholder per image; no start / end tokens of its own
     image_token = run_start = I.image_token_id;
     if (image_token < 0) throw std::runtime_error("vision model without an image token id");
+  } else if (I.vision && I.vision_layout == "pixtral") {  // [IMG] placeholder; the run starts with [IMG] too
+    image_token = run_start = I.image_token_id;
+    image_break = tok_->token_id("[IMG_BREAK]");
+    image_end = tok_->token_id("[IMG_END]");
+    if (image_token < 0 || image_break < 0 || image_end < 0 || I.vision_max_side <= 0)
+      throw std::runtime_error("Pixtral vision model without [IMG] / [IMG_BREAK] / [IMG_END] or a maximum image size");
   } else if (I.vision && I.family == "lfm2") {
     // LFM2-VL: the template writes <image>; the processor's run is
     // <|image_start|> (tile markers and image tokens) <|image_end|>.
@@ -920,6 +926,17 @@ int Engine::image_tokens(const std::string& data_url, int64_t max_pixels, int64_
     check_image_rows(n, I.max_rows);
     return n;
   }
+  if (I.vision_layout == "pixtral") {
+    int n = 0;
+    try {
+      const auto plan = vision::pixtral_plan(int(w), int(h), I.vision_patch, I.vision_merge, I.vision_max_side);
+      n = vision::pixtral_run(plan[0], plan[1]);
+    } catch (const std::exception& e) {
+      throw RequestError(422, std::string("image: ") + e.what());
+    }
+    check_image_rows(n, I.max_rows);
+    return n;
+  }
   int n = 0;
   try {
     if (lfm2_spec_) {  // LFM2-VL: its own layout, no pixel budget
@@ -978,6 +995,26 @@ PreparedImage Engine::prepare_image_capped(const std::string& data_url, int64_t 
     out.ntok = vision::deepseek_run((p.grid_h + I.vision_merge - 1) / I.vision_merge, (p.grid_w + I.vision_merge - 1) / I.vision_merge);
     out.digest = hex(p.digest.data(), p.digest.size());
     check_image_rows(out.ntok, I.max_rows);
+    return out;
+  }
+  if (I.vision_layout == "pixtral") {  // mistral_common's resize and run (detail levels do not apply)
+    vision::Prepared p;
+    try {
+      p = vision::preprocess_pixtral(rgb, I.vision_patch, I.vision_merge, I.vision_max_side);
+    } catch (const std::exception& e) {
+      throw RequestError(422, std::string("image: ") + e.what());
+    }
+    PreparedImage out;
+    out.pixels = std::move(p.pixels);
+    out.grid_t = 1, out.grid_h = p.grid_h, out.grid_w = p.grid_w;
+    const int rows = p.grid_h / I.vision_merge, cols = p.grid_w / I.vision_merge;
+    out.run.reserve(size_t(vision::pixtral_run(rows, cols)));
+    for (int r = 0; r < rows; ++r) {
+      out.run.insert(out.run.end(), size_t(cols), image_token);
+      out.run.push_back(r + 1 < rows ? image_break : image_end);
+    }
+    out.digest = hex(p.digest.data(), p.digest.size());
+    check_image_rows(int(out.run.size()), I.max_rows);
     return out;
   }
   if (lfm2_spec_) return prepare_lfm2_image(rgb, max_pixels_lfm2);
@@ -1504,7 +1541,7 @@ json::Value Engine::decide(const json::Value& body) {
     plan.image_tokens = int(plan.prefix.size() - before + job->images.size() * size_t(1 - image_wrap()));
     std::vector<int32_t> ps = plan.prefix;
     ps.insert(ps.end(), plan.stem.begin(), plan.stem.end());
-    if (model_->info().vision_layout != "deepseek") job->positions = mrope_positions(ps, job->images);
+    if (!plain_vision_positions()) job->positions = mrope_positions(ps, job->images);
     for (const auto& im : job->images) job->digest += im.digest;
   }
   if (plan.max_prompt_tokens() + 1 > size_t(model_->info().max_ctx))
@@ -1699,7 +1736,7 @@ json::Value Engine::systemone(const json::Value& body) {
   job->rec = clef::encode(*tok_, *state, questions ? *questions : json::Value(), itoks, image_token, max_length,
                           has_max_state, max_state, clef_omni_);
   const double encode_ms = ms_since(t_enc);
-  if (!job->images.empty() && model_->info().vision_layout != "deepseek") job->positions = mrope_positions(job->rec.ids, job->images);
+  if (!job->images.empty() && !plain_vision_positions()) job->positions = mrope_positions(job->rec.ids, job->images);
   for (const PreparedImage& im : job->images) job->digest += im.digest;
   if (const json::Value* salt = body.get("cache_salt"); salt && salt->is_string()) {  // no sharing across salts
     job->digest.push_back('\0');

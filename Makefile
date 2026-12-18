@@ -296,6 +296,10 @@ $(BUILD)/vision_limits_test: tests/vision_limits_test.cpp $(VISION_OBJS) $(BUILD
 $(BUILD)/ling_vision_test: tests/ling_vision_test.cpp $(VISION_OBJS) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
 
+# Pixtral image preprocessing against tools/nemochonk_vision_ref.py's pixels (REF_DIR).
+$(BUILD)/pixtral_check: tests/pixtral_check.cpp $(VISION_OBJS) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
+
 # Hugging Face ids, downloads into the hub cache from a fake Hub on 127.0.0.1,
 # model footprints and the memory check.
 HUB_OBJS := $(BUILD)/obj/server/hub.o $(BUILD)/obj/server/download.o $(BUILD)/obj/server/models.o $(BUILD)/obj/server/catalog.o \

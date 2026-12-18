@@ -88,10 +88,13 @@ struct ModelInfo {
   // "qwen": Qwen-VL patches and runs (<|image_pad|>, merge x merge cells per token);
   // "deepseek": DeepSeek-VL2 style (ImageRef: grid_h x grid_w patches of 3 x patch x patch,
   // the run [start] + (row of ceil(w / merge) tokens + newline) x ceil(h / merge) + [end]);
-  // "minicpm": MiniCPM-OCR's slices (views of a PreparedImage, SigLIP patch rows, plain positions).
+  // "minicpm": MiniCPM-OCR's slices (views of a PreparedImage, SigLIP patch rows, plain positions);
+  // "pixtral": mistral_common's images (ImageRef: grid_h x grid_w patches of 3 x patch x patch, the
+  // run ([IMG] x grid_w / merge, [IMG_BREAK]) x grid_h / merge with [IMG_END] last, plain positions).
   std::string vision_layout = "qwen";
   int image_token_id = -1;  // the placeholder the chat template writes for an image (-1: the layout's default)
   int vision_max_tokens = 0, vision_min_pixels = 0;  // deepseek: the run's token budget, the pixel floor
+  int vision_max_side = 0;                           // pixtral: the longest image side in pixels
   double load_ms = 0, tune_ms = 0;
   // Fase 3 device profile: the measured cost of a dependent dispatch boundary
   // (us, tiny-kernel chain) and the GPU family (1 M1/M2, 2 M3/M4); measured

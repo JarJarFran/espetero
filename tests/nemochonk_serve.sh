@@ -8,7 +8,9 @@
 #
 #   gputurn submit -s --host here --mem 66 -- tests/nemochonk_serve.sh MODEL_DIR [PORT]
 #
-# MAX_TOKENS (default 768) per reply.
+# MAX_TOKENS (default 768) per reply. IMAGES="a.png b.jpg": also describe each image, then all of them in one
+# message; MC_PY=python-with-mistral_common: print each image request's prompt tokens as mistral_common counts
+# them beside the server's usage. ONLY_IMAGES=1: the image requests alone.
 set -u
 MODEL=${1:?usage: nemochonk_serve.sh MODEL_DIR [PORT]}
 PORT=${2:-18432}
@@ -47,6 +49,38 @@ print("  finish:", d["choices"][0].get("finish_reason"), " usage:", d.get("usage
 }
 J() { python3 -I -c "import json,sys; print(json.dumps($1))" "${@:2}"; }
 TOOLS='[{"type":"function","function":{"name":"get_weather","description":"Current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}},"required":["city"]}}}]'
+IMGREQ() {  # prompt, files...: one user message with the images, then the prompt
+  python3 -I -c '
+import base64, json, mimetypes, sys
+parts = []
+for f in sys.argv[3:]:
+    mime = mimetypes.guess_type(f)[0] or "image/png"
+    parts.append({"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, base64.b64encode(open(f, "rb").read()).decode())}})
+parts.append({"type": "text", "text": sys.argv[1]})
+print(json.dumps({"messages": [{"role": "user", "content": parts}], "max_tokens": int(sys.argv[2]), "temperature": 0, "reasoning_effort": "low"}))' "$1" "$MAX" "${@:2}"
+}
+MCCOUNT() {  # the same request's prompt tokens by mistral_common
+  [ -n "${MC_PY:-}" ] || return 0
+  "$MC_PY" -I -c '
+import json, sys
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+from mistral_common.protocol.instruct.request import ChatCompletionRequest
+d = json.load(sys.stdin)
+mt = MistralTokenizer.from_file(sys.argv[1] + "/tekken.json")
+req = ChatCompletionRequest.from_openai(messages=d["messages"], reasoning_effort=d.get("reasoning_effort"))
+print("  mistral_common prompt tokens:", len(mt.encode_chat_completion(req).tokens))' "$MODEL"
+}
+if [ -n "${IMAGES:-}" ]; then
+  for img in $IMAGES; do
+    body=$(IMGREQ "Describe this image in one sentence." "$img")
+    ask "image $(basename "$img")" "$body"
+    MCCOUNT <<<"$body"
+  done
+  body=$(IMGREQ "How many images did I send, and what does each show? One short line per image." $IMAGES)
+  ask "all images" "$body"
+  MCCOUNT <<<"$body"
+fi
+[ "${ONLY_IMAGES:-0}" = 1 ] && exit $fail
 for p in "What is the capital of France? Answer in one word." \
          "If I have 3 apples and eat one, how many are left? Answer with a number." \
          "Write a haiku about the sea."; do

@@ -333,6 +333,11 @@ class Engine {
   // <|vision_start|>; LFM2-VL: <|image_start|>; Gemma 4 and DeepSeek: the
   // placeholder itself).
   int32_t image_token = -1, vision_start = -1, vision_end = -1, run_start = -1;
+  int32_t image_break = -1, image_end = -1;  // Pixtral: [IMG_BREAK] ends a row of the run, [IMG_END] the last
+  bool plain_vision_positions() const {  // DeepSeek, Pixtral: no M-RoPE positions
+    const std::string& l = model_->info().vision_layout;
+    return l == "deepseek" || l == "pixtral";
+  }
   bool gemma_vision() const { return model_->info().vision && model_->info().family == "gemma4"; }
   // Tokens an image's run takes beside its soft tokens (Gemma 4: the <|image> / <image|> pair).
   int image_wrap() const { return gemma_vision() ? 2 : 0; }

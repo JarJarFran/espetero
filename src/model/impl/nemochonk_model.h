@@ -334,6 +334,23 @@ class DevModel {
       E.bytes(3, p);
       E.threads(size_t(D), size_t(T), 1, 256);
     }
+    if (!ov_.empty()) {  // image tokens take their embeddings from the tower
+      int32_t* pr = static_cast<int32_t*>([IPR_ contents]);
+      int n = 0;
+      for (int i = 0; i < T; ++i) {
+        const long r = long(p0) + i - ov_base_;
+        if (r >= 0 && r < long(ov_.size()) && ov_[size_t(r)] >= 0) pr[2 * n] = i, pr[2 * n + 1] = ov_[size_t(r)], ++n;
+      }
+      if (n > 0) {
+        const int32_t p[3] = {D, c_.S, n};
+        E.pipe("nc_place_rows");
+        E.set(0, IMG_);
+        E.set(1, H_);
+        E.set(2, IPR_);
+        E.bytes(3, p);
+        E.threads(size_t(D), size_t(n), 1, 256);
+      }
+    }
     for (int b = 0; b < NB_; ++b) {
       const LayerW& w = L[size_t(b)];
       read(E, w.f_a, w.n_a, X_, T);
@@ -399,6 +416,33 @@ class DevModel {
   // Routed experts by address (resident experts): the table, slot rows of w1 / w2 outputs, the host's sorted rows
   // (xr | orig | ws) and tiles of the grouped GEMM, for up to XC_ tokens at a time.
   id<MTLBuffer> XT_ = nil, XP1_ = nil, XO_ = nil, XQ_ = nil, XTILE_ = nil;
+  // vision: weights, tower scratch for up to vcap_ patch rows, the current root's image embeddings (IMG_) with per
+  // root row (from ov_base_) the embedding row that replaces its token's, and a pass's (row, embedding) pairs (IPR_)
+  struct VisLayer {
+    Buf n1, n2;
+    Mat qkv, wo, w13, w2;
+  };
+  struct Vis {
+    bool on = false;
+    int D = 0, H = 0, HD = 0, I = 0, P = 0, M = 0, KP = 0;
+    Mat patch, merge, w_in, w_out;
+    Buf ln_pre, pre_mm, fp;
+    std::vector<VisLayer> L;
+  } vis_;
+  struct NcVitPrepP {
+    int N, H, HD;
+    float scale;
+  };
+  struct NcSwiP {
+    int rows, n;
+    float sc;
+  };
+  id<MTLBuffer> VPX_ = nil, VX_ = nil, VXN_ = nil, VQKV_ = nil, VQ_ = nil, VK_ = nil, VV_ = nil, VO_ = nil, VH_ = nil, VPOS_ = nil,
+                VSEG_ = nil, IMG_ = nil, IPR_ = nil;
+  int vcap_ = 0;
+  size_t img_bytes_ = 0;
+  std::vector<int> ov_;
+  int ov_base_ = 0;
   int XC_ = 0;
   int xgemv_max_ = [] {  // tokens up to which the routed experts are the direct GEMV (no host round trip)
     const char* e = std::getenv("ESPETERO_NEMOCHONK_XGEMV_MAX");
@@ -643,7 +687,221 @@ class DevModel {
       w.mtp_linear = mx8({"mtp_linear"});
       w.norm_e = vecf("mtp_norm_e.weight"), w.norm_h = vecf("mtp_norm_h.weight"), w.mtp_norm = vecf("mtp_norm.weight");
     }
+    load_vision();
   }
+
+  // ---------------------------------------------------------------- vision (Pixtral's encoder, merger, adapter)
+  // patch_conv as a GEMM over 3 x 14 x 14 pixels (588, padded to 608) -> ln_pre -> layers of
+  // [x + wo . attn(rope2d(wq h), rope2d(wk h), wv h), h = norm(x); x + w2 . swiglu(w1 h, w3 h), h = norm(x)]
+  // (bidirectional within the image) -> pre_mm_projector_norm -> 2 x 2 unfold (channel major) -> merging_layer
+  // -> w_in, GELU (tanh), w_out: one embedding per [IMG] token. Weights bf16, fp16 GEMM operands; w2 carries
+  // kVisW2Scale and the SwiGLU outputs 1 / kVisW2Scale (the last layers' SwiGLU outputs reach ~6e4).
+  static constexpr float kVisW2Scale = 32.0f;
+  void scale_bf16(Mat& m, float s) {
+    uint16_t* w = static_cast<uint16_t*>(ptr(m.w));
+    parallel_for(size_t(m.N), [&](size_t r) {
+      for (size_t k = 0; k < size_t(m.K); ++k) {
+        const float f = bf16_to_f32(w[r * size_t(m.K) + k]) * s;  // a power of two: exact
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        w[r * size_t(m.K) + k] = uint16_t(u >> 16);
+      }
+    });
+  }
+  void load_vision() {
+    if (!c_.vision || !has("vision_encoder.patch_conv.weight") || env_on("ESPETERO_NEMOCHONK_NO_VISION")) return;
+    Vis& v = vis_;
+    v.D = c_.v_D, v.H = c_.v_heads, v.HD = c_.v_D / std::max(1, c_.v_heads), v.I = c_.v_I, v.P = c_.v_patch, v.M = c_.v_merge;
+    if (v.HD != 128 || v.D != v.H * v.HD) fail("nemochonk: vision heads of " + std::to_string(v.HD) + " (the attention has 128)");
+    const int K = c_.v_ch * v.P * v.P;
+    v.KP = (K + 31) / 32 * 32;
+    {
+      const ds4::TInfo& ti = t("vision_encoder.patch_conv.weight");
+      if (ti.dtype != "BF16" || ti.nbytes != uint64_t(v.D) * uint64_t(K) * 2) fail("nemochonk: vision_encoder.patch_conv.weight: bad shape");
+      const std::vector<uint8_t> w = bytes_of("vision_encoder.patch_conv.weight");
+      v.patch = Mat{kBF16, v.D, v.KP, rt_.arena->alloc(size_t(v.D) * size_t(v.KP) * 2), {}};
+      uint8_t* d = static_cast<uint8_t*>(ptr(v.patch.w));
+      std::memset(d, 0, size_t(v.D) * size_t(v.KP) * 2);
+      for (int r = 0; r < v.D; ++r) std::memcpy(d + size_t(r) * size_t(v.KP) * 2, w.data() + size_t(r) * size_t(K) * 2, size_t(K) * 2);
+    }
+    v.ln_pre = vecf("vision_encoder.ln_pre.weight");
+    v.L.resize(size_t(c_.v_layers));
+    for (int l = 0; l < c_.v_layers; ++l) {
+      const std::string p = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
+      VisLayer& w = v.L[size_t(l)];
+      w.n1 = vecf(p + "attention_norm.weight");
+      w.n2 = vecf(p + "ffn_norm.weight");
+      w.qkv = bf16cat({p + "attention.wq.weight", p + "attention.wk.weight", p + "attention.wv.weight"});
+      w.wo = bf16(p + "attention.wo.weight");
+      w.w13 = bf16cat({p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"});
+      w.w2 = bf16(p + "feed_forward.w2.weight");
+      scale_bf16(w.w2, kVisW2Scale);
+    }
+    if (has("pre_mm_projector_norm.weight")) v.pre_mm = vecf("pre_mm_projector_norm.weight");
+    v.merge = bf16("patch_merger.merging_layer.weight");
+    v.w_in = bf16("vision_language_adapter.w_in.weight");
+    v.w_out = bf16("vision_language_adapter.w_out.weight");
+    if (v.merge.K != v.D * v.M * v.M || v.w_in.K != v.merge.N || v.w_out.K != v.w_in.N || v.w_out.N != c_.D)
+      fail("nemochonk: the patch merger / adapter shapes do not chain to the model width");
+    // per rotary pair: rows theta^(-4k / HD) (k < HD / 4), columns theta^(-(4(k - HD / 4) + 2) / HD)
+    std::vector<float> fp(size_t(v.HD / 2));
+    for (int k = 0; k < v.HD / 2; ++k) {
+      const int m = k < v.HD / 4 ? 2 * k : 2 * (k - v.HD / 4) + 1;
+      fp[size_t(k)] = float(std::pow(double(c_.v_theta), -2.0 * m / v.HD));
+    }
+    v.fp = vecf(fp);
+    v.on = true;
+  }
+  // tower scratch for N patch rows
+  void ensure_vis(int N) {
+    if (N <= vcap_) return;
+    vcap_ = N;
+    const Vis& v = vis_;
+    auto F = [&](size_t n) { return rt_.buffer(std::max<size_t>(n, 4) * 4); };
+    VPX_ = F(size_t(N) * v.KP), VX_ = F(size_t(N) * v.D), VXN_ = F(size_t(N) * v.D);
+    VQKV_ = F(size_t(N) * 3 * v.D);
+    VQ_ = rt_.buffer(size_t(N) * v.D * 2), VK_ = rt_.buffer(size_t(N) * v.D * 2), VV_ = rt_.buffer(size_t(N) * v.D * 2);
+    VO_ = rt_.buffer(size_t(N) * v.D * 2);
+    VH_ = F(size_t(N) * std::max(2 * v.I, v.w_in.N));
+    VPOS_ = F(size_t(N) * 2), VSEG_ = F(size_t(N) * 2);
+  }
+  int vis_tokens(const ImageRef& im) const {
+    const Vis& v = vis_;
+    if (im.grid_t != 1 || im.grid_h <= 0 || im.grid_w <= 0 || im.grid_h % v.M || im.grid_w % v.M || !im.pixels)
+      fail("nemochonk: an image grid of " + std::to_string(im.grid_h) + " x " + std::to_string(im.grid_w) + " patches");
+    return (im.grid_h / v.M) * (im.grid_w / v.M);
+  }
+  // One image through the tower: its [IMG] embeddings ([tokens][D] fp32, reading order) into out + ooff.
+  void vis_encode(const ImageRef& im, id<MTLBuffer> out, size_t ooff) {
+    const Vis& v = vis_;
+    if (!v.on) fail("nemochonk: no vision tower loaded");
+    const int gh = im.grid_h, gw = im.grid_w, N = gh * gw, D = v.D, K = c_.v_ch * v.P * v.P;
+    const int lh = gh / v.M, lw = gw / v.M, L = lh * lw, A = v.w_in.N;
+    ensure_vis(N);
+    float* px = static_cast<float*>([VPX_ contents]);
+    int32_t* pos = static_cast<int32_t*>([VPOS_ contents]);
+    int32_t* seg = static_cast<int32_t*>([VSEG_ contents]);
+    parallel_for(size_t(N), [&](size_t r) {
+      std::memcpy(px + r * size_t(v.KP), im.pixels + r * size_t(K), size_t(K) * 4);
+      std::memset(px + r * size_t(v.KP) + K, 0, size_t(v.KP - K) * 4);
+    });
+    for (int r = 0; r < N; ++r) pos[2 * r] = r / gw, pos[2 * r + 1] = r % gw, seg[2 * r] = 0, seg[2 * r + 1] = N;
+    Enc E(rt_);
+    const char* vd = std::getenv("ESPETERO_NEMOCHONK_VDUMP");  // development: each layer's output rows
+    const std::string vdump = vd ? vd : "";
+    gemv(E, v.patch, VPX_, 0, v.KP, VX_, 0, D, N);
+    norm(E, VX_, 0, v.ln_pre, N, 1, D, D);
+    const NcVitPrepP pp{N, v.H, v.HD, float(1.0 / std::sqrt(double(v.HD)))};
+    const struct {
+      int N, H;
+    } ap{N, v.H};
+    for (const VisLayer& w : v.L) {
+      copy_rows(E, VX_, 0, D, VXN_, 0, D, D, N);
+      norm(E, VXN_, 0, w.n1, N, 1, D, D);
+      gemv(E, w.qkv, VXN_, 0, D, VQKV_, 0, 3 * D, N);
+      E.pipe("nc_vit_prep");
+      E.set(0, VQKV_);
+      E.set(1, VPOS_);
+      E.set(2, v.fp);
+      E.set(3, VQ_);
+      E.set(4, VK_);
+      E.set(5, VV_);
+      E.bytes(6, pp);
+      E.threads(size_t(v.HD / 2), size_t(v.H), size_t(N), 64);
+      E.pipe("vit_attention2_128");
+      E.set(0, VQ_);
+      E.set(1, VK_);
+      E.set(2, VV_);
+      E.set(3, VSEG_);
+      E.set(4, VO_);
+      E.bytes(5, ap);
+      E.groups(size_t(v.H), size_t((N + 63) / 64), 1, 256);
+      {
+        const uint32_t n = uint32_t(size_t(N) * D);
+        E.pipe("ds4_h2f");
+        E.set(0, VO_);
+        E.set(1, VXN_);
+        E.bytes(2, n);
+        E.threads(size_t(n), 1, 1, 256);
+      }
+      gemv(E, w.wo, VXN_, 0, D, VX_, 0, D, N, true);
+      copy_rows(E, VX_, 0, D, VXN_, 0, D, D, N);
+      norm(E, VXN_, 0, w.n2, N, 1, D, D);
+      gemv(E, w.w13, VXN_, 0, D, VH_, 0, 2 * v.I, N);
+      {
+        const NcSwiP sp{N, v.I, 1.0f / kVisW2Scale};
+        E.pipe("nc_vswiglu");
+        E.set(0, VH_);
+        E.bytes(1, sp);
+        E.threads(size_t(v.I), size_t(N), 1, 256);
+      }
+      gemv(E, w.w2, VH_, 0, 2 * v.I, VX_, 0, D, N, true);
+      dump(E, vdump, "v" + std::to_string(&w - v.L.data()), VX_, size_t(N) * D * 4);
+    }
+    if (v.pre_mm.b) norm(E, VX_, 0, v.pre_mm, N, 1, D, D);
+    {
+      const int32_t up[6] = {gh, gw, D, v.M, lh, lw};
+      E.pipe("ds4_unfold");
+      E.set(0, VX_);
+      E.set(1, VQKV_);
+      E.bytes(2, up);
+      E.threads(size_t(D * v.M * v.M), size_t(L), 1, 256);
+    }
+    gemv(E, v.merge, VQKV_, 0, D * v.M * v.M, VXN_, 0, D, L);
+    gemv(E, v.w_in, VXN_, 0, D, VH_, 0, A, L);
+    {
+      const uint32_t n = uint32_t(size_t(L) * A);
+      E.pipe("nc_gelu_tanh");
+      E.set(0, VH_);
+      E.bytes(1, n);
+      E.threads(size_t(n), 1, 1, 256);
+    }
+    gemv(E, v.w_out, VH_, 0, A, out, ooff, c_.D, L);
+    E.end();
+    gpu_ms_ += E.gpu_ms;
+  }
+ public:
+  // The images of the root that continues a sequence at position `base` (`len` tokens; ImageRef rows relative to
+  // it): their embeddings into IMG_ and, per root row, the embedding that replaces its token's (pass()).
+  void set_images(const ImageRef* ims, int n, int base, int len) {
+    const Vis& v = vis_;
+    if (!v.on) fail("nemochonk: images without a vision tower (ESPETERO_NEMOCHONK_NO_VISION?)");
+    size_t rows = 0;
+    for (int k = 0; k < n; ++k) rows += size_t(vis_tokens(ims[k]));
+    if (rows * size_t(c_.D) * 4 > img_bytes_) {
+      img_bytes_ = rows * size_t(c_.D) * 4;
+      IMG_ = rt_.buffer(img_bytes_);
+    }
+    ov_.assign(size_t(std::max(0, len)), -1);
+    ov_base_ = base;
+    size_t e = 0;
+    for (int k = 0; k < n; ++k) {
+      const ImageRef& im = ims[k];
+      const int lw = im.grid_w / v.M, nt = vis_tokens(im);
+      for (int j = 0; j < nt; ++j) {
+        const int row = im.row + (j / lw) * (lw + 1) + j % lw;
+        if (row < 0 || row >= len) fail("nemochonk: an image run outside its root");
+        ov_[size_t(row)] = int(e) + j;
+      }
+      vis_encode(im, IMG_, e * size_t(c_.D) * 4);
+      e += size_t(nt);
+    }
+  }
+  void clear_images() { ov_.clear(); }
+  // Development / encode_images: the [IMG] embeddings of each image, back to back ([sum tokens][D]).
+  void encode_images(const std::vector<ImageRef>& ims, float* out) {
+    size_t rows = 0;
+    for (const ImageRef& im : ims) rows += size_t(vis_tokens(im));
+    id<MTLBuffer> b = rt_.buffer(std::max<size_t>(rows, 1) * size_t(c_.D) * 4);
+    size_t e = 0;
+    for (const ImageRef& im : ims) {
+      vis_encode(im, b, e * size_t(c_.D) * 4);
+      e += size_t(vis_tokens(im));
+    }
+    std::memcpy(out, [b contents], rows * size_t(c_.D) * 4);
+  }
+  bool has_vision() const { return vis_.on; }
+ private:
 
   // ---------------------------------------------------------------- the expert cache (glm5_model.h's)
   void make_cache(double gb, int slots) {
@@ -850,6 +1108,7 @@ class DevModel {
     RL_ = F(size_t(T) * c_.E), RSEL_ = F(size_t(T) * c_.K), RW_ = F(size_t(T) * c_.K), XR_ = F(size_t(T) * c_.K * 2 + 64);
     LAT_ = F(size_t(T) * c_.LAT), ACC_ = F(size_t(T) * c_.LAT);
     HN_ = F(size_t(T) * D), RESID_ = F(size_t(T) * D);
+    IPR_ = F(size_t(T) * 2);
     LOG_ = F(size_t(std::max(max_reads_, 1)) * c_.V);
     XC_ = std::min(T, std::getenv("ESPETERO_NEMOCHONK_XCHUNK") ? std::atoi(std::getenv("ESPETERO_NEMOCHONK_XCHUNK")) : 2048);
     XP1_ = F(size_t(XC_) * c_.K * c_.IE), XO_ = F(size_t(XC_) * c_.K * c_.LAT), XQ_ = F(size_t(XC_) * c_.K * 3);
@@ -1377,7 +1636,16 @@ class NemochonkModel final : public NativeModel {
     info_.commit = false;
     info_.hidden_states = false;
     info_.mtp = false;
-    info_.vision = false;
+    info_.vision = m_->has_vision();
+    if (info_.vision) {
+      info_.vision_layout = "pixtral";
+      info_.vision_patch = c.v_patch;
+      info_.vision_merge = c.v_merge;
+      info_.vision_patch_dim = c.v_ch * c.v_patch * c.v_patch;
+      info_.vision_temporal = 1;
+      info_.image_token_id = c.img_tok;
+      info_.vision_max_side = c.v_max;
+    }
     info_.load_ms = ms_since(t0);
     out_.clear();
   }
@@ -1522,7 +1790,7 @@ class NemochonkModel final : public NativeModel {
   }
   void draft(const std::vector<DraftRequest>&, PassStats*) override { fail("nemochonk: no MTP drafts in the engine yet"); }
   void commit(const std::vector<CommitRequest>&, PassStats*) override { fail("nemochonk: no verify-commit"); }
-  void encode_images(const std::vector<ImageRef>&, float*, PassStats*) override { fail("nemochonk: no vision tower yet"); }
+  void encode_images(const std::vector<ImageRef>& images, float* out, PassStats*) override { m_->encode_images(images, out); }
   void set_profile(bool) override {}
   std::string profile_json() override { return "{\"expert_cache\":" + m_->cache_json() + "}"; }
   bool set_option(const std::string&, int) override { return false; }
@@ -1564,7 +1832,6 @@ class NemochonkModel final : public NativeModel {
     for (size_t i = 0; i < trees.size(); ++i) {
       const TreeSpec& t = trees[i];
       if (t.commit_chain > 0) fail("nemochonk: no verify-commit");
-      if (t.n_images > 0) fail("nemochonk: no vision tower yet");
       if (t.out_hidden || t.out_last_hidden || t.out_rows_hidden) fail("nemochonk: hidden-state readouts are not supported");
       if (t.root_len <= 0 && t.n_leaves <= 0) fail("nemochonk: empty tree");
       out_[i].resize(size_t(std::max(0, t.n_leaves)) + (t.score_root ? 1 : 0));
@@ -1577,6 +1844,11 @@ class NemochonkModel final : public NativeModel {
       Seq& tgt = t.save >= 0 ? user(t.save) : t.work >= 0 ? user(t.work) : take_scratch();
       if (t.parent >= 0) m_->fork(tgt, any(t.parent));
       else m_->reset(tgt);
+      struct ImgScope {  // the root's image embeddings, dropped once its segments ran (or failed)
+        DevModel* m;
+        ~ImgScope() { m->clear_images(); }
+      } img_scope{m_.get()};
+      if (t.n_images > 0) m_->set_images(t.images, t.n_images, tgt.len, t.root_len);
       const int first = t.save >= 0 ? save_len : t.root_len;
       float* lg = nullptr;
       if (t.score_root && first == t.root_len) {

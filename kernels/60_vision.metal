@@ -459,6 +459,10 @@ kernel void vit_attention2(
 INSTANTIATE_VIT_ATTN2(64)
 INSTANTIATE_VIT_ATTN2(72)
 INSTANTIATE_VIT_ATTN2(80)
+// Head size 128 (NemoChonk's Pixtral encoder): 32-key blocks only (a 64-key block's tiles exceed 32 KB).
+template [[host_name("vit_attention2_128")]] kernel void vit_attention2<128, 32>(
+    device const half*, device const half*, device const half*, device const int2*, device half*,
+    constant VitAttnParams&, uint2, uint, uint, uint);
 
 // vit_attention2 with RG 8-row query groups per simdgroup (64 * RG rows per
 // threadgroup) and, with PF, the next K/V block's device loads issued into

@@ -10,6 +10,8 @@
 // per remaining id (the state carried across passes); the passes' dumps are concatenated row by row, so the same
 // comparison checks decoding. The logits of every row go to OUT_DIR/logits.f32 [T][V]. ESPETERO_NEMOCHONK_MTP=1:
 // the MTP block over (final-normed state of row t, id t + 1) for every row, logits to mtp_logits.f32 [T - 1][V].
+// ESPETERO_NEMOCHONK_IMAGE=DIR: the vision tower alone on DIR/pixels.f32 + grid.i32 (tools/nemochonk_vision_ref.py),
+// its [IMG] embeddings to OUT_DIR/emb.f32 (the ids are not used).
 #include <cstdio>
 #include <sstream>
 #include <string>
@@ -45,6 +47,29 @@ int main(int argc, char** argv) {
     nemochonk::DevModel m(argv[1], std::string(espetero_kernels_metal, espetero_kernels_metal_len), blocks,
                           std::max(4096, T + 64), 1, 4096, 0, cslots ? std::atoi(cslots) : 0, std::max(1, T));
     const int V = m.cfg().V, D = m.cfg().D;
+    if (const char* idir = std::getenv("ESPETERO_NEMOCHONK_IMAGE")) {  // the vision tower alone on a reference's patches
+      const std::string d = idir, g = read_file(d + "/grid.i32"), px = read_file(d + "/pixels.f32");
+      int32_t gr[2] = {0, 0};
+      if (g.size() >= 8) std::memcpy(gr, g.data(), 8);
+      ImageRef im;
+      im.pixels = reinterpret_cast<const float*>(px.data());
+      im.grid_h = gr[0], im.grid_w = gr[1];
+      if (px.size() != size_t(gr[0]) * size_t(gr[1]) * size_t(m.cfg().v_ch * m.cfg().v_patch * m.cfg().v_patch) * 4)
+        throw std::runtime_error("ESPETERO_NEMOCHONK_IMAGE: pixels.f32 does not match grid.i32");
+      const int nt = (gr[0] / m.cfg().v_merge) * (gr[1] / m.cfg().v_merge);
+      std::vector<float> e(size_t(nt) * size_t(D));
+      for (int rep = 0; rep < 2; ++rep) {  // the second run without first-use costs
+        const auto ti = Clock::now();
+        m.encode_images({im}, e.data());
+        std::fprintf(stderr, "vision: %d x %d patches -> %d tokens in %.1f ms\n", gr[0], gr[1], nt, ms_since(ti));
+      }
+      if (!out.empty()) {
+        FILE* f = std::fopen((out + "/emb.f32").c_str(), "wb");
+        if (!f || std::fwrite(e.data(), 4, e.size(), f) != e.size()) throw std::runtime_error("cannot write emb.f32");
+        std::fclose(f);
+      }
+      return 0;
+    }
     std::vector<float> logits, hidden;
     const auto t0 = Clock::now();
     nemochonk::Seq& q = m.seq(0);

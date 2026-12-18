@@ -592,3 +592,64 @@ kernel void nc_xgemm2(device const ulong* T [[buffer(0)]], device const int4* ti
     nc_gemmh_impl<2>(W, S, X, Y, g, ident + t.y, orig + t.y, ws + t.y, Xs, Cs, int(tg.x) * kNcT, 0, tid, sg, lane);
 }
 
+
+// ---------------------------------------------------------------------------
+// Vision (Pixtral's encoder). The fused [q | k | v] rows (fp32 [N][3 * H * HD]) to head-major fp16 Q (times
+// `scale`), K, V ([H][N][HD]) with the 2D rotary on interleaved pairs (2k, 2k + 1) as complex numbers: pairs
+// k < HD / 4 turn by the patch row times fp[k], the others by the patch column times fp[k]. Grid (HD / 2, H, N).
+struct NcVitPrepP {
+  int N, H, HD;
+  float scale;
+};
+kernel void nc_vit_prep(device const float* QKV [[buffer(0)]], device const int2* pos [[buffer(1)]],
+                        device const float* fp [[buffer(2)]], device half* Q [[buffer(3)]], device half* K [[buffer(4)]],
+                        device half* V [[buffer(5)]], constant NcVitPrepP& p [[buffer(6)]], uint3 g [[thread_position_in_grid]]) {
+  const int k = int(g.x), h = int(g.y), r = int(g.z);
+  const int np = p.HD / 2;
+  if (k >= np || h >= p.H || r >= p.N) return;
+  const int2 rc = pos[r];
+  const float ang = float(k < np / 2 ? rc.x : rc.y) * fp[k];
+  const float c = precise::cos(ang), s = precise::sin(ang);
+  const int D = p.H * p.HD;
+  device const float* src = QKV + ulong(r) * ulong(3 * D) + ulong(h * p.HD + 2 * k);
+  const ulong o = (ulong(h) * ulong(p.N) + ulong(r)) * ulong(p.HD) + ulong(2 * k);
+  const float q0 = src[0], q1 = src[1], k0 = src[D], k1 = src[D + 1];
+  Q[o] = half((q0 * c - q1 * s) * p.scale);
+  Q[o + 1] = half((q0 * s + q1 * c) * p.scale);
+  K[o] = half(k0 * c - k1 * s);
+  K[o + 1] = half(k0 * s + k1 * c);
+  V[o] = half(src[2 * D]);
+  V[o + 1] = half(src[2 * D + 1]);
+}
+
+// SwiGLU in place over [g | u] rows of 2n: row[i] = silu(g[i]) * u[i] * sc (sc: a power of two that keeps the next
+// GEMM's fp16 operands in range; its weights carry 1 / sc). Grid (n, rows).
+struct NcSwiP {
+  int rows, n;
+  float sc;
+};
+kernel void nc_vswiglu(device float* X [[buffer(0)]], constant NcSwiP& p [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {
+  const int i = int(g.x), r = int(g.y);
+  if (i >= p.n || r >= p.rows) return;
+  device float* x = X + ulong(r) * ulong(2 * p.n);
+  const float a = x[i], u = x[p.n + i];
+  x[i] = a / (1.0f + exp(-a)) * u * p.sc;
+}
+
+// GELU, tanh approximation, in place.
+kernel void nc_gelu_tanh(device float* x [[buffer(0)]], constant uint& n [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+  if (i >= n) return;
+  const float v = x[i];
+  x[i] = 0.5f * v * (1.0f + precise::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+}
+
+// Image embeddings into the residual streams: H[pr.x][s][:] = E[pr.y][:] for every stream s. Grid (D, n).
+kernel void nc_place_rows(device const float* E [[buffer(0)]], device float* H [[buffer(1)]], device const int2* pr [[buffer(2)]],
+                          constant int3& p [[buffer(3)]],  // (D, S, n)
+                          uint2 g [[thread_position_in_grid]]) {
+  const int d = int(g.x), k = int(g.y);
+  if (d >= p.x || k >= p.z) return;
+  const int2 q = pr[k];
+  const float v = E[ulong(q.y) * ulong(p.x) + ulong(d)];
+  for (int s = 0; s < p.y; ++s) H[(ulong(q.x) * ulong(p.y) + ulong(s)) * ulong(p.x) + ulong(d)] = v;
+}
