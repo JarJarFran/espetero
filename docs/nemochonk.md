@@ -96,13 +96,18 @@ column; bidirectional attention within the image; SwiGLU), `pre_mm_projector_nor
 layers' SwiGLU outputs reach ~6e4, so the SwiGLU output is / 32 and w2 * 32 (kVisW2Scale). Against numpy (zebra
 512 x 512): mean relative error 0.77 %, cosine >= 0.9897 per row (fp32 GEMMs: 0.26 %, 0.997; 5x slower).
 
+Size: mistral_common's (sides up to 1540) under the server's pixel budget as well (`--image-pixels`, 1003520 in
+every preset: `Options::pixtral_max_pixels`), in the same single resize; never enlarged.
+
 Prompt layout (mistral_common): per image row `cols` x [IMG] then [IMG_BREAK], the last row ending in
 [IMG_END]; plain positions. Prompt token counts equal mistral_common's (402 / 454 / 846 on the tests).
 
 ## 8. Tokenizer and chat
 
 tekken.json (Tekken BPE); the chat template is the one mistral_common generates (reasoning effort, tools,
-tool results, images); `tests/nemochonk_serve.sh` exercises them.
+tool results, images); `tests/nemochonk_serve.sh` exercises them. The template takes reasoning_effort low / high
+/ max (default high) and has no off switch: a request with thinking off (`enable_thinking: false`, `thinking:
+disabled`, `--thinking off`) gets `low`, its lowest (a few words of reasoning, then the answer).
 
 ## 9. Engine integration
 
@@ -120,6 +125,19 @@ of drafts accepted). With `--speculation on --draft 3` drafts pay on predictable
 
 ## 11. Flash 422B-A24B
 
-Same code path. Differences known so far: router bias in logit space (`router_bias_space: logit`:
-`Cfg::logit_bias`), a GDP decay lower bound, 258 GB of weights (experts streamed from the SSD through the
-LRU pool on a 128 GB Mac).
+Same code path; params.json differs from Nano's in size and three switches:
+
+| | Nano | Flash |
+|---|---|---|
+| sublayers / blocks | 72 / 40 | 92 / 52 (40 GDP, 12 MQA; 36 MoE, 4 dense) |
+| D, dense hidden | 3072, 12288 | 5632, 22528 |
+| GDP heads, attention heads, indexer heads | 24, 16, 4 | 40, 32, 8 |
+| experts: latent, hidden | 768, 4096 | 1536, 7168 (512, top 10, MXFP4) |
+| router bias | on the scores | on the logits (`router_bias_space: logit`) |
+| GDP log decay | unbounded | >= -20 (`decay.lower_bound`) |
+| attention / shared / dense / mtp_linear | MXFP8 (qscale_weight) | bf16 as stored |
+| MTP routed input | shortcut (normed block input) | the FFN input (no `mtp.shortcut_moe`) |
+| checkpoint | 95 GB | 258 GB (222 GB of experts) |
+
+On a 128 GB Mac the experts do not fit: they are read from the SSD into the LRU pool (what the working set
+leaves, ~12 MB a slot). Checked on Nano with a 3000-slot pool: the same logits as resident.
