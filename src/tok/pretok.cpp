@@ -60,7 +60,9 @@ std::optional<SplitPattern> split_pattern_from_gguf_pre(std::string_view pre) {
   // pieces but for U+017F, which (?i) folds to 's'); llama.cpp also sets ignore_merges for these, as the
   // Llama-3 pattern does here.
   if (pre == "glm4" || pre == "glm5") return SplitPattern::kLlama3;
-  if (pre == "deepseek-v3") return SplitPattern::kDeepSeekV3;
+  // joyai-llm: llama.cpp gives it DEEPSEEK3_LLM's regexes (one case in llama-vocab.cpp); its converter names
+  // DeepSeek-V4.1's tokenizer so because the checksum matches JoyAI-LLM-Flash's first.
+  if (pre == "deepseek-v3" || pre == "joyai-llm") return SplitPattern::kDeepSeekV3;
   if (pre == "lfm2") return SplitPattern::kLfm2;
   return std::nullopt;
 }

@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import re
 import struct
 import sys
 
@@ -287,8 +288,12 @@ class Lin:
                 self._w = ck.get(p + ".weight").astype(np.float32)
         return self._w
 
+    # the matmuls whose weights DeepSeek's checkpoint stores in FP8 / FP4: their inputs are rounded to fp8 (act_quant)
+    # whatever the GGUF stores them as (--quant)
+    FP8_IN = re.compile(r"(attn\.(wq_a|wq_b|wkv|wo_a|wo_b|indexer\.wq_b)|engram\.wkv|ffn\.(experts\.\d+|shared_experts)\.w[123])$")
+
     def __call__(self, x):
-        if self.kind in ("F8_E4M3", "I8"):
+        if self.kind in ("F8_E4M3", "I8") or (self.kind == "GGUF" and Lin.FP8_IN.search(self.p)):
             x = act_quant(x)
         return (x.astype(np.float32) @ self.dense().T).astype(np.float32)
 
@@ -603,6 +608,9 @@ class Ref:
             h.astype(np.float32).tofile(os.path.join(out, f"h{l}.f32"))
             np.asarray(routes[l], np.int32).tofile(os.path.join(out, f"route{l}.i32"))
             print(f"layer {l}: |h| {np.abs(h).mean():.4f}", flush=True)
+            if ck.gguf:  # a real model's dequantized layers do not fit in memory together
+                for k in [k for k in ck.cache if k.startswith(p)]:
+                    del ck.cache[k]
         if layers == self.c["num_hidden_layers"]:
             x = (pre_mix[-1:, :, None] * h[-1:]).sum(1)
             x = rmsnorm(x, ck.get("norm.weight"), self.eps)

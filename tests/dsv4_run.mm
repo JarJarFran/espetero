@@ -4,7 +4,9 @@
 // DeepSeek-V4.1 development driver: prefill a token list, then greedy decode.
 //   build/dsv4_run MODEL_DIR 0,1234,... [new_tokens] [chunk]
 // ESPETERO_DS4_DUMP=dir writes each layer's residual streams of the prefill.
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -35,7 +37,7 @@ int main(int argc, char** argv) {
   ids.resize(ids.size() - size_t(tf));
   try {
     LoadOptions o;
-    o.max_ctx = 16384;
+    o.max_ctx = std::getenv("DS4_RUN_CTX") ? std::atoi(std::getenv("DS4_RUN_CTX")) : 16384;  // DS4_RUN_CTX=n: longer prompts
     o.slots = 2;
     if (chunk > 0) o.max_rows = chunk;
     auto t0 = std::chrono::steady_clock::now();
@@ -121,7 +123,9 @@ int main(int argc, char** argv) {
     t.temperature = 1.0f;
     // DS4_RUN_PLOGITS=file: the prefill's last-position logits (fp32), for the reference comparisons
     const char* plog = std::getenv("DS4_RUN_PLOGITS");
-    if (plog) t.want_logits = true;
+    // DS4_RUN_NLL=1: the teacher-forced ids' negative log-likelihoods (perplexity over the forced tail)
+    const bool nll = std::getenv("DS4_RUN_NLL") && std::atoi(std::getenv("DS4_RUN_NLL")) != 0;
+    if (plog || nll) t.want_logits = true;
     auto t1 = std::chrono::steady_clock::now();
     m->run({t});
     const double pf = ms(t1);
@@ -151,18 +155,36 @@ int main(int argc, char** argv) {
     for (int i = 0; i < k.n; ++i) std::printf(" %d(%.3f)", k.ids[i], k.x[i]);
     std::printf("\n%s\n", m->profile_json().c_str());
     std::fflush(stdout);
+    double nll_sum = 0;
+    int nll_n = 0, nll_top1 = 0;
+    auto score = [&](int32_t next) {  // -log p(next) under the current logits
+      const float* L = m->logits(0, 0);
+      const int V = m->info().vocab;
+      double mx = L[0];
+      for (int i = 1; i < V; ++i) mx = std::max(mx, double(L[i]));
+      double z = 0;
+      for (int i = 0; i < V; ++i) z += std::exp(double(L[i]) - mx);
+      nll_sum += mx + std::log(z) - double(L[next]);
+      nll_top1 += arg == next;
+      ++nll_n;
+    };
     for (int32_t f : forced) {
+      if (nll) score(f);
       TreeSpec d;
       d.parent = s;
       d.save = s;
       d.root = &f;
       d.root_len = 1;
       d.score_root = true;
+      d.want_logits = nll;
       d.out_argmax = &arg;
       auto t2 = std::chrono::steady_clock::now();
       m->run({d});
-      std::printf("forced %d -> %d  %.0f ms\n", f, arg, ms(t2));
+      if (!nll) std::printf("forced %d -> %d  %.0f ms\n", f, arg, ms(t2));
     }
+    if (nll && nll_n)
+      std::printf("nll: %d forced tokens, mean %.4f, ppl %.4f, top1 %.3f\n", nll_n, nll_sum / nll_n, std::exp(nll_sum / nll_n),
+                  double(nll_top1) / nll_n);
     if (const char* ch = std::getenv("DS4_RUN_CHAIN")) {  // gen tokens in chains of K steps (DSpark when available)
       const int K = std::atoi(ch);
       std::vector<int32_t> all;
