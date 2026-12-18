@@ -674,8 +674,8 @@ kernel void nc_place_rows(device const float* E [[buffer(0)]], device float* H [
 // ---------------------------------------------------------------------------
 // GEMVs over 2-8 activation rows (verify passes: the root and its drafts): Y[m][n] (=|+=) sum_k W[n][k] X[m][k].
 // The weights stream once, as in the one-row kernels; each K block of X (32 lanes x E elements, every row) is staged
-// in threadgroup memory once per threadgroup instead of being read from the caches once per output row (from 4 rows
-// those X reads, 2 bytes of X per weight byte per row, not the weights, bound ds4_gemv_bf16 / ink_gemv_mxfp8).
+// in threadgroup memory once per threadgroup instead of being read from the caches once per output row (2 bytes of
+// X per weight byte per row in ds4_gemv_bf16 / ink_gemv_mxfp8; staged, an 8-row pass took 74 ms instead of 84).
 // A lane's chunks, their sums and the simdgroup reduction are those of the one-row kernels, so every row's result
 // is the one a one-row pass gives. FMT 0: bf16 [N][K]; 1: MXFP8 e4m3 [N][K] with e8m0 [N][K/32]. NR output rows
 // per simdgroup, 8 simdgroups; grid (ceil(N / (8 NR)), ceil(M / 8)), 256 threads; K % (16 / bytes) == 0.
@@ -766,3 +766,12 @@ template [[host_name("nc_gemv_s_mxfp8_2")]] kernel void nc_gemv_s<1, 2>(device c
                                                                        device float*, constant NcGemvSP&, uint2, uint, uint, uint);
 template [[host_name("nc_gemv_s_mxfp8_4")]] kernel void nc_gemv_s<1, 4>(device const uchar*, device const uchar*, device const float*,
                                                                        device float*, constant NcGemvSP&, uint2, uint, uint, uint);
+
+// The next one-row step of a GPU draft chain: ids[0] = dr[a.x] (the previous step's argmax), pos[0] = a.y.
+kernel void nc_draft_next(device const int* dr [[buffer(0)]], device int* ids [[buffer(1)]], device int* pos [[buffer(2)]],
+                          constant int2& a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+  if (i == 0) {
+    ids[0] = dr[a.x];
+    pos[0] = a.y;
+  }
+}

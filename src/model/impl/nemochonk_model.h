@@ -348,8 +348,23 @@ class DevModel {
     }
     std::memcpy([HN_ contents], hid, size_t(T) * D * 4);
     S_ = &q;
-    const LayerW& w = L[size_t(NB_)];
     Enc E(rt_);
+    mtp_block(E, T, p0, dump_dir);
+    nlog = std::clamp(nlog, 1, T);
+    if (logits) gemv(E, draft_head && dhead_.w.b ? dhead_ : head_m_, Y_, size_t(T - nlog) * D * 4, D, LOG_, 0, c_.V, nlog);
+    E.end();
+    if (logits) std::memcpy(logits, [LOG_ contents], size_t(nlog) * size_t(c_.V) * 4);
+    if (hout) std::memcpy(hout, [Y_ contents], size_t(T) * D * 4);
+    q.mtp_len += T;
+    S_ = nullptr;
+    gpu_ms_ += E.gpu_ms;
+  }
+
+  // The MTP block over T rows (tokens in ids_, states in HN_) continuing S_'s MTP caches at p0: x =
+  // mtp_linear([norm_e(embed(next)) | norm_h(h)]), attention + shortcut MoE, its final-normed states into Y_.
+  void mtp_block(Enc& E, int T, int p0, const std::string& dump_dir = "") {
+    const int D = c_.D;
+    const LayerW& w = L[size_t(NB_)];
     // x = mtp_linear([norm_e(embed(next)) | norm_h(h)])
     {
       const int32_t p[2] = {D, 1};
@@ -377,12 +392,57 @@ class DevModel {
     moe(E, w, NB_, T, "");
     add_rows(E, RESID_, 0, D, Y_, 0, D, D, T);
     norm(E, Y_, 0, w.mtp_norm, T, 1, D, D);
-    nlog = std::clamp(nlog, 1, T);
-    if (logits) gemv(E, draft_head && dhead_.w.b ? dhead_ : head_m_, Y_, size_t(T - nlog) * D * 4, D, LOG_, 0, c_.V, nlog);
+  }
+
+  // Greedy drafts in one command buffer: the MTP block over T rows (hid [T][D], next [T]), the drafts' head on its
+  // last row and that row's argmax and runner-up on the GPU, then steps - 1 one-row steps on (the last state, the
+  // argmax). out / out2 [steps]; q's MTP caches advance by T + steps - 1.
+  void mtp_chain(Seq& q, const float* hid, const int32_t* next, int T, int steps, int32_t* out, int32_t* out2) {
+    if (!mtp_) fail("nemochonk: no MTP block loaded");
+    const int D = c_.D, V = c_.V, p0 = q.mtp_len;
+    if (T <= 0 || steps <= 0) return;
+    if (T > T_ || steps > 16) fail("nemochonk: MTP chain too long");
+    if (p0 + T + steps - 1 > max_ctx_) fail("nemochonk: MTP context full");
+    if (!DR_) DR_ = rt_.buffer(32 * 4);
+    for (int i = 0; i < T; ++i) {
+      static_cast<int32_t*>([ids_ contents])[i] = next[i];
+      static_cast<int32_t*>([pos_ contents])[i] = p0 + i;
+    }
+    std::memcpy([HN_ contents], hid, size_t(T) * D * 4);
+    S_ = &q;
+    const Mat& head = dhead_.w.b ? dhead_ : head_m_;
+    Enc E(rt_);
+    int rows = T, at = p0;
+    for (int j = 0; j < steps; ++j) {
+      if (j > 0) {
+        copy_rows(E, Y_, size_t(rows - 1) * D * 4, D, HN_, 0, D, D, 1);
+        const int32_t a[2] = {j - 1, at};
+        E.pipe("nc_draft_next");
+        E.set(0, DR_);
+        E.set(1, ids_);
+        E.set(2, pos_);
+        E.bytes(3, a);
+        E.threads(1, 1, 1, 1);
+        rows = 1;
+      }
+      mtp_block(E, rows, at);
+      gemv(E, head, Y_, size_t(rows - 1) * D * 4, D, LOG_, 0, V, 1);
+      E.pipe("argmax2_rows");
+      E.set(0, LOG_);
+      E.set(1, DR_, size_t(j) * 4);
+      E.bytes(2, V);
+      E.bytes(3, V);
+      E.set(4, DR_, size_t(16 + j) * 4);
+      E.groups(1, 1, 1, 1024);
+      at += rows;
+    }
     E.end();
-    if (logits) std::memcpy(logits, [LOG_ contents], size_t(nlog) * size_t(c_.V) * 4);
-    if (hout) std::memcpy(hout, [Y_ contents], size_t(T) * D * 4);
-    q.mtp_len += T;
+    const int32_t* dr = static_cast<const int32_t*>([DR_ contents]);
+    for (int j = 0; j < steps; ++j) {
+      out[j] = dr[j];
+      if (out2) out2[j] = dr[16 + j];
+    }
+    q.mtp_len = at;
     S_ = nullptr;
     gpu_ms_ += E.gpu_ms;
   }
@@ -484,7 +544,8 @@ class DevModel {
   size_t seq_bytes_ = 0;
   double gpu_ms_ = 0;
   Buf embed_, norm_, f_out_;
-  Mat head_m_, dhead_;  // the LM head (bf16) and its MXFP8 copy for the MTP drafts
+  Mat head_m_, dhead_;      // the LM head (bf16) and its MXFP8 copy for the MTP drafts
+  id<MTLBuffer> DR_ = nil;  // the GPU draft chain's argmax ids [16] and runner-ups [16]
   ExpertCache xc_;
   id<MTLBuffer> zeros_ = nil, ninf_ = nil, ident_ = nil, ones_ = nil;
   // pass scratch
@@ -1942,6 +2003,12 @@ class NemochonkModel final : public NativeModel {
         S.nq = 0, S.mq_h.clear(), S.mq_x.clear();
         S.dbase = S.len - 1;
         S.dtok.assign(q.tokens, q.tokens + nt);
+        if ((!q.draw || q.top_k <= 0) && q.n_draft <= 16 && S.mtp_len + nr + q.n_draft - 1 <= max_ctx_ && !gpu_chain_off_) {
+          const int keep = S.mtp_len + nr;  // greedy: the whole chain on the GPU
+          m_->mtp_chain(S, hid.data(), x.data(), nr, q.n_draft, q.out, q.out2);
+          S.mtp_len = keep;
+          continue;
+        }
         hout.resize(size_t(nr) * D);
         m_->mtp(S, hid.data(), x.data(), nr, lg.data(), 1, hout.data(), "", true);
         const int keep = S.mtp_len;
@@ -2001,7 +2068,8 @@ class NemochonkModel final : public NativeModel {
 
  private:
   static constexpr int kScratch = 4;
-  static constexpr int kLeafRows = 16;  // saved leaf rows (model.h's kMaxDraft)
+  static constexpr int kLeafRows = 16;
+  const bool gpu_chain_off_ = env_on("ESPETERO_NEMOCHONK_CPU_DRAFTS");  // drafts step by step through the host  // saved leaf rows (model.h's kMaxDraft)
   struct Readout {
     std::vector<float> logits;
     int32_t argmax = -1, sampled = -1;

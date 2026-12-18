@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
     const int T = int(ids.size());
     const char* cslots = std::getenv("ESPETERO_NEMOCHONK_CACHE_SLOTS");
     nemochonk::DevModel m(argv[1], std::string(espetero_kernels_metal, espetero_kernels_metal_len), blocks,
-                          std::max(4096, T + 64), std::getenv("ESPETERO_NEMOCHONK_BENCH_ROWS") ? 2 : 1, 4096, 0, cslots ? std::atoi(cslots) : 0, std::max(1, T));
+                          std::max(4096, T + 64), (std::getenv("ESPETERO_NEMOCHONK_BENCH_ROWS") || std::getenv("ESPETERO_NEMOCHONK_BENCH_DRAFT")) ? 2 : 1, 4096, 0, cslots ? std::atoi(cslots) : 0, std::max(1, T));
     const int V = m.cfg().V, D = m.cfg().D;
     if (const char* idir = std::getenv("ESPETERO_NEMOCHONK_IMAGE")) {  // the vision tower alone on a reference's patches
       const std::string d = idir, g = read_file(d + "/grid.i32"), px = read_file(d + "/pixels.f32");
@@ -130,6 +130,40 @@ int main(int argc, char** argv) {
                      gpu[gpu.size() / 2], wall.size());
         nemochonk::Enc::prof_report();
       }
+    }
+    if (const char* bd = std::getenv("ESPETERO_NEMOCHONK_BENCH_DRAFT"); bd && head && m.has_mtp() && T > 1) {
+      // a draft of k tokens after the prompt, step by step through the host vs the GPU chain, interleaved
+      const int k = std::max(1, std::min(16, std::atoi(bd)));
+      std::vector<float> lg(static_cast<size_t>(V)), h(static_cast<size_t>(T) * m.cfg().D), ho(static_cast<size_t>(m.cfg().D));
+      std::vector<int32_t> a(static_cast<size_t>(k)), b(static_cast<size_t>(k)), b2(static_cast<size_t>(k));
+      std::vector<double> tc, tg;
+      for (int rep = 0; rep < 15; ++rep) {
+        nemochonk::Seq& w = m.seq(1);
+        for (int mode = 0; mode < 2; ++mode) {
+          m.fork(w, q);
+          w.mtp_len = 0;
+          const double g0 = m.gpu_ms();
+          const auto w0 = Clock::now();
+          if (mode == 0) {
+            m.mtp(w, hidden.data(), ids.data() + 1, T - 1, lg.data(), 1, h.data(), "", true);
+            std::copy(h.begin() + long(size_t(T - 2) * m.cfg().D), h.begin() + long(size_t(T - 1) * m.cfg().D), ho.begin());
+            for (int j = 0; j < k; ++j) {
+              if (j > 0) m.mtp(w, ho.data(), &a[size_t(j - 1)], 1, lg.data(), 1, ho.data(), "", true);
+              a[size_t(j)] = int32_t(std::max_element(lg.begin(), lg.end()) - lg.begin());
+            }
+          } else {
+            m.mtp_chain(w, hidden.data(), ids.data() + 1, T - 1, k, b.data(), b2.data());
+          }
+          const double ms = ms_since(w0);
+          (void)g0;
+          if (rep > 0) (mode ? tg : tc).push_back(ms);
+        }
+        if (rep == 1 && a != b) std::fprintf(stderr, "bench draft: the chains differ\n");
+      }
+      std::sort(tc.begin(), tc.end());
+      std::sort(tg.begin(), tg.end());
+      std::fprintf(stderr, "bench draft: %d prompt rows + %d steps: host %.2f ms, GPU chain %.2f ms (medians of %zu)\n", T - 1, k,
+                   tc[tc.size() / 2], tg[tg.size() / 2], tc.size());
     }
     if (!out.empty()) {
       for (int b = 0; b < m.blocks(); ++b) {
