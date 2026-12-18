@@ -115,13 +115,26 @@ Slots are DevModel sequences (user slots, then 4 scratch slots). A pass runs its
 sequence per GPU pass). Checkpoints (`slot_save` / `slot_load`) keep the trunk state only: a loaded slot does not
 draft (its MTP caches are empty) until it is reset.
 
-## 10. Performance (M4 Max 128 GB, Nano, experts resident)
+## 10. Performance (M4 Max 128 GB, Nano, experts resident, GPU to itself)
 
-Load 5.4 s (13.1 GB dense weights, 49.6 GB experts read in 2.1 s when warm). Pass time by rows (GPU shared with
-another job; quiet phases): 1 row 23.0 ms, 2 rows 30.7, 4 rows 40.4, 8 rows 65.0. Decode 25-30 tok/s under that
-contention. MTP depth-1 acceptance 50-97 % (code 83 %, lists 97 %, prose 50-55 %; depth 3 chains 0.25-0.82
-of drafts accepted). With `--speculation on --draft 3` drafts pay on predictable text only; the default
-(auto) backs off elsewhere and matches plain speed.
+Load 5.4 s (13.1 GB dense weights, 49.6 GB experts read in 2.1 s when warm). Prefill 2300 tokens in 5.7 s of
+GPU (~400 tok/s). Pass time by rows: 1 row 22.7 ms, 2 rows 29.6, 3 rows 34.6, 4 rows 40.0, 5 rows 45.0, 8 rows
+64.8. A greedy draft (MTP block + head) ~9.5 ms for one step, +2.4 ms per extra step (the same on the host or as
+one GPU chain).
+
+Serving, 200 tokens, greedy (`tests/nemochonk_mtp.sh`; replies identical with and without drafts), tok/s:
+
+| | code | prose | list | Spanish |
+|---|---|---|---|---|
+| plain | 41.5 | 41.8 | 41.8 | 41.8 |
+| `--speculation on --draft 1` | 47.6 (82 %) | 43.0 (58 %) | 50.4 (96 %) | 40.8 (48 %) |
+| `--draft 2` | 47.5 | 41.6 | 54.1 | 37.4 |
+| `--draft 3` | 46.1 | 36.5 | 53.9 | 32.2 |
+| auto (default) | 42.7 | 39.1 | 46.1 | 39.5 |
+
+(in brackets the drafts accepted.) One-token drafts pay or cost little everywhere; deeper ones only on
+predictable text. Auto reaches depth 5 on list text and loses 6-7 % on prose: the draft pass costs ~40 % of a
+plain step, which its model of costs does not weigh enough yet.
 
 ## 11. Flash 422B-A24B
 
