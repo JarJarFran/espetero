@@ -412,6 +412,11 @@ std::unique_ptr<Tokenizer> Tokenizer::from_hf_dir(const std::string& dir_in) {
   std::string text;
   const std::string path = dir + "/tokenizer.json";
   if (!read_file(path, text)) {
+    // Mistral's consolidated releases (NemoChonk) ship tekken.json and no tokenizer.json.
+    if (FILE* f = std::fopen((dir + "/tekken.json").c_str(), "rb")) {
+      std::fclose(f);
+      return from_tekken(dir + "/tekken.json");
+    }
     // Qwen4 (Qwen4-35B-A3B) ships its own tiktoken tokenizer at the top level and a conventional
     // one, the same BPE vocabulary, under tokenizer-compat/: tokenizer.json, tokenizer_config.json
     // and chat_template.jinja are all read from there.

@@ -156,6 +156,9 @@ bool glm_tool_call_body(const std::string& body);  // "NAME" or "NAME<arg_key>..
 // shape, arguments a JSON object string) when any parse. `at` as for parse_tool_calls, for "<function".
 std::string parse_minicpm_tool_calls(const std::string& content, const json::Value& tools, json::Value& calls,
                                      const std::vector<size_t>* at = nullptr);
+// Tool calls in Mistral's format (tekken v11+, NemoChonk): [TOOL_CALLS]NAME[ARGS]ARGUMENTS, one after another,
+// ARGUMENTS a JSON value (normalized; kept as written when it does not parse). `at` as for parse_tool_calls.
+std::string parse_mistral_tool_calls(const std::string& content, json::Value& calls, const std::vector<size_t>* at = nullptr);
 // A chat template that writes MiniCPM5's calls (<function name="..."><param name="...">).
 bool minicpm_tool_template(const std::string& src);
 // The opening of a forced call: "<function name=\"NAME\">" for a named function, else "<function name=\"".
@@ -182,6 +185,7 @@ struct ChatMarkers {
   bool gemma = false;
   bool inkling = false;  // Inkling 2: every part of a reply is "<|message_model|><|content_KIND|>...<|end_message|>"
   bool minicpm = false;  // MiniCPM5: calls are <function name="...">...</function> (parse_minicpm_tool_calls); BOS first
+  bool mistral = false;  // Mistral tekken (NemoChonk): the model opens [THINK] itself; calls [TOOL_CALLS]NAME[ARGS]JSON
 };
 const ChatMarkers& chat_markers(const Engine& engine);
 // MiniCPM5's: Qwen's reasoning block and turns, tool calls opened by its "<function" token.

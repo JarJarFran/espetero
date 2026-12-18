@@ -303,7 +303,12 @@ const ChatMarkers& chat_markers(const Engine& engine) {
   // to anchor a prompt checkpoint at (empty: none).
   static const ChatMarkers inkling{"<|message_model|><|content_thinking|>", "<|end_message|><|message_model|><|content_text|>",
                                    "", "<|content_invoke_tool_json|>", "<|end_message|>", "", "", "", false, true};
+  // Mistral's tekken tokenizers (NemoChonk): the model opens the reasoning with [THINK] right after [/INST] (a
+  // prompt that ends with [THINK] opened it: a JSON grammar does so); calls are [TOOL_CALLS]NAME[ARGS]JSON.
+  static const ChatMarkers mistral{"[THINK]", "[/THINK]", "[THINK]", "[TOOL_CALLS]", "", "[/INST]", "", "",
+                                   false, false, false, true};
   if (engine.info().family == "inkling2") return inkling;
+  if (engine.tokenizer().pre_tokenizer_name() == "tekken") return mistral;
   if (engine.info().family == "gemma4") return gemma;
   // MiniCPM5: known by its template's tool-call format (<function name="..."><param name="...">).
   if (minicpm_tool_template(engine.tokenizer().chat_template())) return minicpm_markers();
@@ -407,10 +412,10 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     const std::string& src = engine.tokenizer().chat_template();
     const bool dsml = src.find("｜DSML｜") != std::string::npos;
     const bool glm = src.find("<arg_key>") != std::string::npos;
-    if (!dsml && !glm && !minicpm_tool_template(src) &&
+    if (!dsml && !glm && !minicpm_tool_template(src) && !chat_markers(engine).mistral &&
         (src.find("<tool_call>") == std::string::npos || src.find("<function=") == std::string::npos))
       invalid("tool_choice: forcing a call needs a chat template with <tool_call><function=...>, GLM's "
-              "<tool_call>NAME<arg_key>..., MiniCPM5's <function name=...> or DSML calls; this model's has another "
+              "<tool_call>NAME<arg_key>..., MiniCPM5's <function name=...>, Mistral's [TOOL_CALLS] or DSML calls; this model's has another "
               "format (only \"auto\" and \"none\" here)");
     if (job.gen.ignore_eos) invalid("tool_choice: a forced call does not take ignore_eos");
   }
@@ -588,6 +593,10 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
       if (!level.empty()) kwargs.set("reasoning_effort", level);
     }
   }
+  // A template that reads response_format (Mistral's v15: the schema in its [MODEL_SETTINGS]) gets the request's.
+  if (const json::Value* rf = body.get("response_format"); rf && rf->is_object() && !kwargs.get("response_format") &&
+      engine.tokenizer().chat_template().find("response_format") != std::string::npos)
+    kwargs.set("response_format", *rf);
   if (const json::Value* t = body.get("tools"); offer_tools && t && t->is_array() && t->size()) {
     job.tools = *t;
     if (!choice.allowed.empty()) {  // allowed_tools: the prompt offers those only
@@ -662,9 +671,12 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     const bool glm = !dsml && engine.tokenizer().chat_template().find("<arg_key>") != std::string::npos;
     // MiniCPM5: "<function name=\"NAME\">" after "</think>\n\n", as its template renders a turn of calls only.
     const bool minicpm = !dsml && !glm && chat_markers(engine).minicpm;
+    // Mistral: "[TOOL_CALLS]NAME[ARGS]" right after [/INST] (no reasoning before a forced call).
+    const bool mistral = chat_markers(engine).mistral;
     const std::string open = dsml ? (choice.mode == ToolChoice::Named ? dsml_open + choice.name + "\">\n" : dsml_open)
                              : glm ? (choice.mode == ToolChoice::Named ? "<tool_call>" + choice.name : std::string("<tool_call>"))
                              : minicpm ? minicpm_forced_open(choice.mode == ToolChoice::Named ? choice.name : std::string())
+                             : mistral ? (choice.mode == ToolChoice::Named ? "[TOOL_CALLS]" + choice.name + "[ARGS]" : std::string("[TOOL_CALLS]"))
                              : choice.mode == ToolChoice::Named ? "<tool_call>\n<function=" + choice.name + ">\n"
                                                                 : std::string("<tool_call>\n<function");
     // Qwen opens the reasoning with "<think>\n", DeepSeek with "<think>".
@@ -877,7 +889,7 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // (A budget of 0 on a prompt that opened the block was closed above; Gemma 4's is cut here.)
   if (budget >= 0 && !job.continued && !g.constraint) {
     const int32_t close = tok.token_id(mk.think_close);
-    const std::vector<int32_t> open = mk.gemma ? tok.encode(mk.think_open, true) : std::vector<int32_t>();
+    const std::vector<int32_t> open = mk.gemma || mk.mistral ? tok.encode(mk.think_open, true) : std::vector<int32_t>();
     if (close >= 0 && (job.think_end < 0 || job.think_end == close) && (job.reasoning_open || !open.empty())) {
       job.think_end = close;
       job.think_budget = budget;

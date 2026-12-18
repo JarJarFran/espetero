@@ -45,6 +45,10 @@
 //   A  P? U* W+ C?    B  P? U+ W* C?    \p{N}{1,3}    " ?[^\s\p{L}\p{N}]+[\r\n/]*"   then 5-7
 // (marks are symbols in the fourth alternative). Every letter or mark is in U and W but
 // Lu / Lt (U only) and Ll (W only): unicode_case.h.
+//
+// Tekken (Mistral's tekken.json, v7 and later; NemoChonk) is o200k without the contractions C and with
+// \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) for the digits: a run of n digits splits into groups of three from
+// the right, the first piece n % 3 long (3 when n % 3 == 0); the fallback \p{N}{1,2} never matches then.
 #pragma once
 
 #include <cstddef>
@@ -59,7 +63,7 @@
 
 namespace espetero::tok {
 
-enum class SplitPattern : uint8_t { kQwen2, kQwen35, kLlama3, kDeepSeekV3, kLfm2, kSpark, kO200k, kMiniCPM5 };  // kLfm2 splits as kLlama3
+enum class SplitPattern : uint8_t { kQwen2, kQwen35, kLlama3, kDeepSeekV3, kLfm2, kSpark, kO200k, kMiniCPM5, kTekken };  // kLfm2 splits as kLlama3
 
 // Exact pattern strings as they appear in tokenizer.json.
 std::optional<SplitPattern> split_pattern_from_regex(std::string_view regex);
@@ -75,7 +79,8 @@ class PieceSplitter {
         e_(p_ + s.size()),
         marks_are_letters_(pat == SplitPattern::kQwen35),
         spark_(pat == SplitPattern::kSpark),
-        o200k_(pat == SplitPattern::kO200k),
+        o200k_(pat == SplitPattern::kO200k || pat == SplitPattern::kTekken),
+        tekken_(pat == SplitPattern::kTekken),
         digit_ends_(pat == SplitPattern::kMiniCPM5),
         max_digits_(pat == SplitPattern::kLlama3 || pat == SplitPattern::kLfm2 || pat == SplitPattern::kO200k ||
                             pat == SplitPattern::kMiniCPM5
@@ -217,8 +222,8 @@ class PieceSplitter {
     auto lm = [](const Ch& c) { return c.cls == ucd::kLetter || c.cls == ucd::kMark; };
     auto in_u = [&](const Ch& c) { return lm(c) && !(c.cls == ucd::kLetter && ucase::lower(c.cp)); };
     auto in_w = [&](const Ch& c) { return lm(c) && !(c.cls == ucd::kLetter && ucase::upper(c.cp)); };
-    auto tail = [&](const unsigned char* q) {  // C?
-      if (q < e_ && *q == '\'') {
+    auto tail = [&](const unsigned char* q) {  // C? (tekken: none)
+      if (!tekken_ && q < e_ && *q == '\'') {
         if (const int k = contraction(q)) return q + k;
       }
       return q;
@@ -269,6 +274,17 @@ class PieceSplitter {
     const Ch c = at(p);
     const unsigned char* after = p + c.len;
     if (const unsigned char* q = o200k_letters(p)) return q;
+    if (c.cls == ucd::kNumber && tekken_) {  // right-aligned groups of three
+      int n = 1;
+      for (const unsigned char* q = after; q < e_; ++n) {
+        const Ch d = at(q);
+        if (d.cls != ucd::kNumber) break;
+        q += d.len;
+      }
+      const unsigned char* q = after;
+      for (int k = 1, take = n % 3 ? n % 3 : 3; k < take; ++k) q += at(q).len;
+      return q;
+    }
     if (c.cls == ucd::kNumber) {  // \p{N}{1,3}
       const unsigned char* q = after;
       for (int k = 1; k < 3 && q < e_; ++k) {
@@ -366,6 +382,7 @@ class PieceSplitter {
   bool marks_are_letters_;
   bool spark_;
   bool o200k_;
+  bool tekken_;  // o200k_ too
   bool digit_ends_;  // MiniCPM5: a digit ends the segment \s+(?!\S) looks at
   int max_digits_;
 };

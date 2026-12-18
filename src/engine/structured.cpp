@@ -170,7 +170,12 @@ void apply_response_format(const Engine& engine, const json::Value& body, ChatJo
     auto ends = [&](const std::string& t) {
       return prompt.size() >= t.size() && prompt.compare(prompt.size() - t.size(), t.size(), t) == 0;
     };
-    if (mk.gemma) {
+    if (mk.mistral) {
+      // Mistral (NemoChonk): the model opens [THINK] itself after [/INST]; here the prompt opens it, so the
+      // grammar applies once [/THINK] closes it.
+      if (!ends(mk.think_prompt)) prompt += mk.think_prompt;
+      think_end = engine.tokenizer().token_id(mk.think_close);
+    } else if (mk.gemma) {
       // Gemma 4: with thinking on its template ends the prompt with the
       // model's turn header and the model opens the thought channel itself;
       // here the prompt opens it, so the grammar applies once <channel|> closes it.

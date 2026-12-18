@@ -205,8 +205,50 @@ size_t ReplyText::calls_start(const View& v, const std::string& content) const {
 
 std::string ReplyText::parse_calls(const View& v, const std::string& content, const json::Value& tools,
                                    json::Value& calls) const {
-  return mk_.gemma ? parse_gemma_tool_calls(content, calls, v.calls_at())
-                   : parse_tool_calls(content, tools, calls, v.calls_at());
+  return mk_.gemma     ? parse_gemma_tool_calls(content, calls, v.calls_at())
+         : mk_.mistral ? parse_mistral_tool_calls(content, calls, v.calls_at())
+                       : parse_tool_calls(content, tools, calls, v.calls_at());
+}
+
+std::string parse_mistral_tool_calls(const std::string& content, json::Value& calls, const std::vector<size_t>* at_ok) {
+  calls = json::Value();
+  static const std::string open = "[TOOL_CALLS]", args = "[ARGS]";
+  size_t at = find_marker(content, open, at_ok);
+  if (at == std::string::npos) return content;
+  std::string before = content.substr(0, at);
+  while (!before.empty() && (before.back() == '\n' || before.back() == ' ')) before.pop_back();
+  auto trim = [](std::string s) {
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return std::string();
+    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+  };
+  json::Value out = json::Value::array();
+  while (at != std::string::npos) {
+    const size_t b = at + open.size();
+    const size_t next = find_marker(content, open, at_ok, b);
+    const std::string body = content.substr(b, next == std::string::npos ? std::string::npos : next - b);
+    const size_t a = body.find(args);
+    const std::string name = a == std::string::npos ? std::string() : trim(body.substr(0, a));
+    if (!name.empty()) {
+      std::string arguments = trim(body.substr(a + args.size()));
+      try {
+        arguments = json::dump(json::parse(arguments));
+      } catch (...) {
+      }
+      if (arguments.empty()) arguments = "{}";
+      json::Value fn = json::Value::object();
+      fn.set("name", name);
+      fn.set("arguments", arguments);
+      json::Value call = json::Value::object();
+      call.set("id", call_id());
+      call.set("type", "function");
+      call.set("function", std::move(fn));
+      out.push_back(std::move(call));
+    }
+    at = next;
+  }
+  if (out.size()) calls = std::move(out);
+  return calls.is_null() ? content : before;
 }
 
 // ---------------------------------------------------------------- tools

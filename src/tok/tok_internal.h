@@ -309,6 +309,7 @@ struct BuildInput {
   std::vector<std::pair<Text, int32_t>> vocab;  // (text, id), in file order (last duplicate wins)
   std::string merge_arena;
   std::vector<std::pair<Text, Text>> merges;  // by rank
+  std::vector<uint32_t> merge_rank;          // the rank of each merge when given (tekken: the merged token's), else its index
   std::vector<AddedToken> added;              // ids already resolved
   SplitPattern pattern = SplitPattern::kQwen35;
   bool nfc = true;

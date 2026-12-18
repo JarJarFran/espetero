@@ -60,6 +60,9 @@ class Tokenizer {
   // Reads the tokenizer.* keys of a .gguf file (mmap; only metadata, never tensors) and calls
   // from_vocab (from_spm_vocab for Gemma 4); also fills chat_template(), eos/bos/pad ids.
   static std::unique_ptr<Tokenizer> from_gguf(const std::string& path);
+  // Mistral's tekken.json (NemoChonk; load_tekken.cpp): mistral_common's Tekkenizer (tiktoken ranks, the control
+  // tokens first), raw text with <s>; v15 files get the chat template mistral_common generates for them.
+  static std::unique_ptr<Tokenizer> from_tekken(const std::string& path);
 
   ~Tokenizer();
   Tokenizer(const Tokenizer&) = delete;
