@@ -16,12 +16,50 @@
 // they fit, else read from the SSD into an LRU pool (GLM-5's expert cache).
 #pragma once
 
+#include <map>
+
 #include "glm5_model.h"  // glm5::Enc; the expert cache's pattern
 #include "nemochonk.h"
 
 namespace espetero::native::nemochonk {
 
-using glm5::Enc;
+// glm5::Enc, and with ESPETERO_NEMOCHONK_PROF set a command buffer per dispatch whose GPU time is summed by kernel
+// (printed by prof_report(); development only: every dispatch waits for the GPU).
+struct Enc : glm5::Enc {
+  using glm5::Enc::Enc;
+  static bool prof() {
+    static const bool on = std::getenv("ESPETERO_NEMOCHONK_PROF") != nullptr;
+    return on;
+  }
+  static std::map<std::string, std::pair<double, long>>& table() {
+    static std::map<std::string, std::pair<double, long>> t;
+    return t;
+  }
+  std::string last;
+  void pipe(const char* n) {
+    if (prof()) {
+      if (!last.empty()) {
+        const double g0 = gpu_ms;
+        flush();
+        auto& t = table()[last];
+        t.first += gpu_ms - g0;
+        t.second += 1;
+      }
+      last = n;
+    }
+    glm5::Enc::pipe(n);
+  }
+  static void prof_report() {
+    if (!prof()) return;
+    std::vector<std::pair<double, std::string>> v;
+    double all = 0;
+    for (auto& [k, x] : table()) v.push_back({x.first, k}), all += x.first;
+    std::sort(v.rbegin(), v.rend());
+    std::fprintf(stderr, "kernel GPU time (%.1f ms in all):\n", all);
+    for (auto& [ms, k] : v) std::fprintf(stderr, "  %-22s %9.2f ms %6ld dispatches\n", k.c_str(), ms, table()[k].second);
+    table().clear();
+  }
+};
 
 enum Fmt : int { kBF16 = 2, kF32 = 3, kMX8 = 6, kMX4 = 7 };
 struct Mat {
@@ -338,6 +376,11 @@ class DevModel {
   Index idx_;
   Cfg c_;
   int NB_ = 0, max_ctx_ = 4096, T_ = 4096, T_cap_ = 0, max_reads_ = 64;
+  int gemm_min_ = [] {  // rows from which a matmul is the tiled GEMM (ESPETERO_NEMOCHONK_GEMM_MIN; 0: never)
+    const char* e = std::getenv("ESPETERO_NEMOCHONK_GEMM_MIN");
+    const int v = e ? std::atoi(e) : 16;
+    return v > 0 ? v : 1 << 30;
+  }();
   bool mtp_ = false;
   Runtime rt_;
   std::vector<LayerW> L;  // the blocks, then the MTP block (index NB_)
@@ -353,6 +396,16 @@ class DevModel {
   id<MTLBuffer> ids_ = nil, pos_ = nil, H_ = nil, X_ = nil, SC_ = nil, Y_ = nil, P1_ = nil, P2_ = nil, P3_ = nil, P4_ = nil,
                 P5_ = nil, P5W_ = nil, P6_ = nil, G_ = nil, B_ = nil, RL_ = nil, RSEL_ = nil, RW_ = nil, XR_ = nil, LAT_ = nil,
                 ACC_ = nil, LOG_ = nil, SCB_ = nil, HN_ = nil, RESID_ = nil;
+  // Routed experts by address (resident experts): the table, slot rows of w1 / w2 outputs, the host's sorted rows
+  // (xr | orig | ws) and tiles of the grouped GEMM, for up to XC_ tokens at a time.
+  id<MTLBuffer> XT_ = nil, XP1_ = nil, XO_ = nil, XQ_ = nil, XTILE_ = nil;
+  int XC_ = 0;
+  int xgemv_max_ = [] {  // tokens up to which the routed experts are the direct GEMV (no host round trip)
+    const char* e = std::getenv("ESPETERO_NEMOCHONK_XGEMV_MAX");
+    return e ? std::atoi(e) : 24;
+  }();
+  bool xdirect_ = !env_on("ESPETERO_NEMOCHONK_NO_XDIRECT");
+  bool gemm_f32_ = env_on("ESPETERO_NEMOCHONK_GEMM_F32");
   size_t scb_bytes_ = 0;
 
   int C3() const { return c_.gH * 128 + c_.gH * c_.gJ * 128 + c_.gH * c_.gJ * c_.gV; }
@@ -798,6 +851,9 @@ class DevModel {
     LAT_ = F(size_t(T) * c_.LAT), ACC_ = F(size_t(T) * c_.LAT);
     HN_ = F(size_t(T) * D), RESID_ = F(size_t(T) * D);
     LOG_ = F(size_t(std::max(max_reads_, 1)) * c_.V);
+    XC_ = std::min(T, std::getenv("ESPETERO_NEMOCHONK_XCHUNK") ? std::atoi(std::getenv("ESPETERO_NEMOCHONK_XCHUNK")) : 2048);
+    XP1_ = F(size_t(XC_) * c_.K * c_.IE), XO_ = F(size_t(XC_) * c_.K * c_.LAT), XQ_ = F(size_t(XC_) * c_.K * 3);
+    XTILE_ = F(size_t(XC_ * c_.K / 64 + c_.E + 1) * 4);
     ident_ = F(size_t(T) * c_.K), ones_ = F(size_t(T) * c_.K);
     for (int i = 0; i < T * c_.K; ++i) {
       static_cast<int32_t*>([ident_ contents])[i] = i;
@@ -813,7 +869,15 @@ class DevModel {
             bool accum = false, id<MTLBuffer> xrow = nil, size_t xro = 0, id<MTLBuffer> yrow = nil, size_t yro = 0,
             id<MTLBuffer> ysc = nil, size_t yso = 0) {
     if (M <= 0) return;
-    E.pipe(m.fmt == kMX8 ? "ink_gemv_mxfp8" : m.fmt == kMX4 ? "ds4_gemv_f4" : m.fmt == kBF16 ? "ds4_gemv_bf16" : "ds4_gemv_f32");
+    // Many rows: the tiled GEMM reads the weights once per 64 rows (the GEMV once per 8), on fp16 matrices with
+    // fp32 accumulators (ESPETERO_NEMOCHONK_GEMM_F32=1: fp32 activations, the GEMV's products, 4x slower).
+    const bool tiled = M >= gemm_min_ && m.fmt != kF32 && m.K % 32 == 0;
+    if (tiled && (gemm_f32_ || exact_))
+      E.pipe(m.fmt == kMX8 ? "nc_gemm_mxfp8" : m.fmt == kMX4 ? "nc_gemm_f4" : "nc_gemm_bf16");
+    else if (tiled)
+      E.pipe(m.fmt == kMX8 ? "nc_gemm_mxfp8_h" : m.fmt == kMX4 ? "nc_gemm_f4_h" : "nc_gemm_bf16_h");
+    else
+      E.pipe(m.fmt == kMX8 ? "ink_gemv_mxfp8" : m.fmt == kMX4 ? "ds4_gemv_f4" : m.fmt == kBF16 ? "ds4_gemv_bf16" : "ds4_gemv_f32");
     GemvP p{m.N, m.K, M, xs, ys, 0, 0, accum ? 1 : 0, xrow || yrow || ysc ? 1 : 0, 8};
     E.set(0, m.w);
     E.set(1, m.s.b ? m.s : m.w);
@@ -823,7 +887,18 @@ class DevModel {
     E.set(5, xrow ? xrow : ident_, xro);
     E.set(6, yrow ? yrow : ident_, yro);
     E.set(7, ysc ? ysc : ones_, yso);
-    E.groups(size_t((m.N + 7) / 8), size_t((M + 7) / 8), 1, 256);
+    if (tiled)
+      E.groups(size_t((m.N + 63) / 64), size_t((M + 63) / 64), 1, 128);
+    else
+      E.groups(size_t((m.N + 7) / 8), size_t((M + 7) / 8), 1, 256);
+  }
+  // A matmul whose result picks discrete choices (the router's top-k experts, the indexer's top-k keys): fp32
+  // activations, so a near tie is broken as the reference breaks it.
+  bool exact_ = false;
+  void gemv_exact(Enc& E, const Mat& m, id<MTLBuffer> X, size_t xoff, int xs, id<MTLBuffer> Y, size_t yoff, int ys, int M) {
+    exact_ = true;
+    gemv(E, m, X, xoff, xs, Y, yoff, ys, M);
+    exact_ = false;
   }
   void norm(Enc& E, id<MTLBuffer> x, size_t off, const Buf& w, int rows, int heads, int n, int stride) {
     struct {
@@ -991,7 +1066,7 @@ class DevModel {
       E.threads(size_t(2 * HD), size_t(T), 1, 256);
     }
     // indexer keys: LayerNorm(wk x) into the slot's key cache
-    gemv(E, w.ik, X_, 0, D, P6_, 0, c_.IHD, T);
+    gemv_exact(E, w.ik, X_, 0, D, P6_, 0, c_.IHD, T);
     layernorm(E, P6_, 0, w.ik_nw, w.ik_nb, T, c_.IHD, c_.IHD);
     {
       struct {
@@ -1012,8 +1087,8 @@ class DevModel {
       if (!SCB_ || scb_bytes_ < need) SCB_ = rt_.buffer(need), scb_bytes_ = need;
       copy_rows(E, X_, 0, D, P4_, 0, D, D, T);
       layernorm(E, P4_, 0, w.iq_nw, w.iq_nb, T, D, D);
-      gemv(E, w.iq, P4_, 0, D, P6_, 0, c_.IH * c_.IHD, T);  // indexer queries (the keys are cached already)
-      gemv(E, w.iw, X_, 0, D, P3_, 0, c_.IH, T);           // head weights
+      gemv_exact(E, w.iq, P4_, 0, D, P6_, 0, c_.IH * c_.IHD, T);  // indexer queries (the keys are cached already)
+      gemv_exact(E, w.iw, X_, 0, D, P3_, 0, c_.IH, T);           // head weights
       {
         const float q[2] = {float(T * c_.IH), 1.0f / std::sqrt(float(c_.IHD)) / std::sqrt(float(c_.IH))};
         E.pipe("ds4_scale");
@@ -1081,9 +1156,113 @@ class DevModel {
 
   // The shortcut latent MoE: router and down projection on the shortcut SC_, the experts in the latent space,
   // their sum normed and projected up, plus the shared expert on X_.
+  // ---------------------------------------------------------------- routed experts by address
+  // The table of every resident expert's GPU addresses (nc_xgemv / nc_xgemm), written once.
+  void xtable() {
+    if (XT_) return;
+    const int L = int(xc_.layers.size()), NE = c_.E;
+    id<MTLBuffer> t = rt_.buffer(size_t(L) * size_t(NE) * 4 * 8);
+    uint64_t* a = static_cast<uint64_t*>([t contents]);
+    std::vector<int> all(static_cast<size_t>(NE));
+    std::iota(all.begin(), all.end(), 0);
+    for (int xl = 0; xl < L; ++xl) {
+      const std::vector<int> slots = ensure(xl, all);
+      for (int e = 0; e < NE; ++e)
+        for (int m = 0; m < 2; ++m) {
+          const Mat x = xmat(xl, slots[size_t(e)], m);
+          const size_t i = (size_t(xl) * NE + size_t(e)) * 4 + size_t(2 * m);
+          a[i] = [x.w.b gpuAddress] + x.w.off;
+          a[i + 1] = [x.s.b gpuAddress] + x.s.off;
+        }
+    }
+    XT_ = t;
+  }
+  void xuse(Enc& E) {  // the expert pools are read through addresses: resident for the encoder
+    for (id<MTLBuffer> b : xc_.bufs) [E.e useResource:b usage:MTLResourceUsageRead];
+  }
+  struct XP {
+    int N, K, R, xs, ys, topk, which, base;
+  };
+  void xsum(Enc& E, size_t aoff, int rows) {
+    const int32_t p[2] = {c_.LAT, c_.K};
+    E.pipe("nc_xsum");
+    E.set(0, XO_);
+    E.set(1, ACC_, aoff);
+    E.bytes(2, p);
+    E.threads(size_t(c_.LAT), size_t(rows), 1, 256);
+  }
+  // Few tokens: one GEMV row per routed slot, the experts read from RSEL_ on the GPU.
+  void xdirect(Enc& E, const LayerW& w, int T) {
+    const int K = c_.K, R = T * K, base = w.xl * c_.E * 4, IE = c_.IE, LAT = c_.LAT;
+    for (int which = 0; which < 2; ++which) {
+      const XP p{which ? LAT : IE, which ? IE : LAT, R, which ? IE : LAT, which ? LAT : IE, K, which, base};
+      E.pipe("nc_xgemv");
+      xuse(E);
+      E.set(0, XT_);
+      E.set(1, RSEL_);
+      E.set(2, RW_);
+      E.set(3, which ? XP1_ : LAT_);
+      E.set(4, which ? XO_ : XP1_);
+      E.bytes(5, p);
+      E.groups(size_t((p.N + 31) / 32), size_t(R), 1, 256);
+      if (!which) relu2(E, XP1_, R * IE);
+    }
+    xsum(E, 0, T);
+  }
+  // Many tokens: the host sorts each chunk's slots by expert, then one grouped GEMM per matrix.
+  void xgrouped(Enc& E, const LayerW& w, int T) {
+    const int K = c_.K, NE = c_.E, base = w.xl * NE * 4, IE = c_.IE, LAT = c_.LAT;
+    E.flush();
+    const int32_t* sel = static_cast<const int32_t*>([RSEL_ contents]);
+    const float* rw = static_cast<const float*>([RW_ contents]);
+    for (int t0 = 0; t0 < T; t0 += XC_) {
+      const int tc = std::min(XC_, T - t0), R = tc * K;
+      if (t0 > 0) E.flush();  // the previous chunk has read XQ_ / XTILE_
+      std::vector<int> cnt(size_t(NE) + 1, 0);
+      for (int i = 0; i < R; ++i) {
+        const int e = sel[size_t(t0) * K + size_t(i)];
+        if (e < 0 || e >= NE) fail("nemochonk: bad routing");
+        ++cnt[size_t(e) + 1];
+      }
+      for (int e = 0; e < NE; ++e) cnt[size_t(e) + 1] += cnt[size_t(e)];
+      int32_t* xr = static_cast<int32_t*>([XQ_ contents]);
+      int32_t* orig = xr + R;
+      float* ws = reinterpret_cast<float*>(orig + R);
+      std::vector<int> at(cnt.begin(), cnt.end() - 1);
+      for (int i = 0; i < R; ++i) {
+        const size_t g = size_t(t0) * K + size_t(i);
+        const int q = at[size_t(sel[g])]++;
+        xr[q] = t0 + i / K, orig[q] = i, ws[q] = rw[g];
+      }
+      int32_t* tl = static_cast<int32_t*>([XTILE_ contents]);
+      int nt = 0;
+      for (int e = 0; e < NE; ++e)
+        for (int r0 = cnt[size_t(e)]; r0 < cnt[size_t(e) + 1]; r0 += 64, ++nt) {
+          tl[4 * nt] = e, tl[4 * nt + 1] = r0, tl[4 * nt + 2] = std::min(64, cnt[size_t(e) + 1] - r0), tl[4 * nt + 3] = 0;
+        }
+      for (int which = 0; which < 2; ++which) {
+        const XP p{which ? LAT : IE, which ? IE : LAT, R, which ? IE : LAT, which ? LAT : IE, K, which, base};
+        E.pipe(gemm_f32_ ? (which ? "nc_xgemm2_f32" : "nc_xgemm_f32") : (which ? "nc_xgemm2" : "nc_xgemm"));  // (w1 / w2 profiled apart)
+        xuse(E);
+        E.set(0, XT_);
+        E.set(1, XTILE_);
+        E.set(2, XQ_);
+        E.set(3, XQ_, size_t(R) * 4);
+        E.set(4, XQ_, size_t(R) * 8);
+        E.set(5, ident_);
+        E.set(6, which ? XP1_ : LAT_);
+        E.set(7, which ? XO_ : XP1_);
+        E.bytes(8, p);
+        E.groups(size_t((p.N + 63) / 64), size_t(nt), 1, 128);
+        if (!which) relu2(E, XP1_, R * IE);
+      }
+      xsum(E, size_t(t0) * LAT * 4, tc);
+    }
+  }
+
   void moe(Enc& E, const LayerW& w, int l, int T, const std::string& dump_dir) {
     const int D = c_.D, K = c_.K, LAT = c_.LAT, IE = c_.IE;
-    gemv(E, w.router, SC_, 0, D, RL_, 0, c_.E, T);
+    gemv_exact(E, w.router, SC_, 0, D, RL_, 0, c_.E, T);
     {
       struct {
         int M, E, k, logit_space;
@@ -1106,6 +1285,14 @@ class DevModel {
       E.threads(size_t(n), 1, 1, 256);
     }
     mlp(E, w.w1, w.w2, X_, T);  // the shared expert writes Y_
+    if (xc_.resident && xdirect_) {  // (no route dumps here)
+      xtable();
+      if (T <= xgemv_max_) xdirect(E, w, T);
+      else xgrouped(E, w, T);
+      norm(E, ACC_, 0, w.lat_norm, T, 1, LAT, LAT);
+      gemv(E, w.up, ACC_, 0, LAT, Y_, 0, D, T, true);
+      return;
+    }
     E.flush();
     const int32_t* sel = static_cast<const int32_t*>([RSEL_ contents]);
     const float* rw = static_cast<const float*>([RW_ contents]);

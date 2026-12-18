@@ -117,6 +117,7 @@ int main(int argc, char** argv) {
       std::printf("argmax per position: %s\n", am.c_str());
     }
     std::fprintf(stderr, "expert cache: %s\n", m.cache_json().c_str());
+    espetero::native::nemochonk::Enc::prof_report();
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
