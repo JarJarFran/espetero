@@ -585,6 +585,16 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   }
   if (engine.options().default_thinking >= 0 && !kwargs.get("enable_thinking"))  // the server's (--thinking)
     kwargs.set("enable_thinking", engine.options().default_thinking == 1);
+  // Thinking off for a template with efforts but no enable_thinking (Mistral 5's low / high / max, always
+  // thinking): its lowest effort, the closest it takes.
+  if (const json::Value* on = kwargs.get("enable_thinking"); on && on->is_bool() && !on->as_bool() &&
+      !kwargs.get("reasoning_effort")) {
+    const std::string& src = engine.tokenizer().chat_template();
+    if (src.find("enable_thinking") == std::string::npos) {
+      const std::string level = tmpl::effort_level(src, "low");
+      if (!level.empty()) kwargs.set("reasoning_effort", level);
+    }
+  }
   if (const json::Value* e = body.get("reasoning_effort"); e && e->is_string() && !kwargs.get("reasoning_effort")) {
     // With thinking off the effort has no say (Qwen4's template refuses an effort beside it).
     const json::Value* on = kwargs.get("enable_thinking");
