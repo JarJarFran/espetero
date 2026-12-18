@@ -274,6 +274,7 @@ constant constexpr int kNcT = 64, kNcKP = 36;  // tile, padded K stride of the t
 
 struct NcG {
   int M, N, K, xs, ys, accum, idx, sc;  // idx: rows through xrow / yrow; sc: scaled by ysc
+  float xsc;  // the fp16 path: X times xsc (a power of two) in fp16, the result divided by it
 };
 template <int FMT>
 static inline void nc_gemm_impl(device const uchar* W, device const uchar* S, device const float* X, device float* Y,
@@ -361,7 +362,7 @@ static inline void nc_gemm_impl(device const uchar* W, device const uchar* S, de
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],          \
                    uint sg [[simdgroup_index_in_threadgroup]]) {                                                 \
     threadgroup float sh[2 * kNcT * kNcKP];                                                                      \
-    const NcG g{p.M, p.N, p.K, p.xs, p.ys, p.accum, p.idx, p.idx};                                                      \
+    const NcG g{p.M, p.N, p.K, p.xs, p.ys, p.accum, p.idx, p.idx, 1.0f};                                                \
     nc_gemm_impl<FMT>(W, S, X, Y, g, xrow, yrow, ysc, sh, int(tg.x) * kNcT, int(tg.y) * kNcT, tid, sg);          \
   }
 NC_GEMM(nc_gemm_bf16, 0)
@@ -374,6 +375,7 @@ NC_GEMM(nc_gemm_f4, 2)
 // once by the host. Rows are the routed slots r = t * topk + j of the pass; no host round trip.
 struct NcXP {
   int N, K, R, xs, ys, topk, which, base;  // base: xl * E * 4
+  float xsc;  // the fp16 grouped GEMM's X scale for which 1 (nc_xgemm, nc_xgemm2)
 };
 // Decode (few rows): Y[r][n] = (which ? rw[r] : 1) * sum_k W_e[n][k] X[which ? r : r / topk][k], e = sel[r]. Four
 // output rows per simdgroup (ds4_gemv_f4's arithmetic per row). Grid (ceil(N / 32), R), 256 threads.
@@ -444,7 +446,7 @@ kernel void nc_xgemm_f32(device const ulong* T [[buffer(0)]], device const int4*
   const int4 t = tiles[tg.y];
   device const uchar* W = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which];
   device const uchar* S = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which + 1];
-  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which};
+  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which, 1.0f};
   if (p.which == 0)
     nc_gemm_impl<2>(W, S, X, Y, g, xr + t.y, ident + t.y, ws, sh, int(tg.x) * kNcT, 0, tid, sg);
   else
@@ -461,7 +463,7 @@ kernel void nc_xgemm2_f32(device const ulong* T [[buffer(0)]], device const int4
   const int4 t = tiles[tg.y];
   device const uchar* W = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which];
   device const uchar* S = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which + 1];
-  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which};
+  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which, 1.0f};
   if (p.which == 0)
     nc_gemm_impl<2>(W, S, X, Y, g, xr + t.y, ident + t.y, ws, sh, int(tg.x) * kNcT, 0, tid, sg);
   else
@@ -520,7 +522,7 @@ static inline void nc_gemmh_impl(device const uchar* W, device const uchar* S, d
     {
       device const float4* xv = (device const float4*)(xp + k0);
       threadgroup half4* xs = (threadgroup half4*)(Xs + r * kNhLX + h * 16);
-      for (int j = 0; j < 4; ++j) xs[j] = half4(xv[j]);
+      for (int j = 0; j < 4; ++j) xs[j] = half4(xv[j] * p.xsc);
     }
     half2 wv[4][4];
     for (int i = 0; i < 4; ++i) {
@@ -544,26 +546,33 @@ static inline void nc_gemmh_impl(device const uchar* W, device const uchar* S, d
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 4; ++j) simdgroup_store(acc[i][j], Cs + (sm + 8 * j) * kNcT + sn + 8 * i, kNcT, ulong2(0, 0), true);
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float xinv = 1.0f / p.xsc;
   for (int e = int(tid); e < kNcT * kNcT; e += 128) {
-    const int rr = e / kNcT, c = e % kNcT;
-    const int m = m0 + rr, n = n0 + c;
+    const int rr = e / kNcT, cc = e % kNcT;
+    const int m = m0 + rr, n = n0 + cc;
     if (m >= p.M || n >= p.N) continue;
     const int yi = p.idx ? yrow[m] : m;
-    const float v = p.sc ? Cs[e] * ysc[m] : Cs[e];
+    const float c = Cs[e] * xinv;
+    const float v = p.sc ? c * ysc[m] : c;
     device float* y = Y + ulong(yi) * ulong(p.ys) + ulong(n);
     *y = p.accum ? *y + v : v;
   }
 }
+// Ds4GemvP and the fp16 path's X scale (the squared ReLU's outputs into w2: tiny ones are fp16 subnormals)
+struct NcGemmHP {
+  int N, K, M, xs, ys, grp, gstr, accum, idx, nrow_tg;
+  float xsc;
+};
 #define NC_GEMMH(NAME, FMT)                                                                                       \
   kernel void NAME(device const uchar* W [[buffer(0)]], device const uchar* S [[buffer(1)]],                      \
                    device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],                           \
-                   constant Ds4GemvP& p [[buffer(4)]], device const int* xrow [[buffer(5)]],                     \
+                   constant NcGemmHP& p [[buffer(4)]], device const int* xrow [[buffer(5)]],                     \
                    device const int* yrow [[buffer(6)]], device const float* ysc [[buffer(7)]],                  \
                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],          \
                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {        \
     threadgroup half Xs[kNcT * kNhLX];                                                                           \
     threadgroup float Cs[kNcT * kNcT];                                                                           \
-    const NcG g{p.M, p.N, p.K, p.xs, p.ys, p.accum, p.idx, p.idx};                                               \
+    const NcG g{p.M, p.N, p.K, p.xs, p.ys, p.accum, p.idx, p.idx, p.xsc};                                        \
     nc_gemmh_impl<FMT>(W, S, X, Y, g, xrow, yrow, ysc, Xs, Cs, int(tg.x) * kNcT, int(tg.y) * kNcT, tid, sg, lane); \
   }
 NC_GEMMH(nc_gemm_bf16_h, 0)
@@ -583,7 +592,7 @@ kernel void nc_xgemm(device const ulong* T [[buffer(0)]], device const int4* til
   const int4 t = tiles[tg.y];
   device const uchar* W = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which];
   device const uchar* S = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which + 1];
-  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which};
+  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which, p.which ? p.xsc : 1.0f};
   if (p.which == 0)
     nc_gemmh_impl<2>(W, S, X, Y, g, xr + t.y, ident + t.y, ws, Xs, Cs, int(tg.x) * kNcT, 0, tid, sg, lane);
   else
@@ -602,7 +611,7 @@ kernel void nc_xgemm2(device const ulong* T [[buffer(0)]], device const int4* ti
   const int4 t = tiles[tg.y];
   device const uchar* W = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which];
   device const uchar* S = (device const uchar*)T[p.base + t.x * 4 + 2 * p.which + 1];
-  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which};
+  const NcG g{t.z, p.N, p.K, p.xs, p.ys, 0, 1, p.which, p.which ? p.xsc : 1.0f};
   if (p.which == 0)
     nc_gemmh_impl<2>(W, S, X, Y, g, xr + t.y, ident + t.y, ws, Xs, Cs, int(tg.x) * kNcT, 0, tid, sg, lane);
   else

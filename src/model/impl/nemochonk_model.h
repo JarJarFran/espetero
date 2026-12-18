@@ -1305,7 +1305,16 @@ class DevModel {
   // ---------------------------------------------------------------- encoding helpers
   struct GemvP {
     int N, K, M, xs, ys, grp, gstr, accum, idx, nrow_tg;
+    float xsc;  // the fp16 GEMMs (NcGemmHP): X times xsc
   };
+  // The squared ReLU's outputs (<= clamp^2) times this power of two in the fp16 GEMMs of w2 (kept <= 32768): small
+  // ones (Flash's FFN inputs are normed to ~0.07, its hidden ~1e-3 .. 1e-6) are otherwise fp16 subnormals.
+  float relu_xsc() const {
+    float s = 1.0f;
+    while (s * 2.0f * c_.clamp * c_.clamp <= 32768.0f) s *= 2.0f;
+    return s;
+  }
+  float xsc_ = 1.0f;  // gemv()'s X scale on the fp16 GEMM path (set around a w2)
   void gemv(Enc& E, const Mat& m, id<MTLBuffer> X, size_t xoff, int xs, id<MTLBuffer> Y, size_t yoff, int ys, int M,
             bool accum = false, id<MTLBuffer> xrow = nil, size_t xro = 0, id<MTLBuffer> yrow = nil, size_t yro = 0,
             id<MTLBuffer> ysc = nil, size_t yso = 0) {
@@ -1334,7 +1343,7 @@ class DevModel {
       E.pipe(m.fmt == kMX8 ? "nc_gemm_mxfp8_h" : m.fmt == kMX4 ? "nc_gemm_f4_h" : "nc_gemm_bf16_h");
     else
       E.pipe(m.fmt == kMX8 ? "ink_gemv_mxfp8" : m.fmt == kMX4 ? "ds4_gemv_f4" : m.fmt == kBF16 ? "ds4_gemv_bf16" : "ds4_gemv_f32");
-    GemvP p{m.N, m.K, M, xs, ys, 0, 0, accum ? 1 : 0, xrow || yrow || ysc ? 1 : 0, 8};
+    GemvP p{m.N, m.K, M, xs, ys, 0, 0, accum ? 1 : 0, xrow || yrow || ysc ? 1 : 0, 8, tiled && !(gemm_f32_ || exact_) ? xsc_ : 1.0f};
     E.set(0, m.w);
     E.set(1, m.s.b ? m.s : m.w);
     E.set(2, X, xoff);
@@ -1607,7 +1616,9 @@ class DevModel {
   void mlp(Enc& E, const Mat& w1, const Mat& w2, id<MTLBuffer> X, int T, bool accum = false) {
     gemv(E, w1, X, 0, c_.D, P1_, 0, w1.N, T);
     relu2(E, P1_, T * w1.N);
+    xsc_ = relu_xsc();
     gemv(E, w2, P1_, 0, w1.N, Y_, 0, c_.D, T, accum);
+    xsc_ = 1.0f;
   }
 
   // The shortcut latent MoE: router and down projection on the shortcut SC_, the experts in the latent space,
@@ -1638,6 +1649,7 @@ class DevModel {
   }
   struct XP {
     int N, K, R, xs, ys, topk, which, base;
+    float xsc;
   };
   void xsum(Enc& E, size_t aoff, int rows) {
     const int32_t p[2] = {c_.LAT, c_.K};
@@ -1651,7 +1663,7 @@ class DevModel {
   void xdirect(Enc& E, const LayerW& w, int T) {
     const int K = c_.K, R = T * K, base = w.xl * c_.E * 4, IE = c_.IE, LAT = c_.LAT;
     for (int which = 0; which < 2; ++which) {
-      const XP p{which ? LAT : IE, which ? IE : LAT, R, which ? IE : LAT, which ? LAT : IE, K, which, base};
+      const XP p{which ? LAT : IE, which ? IE : LAT, R, which ? IE : LAT, which ? LAT : IE, K, which, base, relu_xsc()};
       E.pipe("nc_xgemv");
       xuse(E);
       E.set(0, XT_);
@@ -1697,7 +1709,7 @@ class DevModel {
           tl[4 * nt] = e, tl[4 * nt + 1] = r0, tl[4 * nt + 2] = std::min(64, cnt[size_t(e) + 1] - r0), tl[4 * nt + 3] = 0;
         }
       for (int which = 0; which < 2; ++which) {
-        const XP p{which ? LAT : IE, which ? IE : LAT, R, which ? IE : LAT, which ? LAT : IE, K, which, base};
+        const XP p{which ? LAT : IE, which ? IE : LAT, R, which ? IE : LAT, which ? LAT : IE, K, which, base, relu_xsc()};
         E.pipe(gemm_f32_ ? (which ? "nc_xgemm2_f32" : "nc_xgemm_f32") : (which ? "nc_xgemm2" : "nc_xgemm"));  // (w1 / w2 profiled apart)
         xuse(E);
         E.set(0, XT_);
@@ -1781,7 +1793,9 @@ class DevModel {
         const size_t ro = size_t(first[size_t(e)]) * 4, wo = size_t(T * K + first[size_t(e)]) * 4;
         gemv(E, xmat(w.xl, slots[i], 0), LAT_, 0, LAT, P1_, 0, IE, n, false, XR_, ro);
         relu2(E, P1_, n * IE);
+        xsc_ = relu_xsc();
         gemv(E, xmat(w.xl, slots[i], 1), P1_, 0, IE, ACC_, 0, LAT, n, true, nil, 0, XR_, ro, XR_, wo);
+        xsc_ = 1.0f;
       }
     }
     norm(E, ACC_, 0, w.lat_norm, T, 1, LAT, LAT);
