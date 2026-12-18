@@ -156,3 +156,22 @@ Same code path; params.json differs from Nano's in size and three switches:
 
 On a 128 GB Mac the experts do not fit: they are read from the SSD into the LRU pool (what the working set
 leaves, ~12 MB a slot). Checked on Nano with a 3000-slot pool: the same logits as resident.
+
+Against tools/nemochonk_ref.py (p1, 20 tokens, 3400-slot pool):
+
+| path | worst block row | logits max diff | argmax (logits, MTP) |
+|---|---|---|---|
+| GEMVs only (fp32 activations; `ESPETERO_NEMOCHONK_GEMM_MIN=100000`) | 2.3e-4 | 1.1e-3 | 100 %, 100 % |
+| fp16 GEMMs before the w2 scale | 1.2e-1 | 0.65 | 100 %, 100 % |
+| fp16 GEMMs, w2 X times 128 (default) | 8.6e-2 (1e-3 up to block 24) | 0.65 | 100 %, 100 % |
+
+Flash's FFN inputs are normed small (ffn_norm rms ~0.07 against Nano's 0.7, routed_expert_norm 0.016 against
+3.9): the clamped squared ReLU gives hidden values of 1e-3 .. 1e-6, subnormal or zero in fp16. The w2 GEMMs (dense,
+shared, routed) now stage X times 128 (`relu_xsc()`: the largest power of two keeping clamp^2 times it <= 32768)
+and divide the result by it, exact in fp32 (Nano gains too: worst row 5.7e-3 -> 1.8e-3). What remains past block
+24 is routing: one token at block 5 and one at block 25 sit at near ties of the router keys (gaps 4.8e-5, 7e-6) and pick
+another expert, then the error spreads through the residual. The router reads fp32 activations
+(`gemv_exact`); the tie breaks on differences upstream of it (fp32 GEMMs flip other rows).
+
+Serving (`--preset flow --expert-cache-gb 30`, beside another GPU job): 76 % pool hits, ~1.4 TB read from the SSD
+over 1200 tokens, ~3.7 tokens/s; replies and image as expected.
