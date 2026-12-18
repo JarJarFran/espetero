@@ -227,6 +227,7 @@ class Cfg:
         self.clamp = float(p["squared_relu_tanh_clamp_scale"])
         d = p["dsa"]
         self.idx_topk, self.idx_heads, self.idx_dim, self.idx_eps = d["topk"], d["n_heads"], d["head_dim"], d["norm_eps"]
+        self.mtp_shortcut = bool((p.get("mtp") or {}).get("shortcut_moe", False))
         sharing = d.get("sharing")
         self.sharing = sharing.split(",") if sharing else None
 
@@ -437,10 +438,10 @@ class Ref:
         p = "mtp_layers.0"
         res = x
         a, cache = self.attention(rmsnorm(x, self.g(p + ".attention_norm.weight"), c.eps), p + ".attention", cache)
-        shortcut = rmsnorm(res, self.g(p + ".shortcut_moe_pre_norm.weight"), c.eps)
+        shortcut = rmsnorm(res, self.g(p + ".shortcut_moe_pre_norm.weight"), c.eps) if c.mtp_shortcut else None
         res = res + a
         ffn_in = rmsnorm(res, self.g(p + ".ffn_norm.weight"), c.eps)
-        out = self.moe(ffn_in, shortcut, p)
+        out = self.moe(ffn_in, ffn_in if shortcut is None else shortcut, p)
         hm = rmsnorm(out + res, self.g("mtp_norm.weight"), c.eps)
         return hm, self.unembed(hm), cache
 

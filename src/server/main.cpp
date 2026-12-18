@@ -269,7 +269,7 @@ void usage_all() {
                "  --no-decode-first     prompt chunks run beside decoding sequences at once (default: they wait up to\n"
                "                        --prefill-wait-ms, 2500 (200 in --preset general), and prompts beyond\n"
                "                        --prefill-batch-rows, 512, wait a pass)\n"
-               "  --image-pixels N      default image budget (default 131072)\n"
+               "  --image-pixels N      default image budget (default 131072; given, Pixtral images too)\n"
                "  --allow-image-detail-max  requests may ask for an image detail above the server's own budget (high, max:\n"
                "                        up to the 16.8 MP ceiling); default: such a request gets a 422\n"
                "  --image-max-mp N      largest image accepted, in megapixels as its header declares them (default 64;\n"
@@ -664,6 +664,7 @@ EngineOptions engine_options(const Args& a) {
   o.prefill_tbt_ms = a.i("prefill-tbt-ms", 0);
   if (o.prefill_tbt_ms < 0) config_error("--prefill-tbt-ms: 0 (off) or a number of milliseconds");
   o.image_max_pixels = a.i("image-pixels", 131072);
+  o.pixtral_max_pixels = a.has("image-pixels") ? o.image_max_pixels : 0;  // given (or a preset's): Pixtral images too
   o.allow_image_detail_max = a.has("allow-image-detail-max");
   o.image_urls = a.has("image-urls");
   o.image_urls_private = a.has("image-urls-private");

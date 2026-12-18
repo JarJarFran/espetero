@@ -929,7 +929,7 @@ int Engine::image_tokens(const std::string& data_url, int64_t max_pixels, int64_
   if (I.vision_layout == "pixtral") {
     int n = 0;
     try {
-      const auto plan = vision::pixtral_plan(int(w), int(h), I.vision_patch, I.vision_merge, I.vision_max_side);
+      const auto plan = vision::pixtral_plan(int(w), int(h), I.vision_patch, I.vision_merge, I.vision_max_side, opt_.pixtral_max_pixels);
       n = vision::pixtral_run(plan[0], plan[1]);
     } catch (const std::exception& e) {
       throw RequestError(422, std::string("image: ") + e.what());
@@ -1000,7 +1000,7 @@ PreparedImage Engine::prepare_image_capped(const std::string& data_url, int64_t 
   if (I.vision_layout == "pixtral") {  // mistral_common's resize and run (detail levels do not apply)
     vision::Prepared p;
     try {
-      p = vision::preprocess_pixtral(rgb, I.vision_patch, I.vision_merge, I.vision_max_side);
+      p = vision::preprocess_pixtral(rgb, I.vision_patch, I.vision_merge, I.vision_max_side, opt_.pixtral_max_pixels);
     } catch (const std::exception& e) {
       throw RequestError(422, std::string("image: ") + e.what());
     }

@@ -136,6 +136,7 @@ struct EngineOptions {
   // own ceiling for Qwen-VL towers (mlx-vlm's default budget). Per request,
   // detail low = 512x512, high = 4x standard (at most max), max = image_detail_max.
   int64_t image_max_pixels = 1003520;
+  int64_t pixtral_max_pixels = 0;  // Pixtral images (no detail levels): 0 = mistral_common's size, else this budget too
   int64_t image_detail_max = 16777216;
   // A request may ask for a detail above the server's own budget (high, max:
   // up to 16K image tokens and minutes of vision tower per image) only when the

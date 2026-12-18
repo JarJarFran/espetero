@@ -383,12 +383,15 @@ class DevModel {
     // attention on norm(x), the shortcut norm(x), residual x + a; the MoE on norm(residual); out = norm(f + residual)
     copy_rows(E, RESID_, 0, D, X_, 0, D, D, T);
     norm(E, X_, 0, w.n_a, T, 1, D, D);
-    copy_rows(E, RESID_, 0, D, SC_, 0, D, D, T);
-    norm(E, SC_, 0, w.n_s, T, 1, D, D);
+    if (w.n_s.b) {  // shortcut MoE: the routed experts read the block input, normed
+      copy_rows(E, RESID_, 0, D, SC_, 0, D, D, T);
+      norm(E, SC_, 0, w.n_s, T, 1, D, D);
+    }
     attention(E, w, NB_, T, p0, dump_dir);
     add_rows(E, Y_, 0, D, RESID_, 0, D, D, T);
     copy_rows(E, RESID_, 0, D, X_, 0, D, D, T);
     norm(E, X_, 0, w.n_f, T, 1, D, D);
+    if (!w.n_s.b) copy_rows(E, X_, 0, D, SC_, 0, D, D, T);  // else they read the FFN input
     moe(E, w, NB_, T, "");
     add_rows(E, RESID_, 0, D, Y_, 0, D, D, T);
     norm(E, Y_, 0, w.mtp_norm, T, 1, D, D);
@@ -684,7 +687,16 @@ class DevModel {
   // MXFP8: `p.weight` (bf16 [N, K]) quantized with `p.qscale_weight` (fp32 powers of two [N, K / 32]) as vLLM's
   // quantize_weight_to_mxfp8 does: w / scale clamped to +-448, rounded to e4m3; the scale's exponent as e8m0.
   // Several matrices stack their rows.
+  // Without qscale_weight (Flash) the matrices stay bf16 as stored.
   Mat mx8(const std::vector<std::string>& ps) {
+    if (!idx_.ck.has(ps[0] + ".qscale_weight")) {
+      std::vector<std::string> ns;
+      for (const auto& p : ps) {
+        if (idx_.ck.has(p + ".qscale_weight")) fail("nemochonk: " + p + ": stacked with a matrix without qscale_weight");
+        ns.push_back(p + ".weight");
+      }
+      return ns.size() == 1 ? bf16(ns[0]) : bf16cat(ns);
+    }
     int N = 0;
     const int K = int(t(ps[0] + ".weight").shape[1]);
     for (const auto& p : ps) {
@@ -849,7 +861,9 @@ class DevModel {
       const std::string p = "mtp_layers.0.";
       w.n_a = vecf(p + "attention_norm.weight");
       w.n_f = vecf(p + "ffn_norm.weight");
-      w.n_s = vecf(p + "shortcut_moe_pre_norm.weight");
+      if (c_.mtp_shortcut) w.n_s = vecf(p + "shortcut_moe_pre_norm.weight");
+      else if (idx_.ck.has(p + "shortcut_moe_pre_norm.weight"))
+        fail("nemochonk: the MTP block has shortcut_moe_pre_norm but params.json does not set mtp.shortcut_moe");
       load_attention(w, p + "attention.");
       load_moe(w, p);
       w.mtp_linear = mx8({"mtp_linear"});

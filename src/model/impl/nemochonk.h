@@ -46,6 +46,7 @@ struct Cfg {
   bool logit_bias = false;  // router_bias_space "logit" (Flash): the bias is added to the logits, not the scores
   // the MTP head (a sparse-MQA + MoE block on one residual stream)
   int n_mtp = 1, mtp_depth = 3;
+  bool mtp_shortcut = false;  // mtp.shortcut_moe (Nano): the MTP block's routed experts read its normed input, else the FFN input
   // vision (Pixtral's encoder, the patch merger, the adapter)
   bool vision = false;
   int v_layers = 30, v_D = 2048, v_I = 6144, v_heads = 16, v_patch = 14, v_max = 1540, v_merge = 2, v_ch = 3;
@@ -152,6 +153,11 @@ inline Cfg read_cfg(const json::Value& p) {
     c.n_mtp = int(t->get_int("n_layers", c.n_mtp));
     c.mtp_depth = int(t->get_int("depth", c.mtp_depth));
     if (t->get_string("norm_strategy", "megatron") != "megatron") fail("nemochonk: mtp norm_strategy is not megatron");
+    if (!t->get_bool("is_moe", true)) fail("nemochonk: an MTP block without MoE is not supported");
+    c.mtp_shortcut = t->get_bool("shortcut_moe", false);
+    if (const json::Value* md = t->get("dsa"); md && md->is_object())
+      if (md->get_int("n_heads", c.IH) != c.IH || md->get_int("head_dim", c.IHD) != c.IHD || md->get_int("topk", c.ITOPK) != c.ITOPK)
+        fail("nemochonk: the MTP block's indexer differs from the trunk's");
   } else {
     c.n_mtp = 0;
   }

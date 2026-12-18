@@ -409,10 +409,11 @@ void par_for(size_t n, F& fn) {
 }
 }  // namespace
 
-std::array<int, 2> pixtral_plan(int width, int height, int patch, int merge, int max_side) {
+std::array<int, 2> pixtral_plan(int width, int height, int patch, int merge, int max_side, int64_t max_pixels) {
   if (width <= 0 || height <= 0 || patch <= 0 || merge <= 0 || max_side <= 0) throw std::invalid_argument("image: bad size");
   long w = width, h = height;
-  const double ratio = std::max(double(h) / max_side, double(w) / max_side);
+  double ratio = std::max(double(h) / max_side, double(w) / max_side);
+  if (max_pixels > 0) ratio = std::max(ratio, std::sqrt(double(w) * double(h) / double(max_pixels)));
   if (ratio > 1) {
     w = std::max(py_round(double(w) / ratio), 1L);
     h = std::max(py_round(double(h) / ratio), 1L);
@@ -508,8 +509,8 @@ std::vector<float> resize_area(const float* src, int sw, int sh, int cn, int dw,
   return dst;
 }
 
-Prepared preprocess_pixtral(const RGBImage& image, int patch, int merge, int max_side) {
-  const auto plan = pixtral_plan(image.width, image.height, patch, merge, max_side);
+Prepared preprocess_pixtral(const RGBImage& image, int patch, int merge, int max_side, int64_t max_pixels) {
+  const auto plan = pixtral_plan(image.width, image.height, patch, merge, max_side, max_pixels);
   const int W = plan[1] * patch * merge, H = plan[0] * patch * merge;
   std::vector<float> f(image.rgb.size());
   for (size_t i = 0; i < f.size(); ++i) f[i] = float(image.rgb[i]);
