@@ -119,8 +119,8 @@ draft (its MTP caches are empty) until it is reset.
 
 Load 5.4 s (13.1 GB dense weights, 49.6 GB experts read in 2.1 s when warm). Prefill 2300 tokens in 5.7 s of
 GPU (~400 tok/s). Pass time by rows: 1 row 22.7 ms, 2 rows 29.6, 3 rows 34.6, 4 rows 40.0, 5 rows 45.0, 8 rows
-64.8. A greedy draft (MTP block + head) ~9.5 ms for one step, +2.4 ms per extra step (the same on the host or as
-one GPU chain).
+64.8. A greedy draft (MTP block + head) over 1-4 rows ~3 ms for one step, +2.7 ms per extra step (the same on
+the host or as one GPU chain).
 
 Serving, 200 tokens, greedy (`tests/nemochonk_mtp.sh`; replies identical with and without drafts), tok/s:
 
@@ -133,8 +133,10 @@ Serving, 200 tokens, greedy (`tests/nemochonk_mtp.sh`; replies identical with an
 | auto (default) | 42.7 | 39.1 | 46.1 | 39.5 |
 
 (in brackets the drafts accepted.) One-token drafts pay or cost little everywhere; deeper ones only on
-predictable text. Auto reaches depth 5 on list text and loses 6-7 % on prose: the draft pass costs ~40 % of a
-plain step, which its model of costs does not weigh enough yet.
+predictable text. The cost is in the verify passes: without verify-commit the accepted drafts are recomputed
+as the next root, so one-token drafts make passes of 2-3 rows (30-35 ms against 22.7). Auto goes as deep as 5
+on list text and loses 6-7 % on prose. A commit (GDP and conv states kept per verify row) would make the
+one-token passes 2 rows.
 
 ## 11. Flash 422B-A24B
 
