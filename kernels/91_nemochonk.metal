@@ -375,13 +375,16 @@ NC_GEMM(nc_gemm_f4, 2)
 struct NcXP {
   int N, K, R, xs, ys, topk, which, base;  // base: xl * E * 4
 };
-// Decode (few rows): Y[r][n] = (which ? rw[r] : 1) * sum_k W_e[n][k] X[which ? r : r / topk][k], e = sel[r]. One output
-// row per simdgroup step (ds4_gemv_f4's arithmetic). Grid (ceil(N / 32), R), 256 threads.
+// Decode (few rows): Y[r][n] = (which ? rw[r] : 1) * sum_k W_e[n][k] X[which ? r : r / topk][k], e = sel[r]. Four
+// output rows per simdgroup (ds4_gemv_f4's arithmetic per row). Grid (ceil(N / 32), R), 256 threads.
 kernel void nc_xgemv(device const ulong* T [[buffer(0)]], device const int* sel [[buffer(1)]],
                      device const float* rw [[buffer(2)]], device const float* X [[buffer(3)]],
                      device float* Y [[buffer(4)]], constant NcXP& p [[buffer(5)]],
                      uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
+  // A simdgroup takes 4 consecutive output rows at once: a lane's chunk of x (32 inputs) is read once for the
+  // four (per row it was 128 bytes of x per 16 bytes of weights). Each row's sum is the one-row-at-a-time one.
+  constexpr int NR = 4;
   const int r = int(tg.y);
   if (r >= p.R) return;
   const int e = sel[r];
@@ -390,27 +393,40 @@ kernel void nc_xgemv(device const ulong* T [[buffer(0)]], device const int* sel 
   device const float* x = X + ulong(p.which ? r : r / p.topk) * ulong(p.xs);
   const int kb = p.K / 32;
   const int n_end = min(p.N, int(tg.x + 1) * 32);
+  const int nb = int(tg.x) * 32 + int(sg) * NR;
+  if (nb >= n_end) return;
   const float sc_out = p.which ? rw[r] : 1.0f;
-  for (int n = int(tg.x) * 32 + int(sg); n < n_end; n += 8) {
-    device const uint4* wr = (device const uint4*)(W + ulong(n) * ulong(p.K / 2));
-    float acc = 0.0f;
-    for (int c = int(lane); c < kb; c += 32) {
-      const uint4 w = wr[c];
-      const float sc = ds4_e8m0(S[ulong(n) * ulong(kb) + ulong(c)]) * 16384.0f;
-      device const float4* xv = (device const float4*)(x + c * 32);
+  device const uint4* wr[NR];
+  device const uchar* sr[NR];
+  float acc[NR];
+  for (int i = 0; i < NR; ++i) {
+    const int n = min(nb + i, n_end - 1);
+    wr[i] = (device const uint4*)(W + ulong(n) * ulong(p.K / 2));
+    sr[i] = S + ulong(n) * ulong(kb);
+    acc[i] = 0.0f;
+  }
+  for (int c = int(lane); c < kb; c += 32) {
+    device const float4* xv = (device const float4*)(x + c * 32);
+    float4 xr[8];
+    for (int j = 0; j < 8; ++j) xr[j] = xv[j];
+    for (int i = 0; i < NR; ++i) {
+      const uint4 w = wr[i][c];
+      const float sc = ds4_e8m0(sr[i][c]) * 16384.0f;
       const uint ws[4] = {w.x, w.y, w.z, w.w};
       float s = 0.0f;
       for (int j = 0; j < 4; ++j) {
-        const float4 xa = xv[2 * j], xb = xv[2 * j + 1];
+        const float4 xa = xr[2 * j], xb = xr[2 * j + 1];
         const half2 a0 = ds4_e2m1x2(ws[j]), a1 = ds4_e2m1x2(ws[j] >> 8), a2 = ds4_e2m1x2(ws[j] >> 16),
                     a3 = ds4_e2m1x2(ws[j] >> 24);
         s += float(a0.x) * xa.x + float(a0.y) * xa.y + float(a1.x) * xa.z + float(a1.y) * xa.w + float(a2.x) * xb.x +
              float(a2.y) * xb.y + float(a3.x) * xb.z + float(a3.y) * xb.w;
       }
-      acc += s * sc;
+      acc[i] += s * sc;
     }
-    const float v = simd_sum(acc);
-    if (lane == 0) Y[ulong(r) * ulong(p.ys) + ulong(n)] = v * sc_out;
+  }
+  for (int i = 0; i < NR; ++i) {
+    const float v = simd_sum(acc[i]);
+    if (lane == 0 && nb + i < n_end) Y[ulong(r) * ulong(p.ys) + ulong(nb + i)] = v * sc_out;
   }
 }
 
