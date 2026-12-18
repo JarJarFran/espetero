@@ -12,6 +12,7 @@
 // the MTP block over (final-normed state of row t, id t + 1) for every row, logits to mtp_logits.f32 [T - 1][V].
 // ESPETERO_NEMOCHONK_IMAGE=DIR: the vision tower alone on DIR/pixels.f32 + grid.i32 (tools/nemochonk_vision_ref.py),
 // its [IMG] embeddings to OUT_DIR/emb.f32 (the ids are not used).
+#include <algorithm>
 #include <cstdio>
 #include <sstream>
 #include <string>
@@ -45,7 +46,7 @@ int main(int argc, char** argv) {
     const int T = int(ids.size());
     const char* cslots = std::getenv("ESPETERO_NEMOCHONK_CACHE_SLOTS");
     nemochonk::DevModel m(argv[1], std::string(espetero_kernels_metal, espetero_kernels_metal_len), blocks,
-                          std::max(4096, T + 64), 1, 4096, 0, cslots ? std::atoi(cslots) : 0, std::max(1, T));
+                          std::max(4096, T + 64), std::getenv("ESPETERO_NEMOCHONK_BENCH_ROWS") ? 2 : 1, 4096, 0, cslots ? std::atoi(cslots) : 0, std::max(1, T));
     const int V = m.cfg().V, D = m.cfg().D;
     if (const char* idir = std::getenv("ESPETERO_NEMOCHONK_IMAGE")) {  // the vision tower alone on a reference's patches
       const std::string d = idir, g = read_file(d + "/grid.i32"), px = read_file(d + "/pixels.f32");
@@ -92,6 +93,43 @@ int main(int argc, char** argv) {
         pass(&ids[size_t(i)], 1, head ? logits.data() + size_t(i) * V : nullptr, head ? hidden.data() + size_t(i) * D : nullptr);
       std::fprintf(stderr, "prefill of %d tokens, then %d decode steps over %d blocks: GPU %.1f ms + %.2f ms per step\n", split,
                    T - split, m.blocks(), pre, (m.gpu_ms() - pre) / (T - split));
+    }
+    if (const char* br = std::getenv("ESPETERO_NEMOCHONK_BENCH_ROWS"); br && head) {
+      // pass time by rows (a speculative step's root + drafts), each pass continuing the prompt from a copy
+      std::vector<int> rows;
+      {
+        std::string s = br;
+        for (char& ch : s)
+          if (ch == ',') ch = ' ';
+        std::istringstream in(s);
+        for (int v; in >> v;) rows.push_back(v);
+      }
+      nemochonk::Seq& w = m.seq(1);
+      nemochonk::Enc::prof_report();  // (ESPETERO_NEMOCHONK_PROF: the prompt's, then each row count's 7 passes)
+      for (int R : rows) {
+        if (R < 1 || R > T) continue;
+        std::vector<float> lg(size_t(R) * V);
+        std::vector<double> wall, gpu;
+        for (int rep = 0; rep < 7; ++rep) {
+          m.fork(w, q);
+          std::vector<int32_t> t(static_cast<size_t>(R));
+          for (int i = 0; i < R; ++i) t[size_t(i)] = ids[size_t((i * 7 + rep * 3) % T)];
+          const double g0 = m.gpu_ms();
+          const auto w0 = Clock::now();
+          m.forward(w, t.data(), R, lg.data(), R);
+          if (rep > 0) wall.push_back(ms_since(w0)), gpu.push_back(m.gpu_ms() - g0);
+          if (rep == 1) {  // a checksum of the logits (the same rows by any kernel path that computes them alike)
+            double cs = 0;
+            for (size_t i = 0; i < lg.size(); ++i) cs += double(lg[i]) * double(1 + i % 7);
+            std::fprintf(stderr, "bench: %d rows: logits checksum %.9e\n", R, cs);
+          }
+        }
+        std::sort(wall.begin(), wall.end());
+        std::sort(gpu.begin(), gpu.end());
+        std::fprintf(stderr, "bench: %d rows: %.2f ms wall, %.2f ms GPU (median of %zu)\n", R, wall[wall.size() / 2],
+                     gpu[gpu.size() / 2], wall.size());
+        nemochonk::Enc::prof_report();
+      }
     }
     if (!out.empty()) {
       for (int b = 0; b < m.blocks(); ++b) {

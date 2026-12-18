@@ -127,6 +127,7 @@ kernel void nc_gdp_gate(device const float* X [[buffer(0)]], device const float*
 struct NcRecurP {
   int rows, H, J, V, C3;  // QKV: the conv output [rows][C3]
   int write_state;
+  int state_row;  // the state written is the one after this row (rows - 1: the pass's end; later rows are drafts)
 };
 kernel void nc_gdp_recur(device const float* QKV [[buffer(0)]], device const float* G [[buffer(1)]],
                          device const float* Beta [[buffer(2)]], device float* S [[buffer(3)]],
@@ -152,8 +153,8 @@ kernel void nc_gdp_recur(device const float* QKV [[buffer(0)]], device const flo
     const float4 q = *((device const float4*)(row + h * 128 + k0));
     const float o = simd_sum(dot(st, q));
     if (lane == 0) O[ulong(t) * ulong(p.H * p.V) + ulong(h * p.V + vr)] = o;
+    if (p.write_state && t == p.state_row) *((device float4*)st_p) = st;
   }
-  if (p.write_state) *((device float4*)st_p) = st;
 }
 
 // The gated output norm (RMSNormGated, norm_before_gate=False, one group per head): y = o * silu(z), then
@@ -653,3 +654,99 @@ kernel void nc_place_rows(device const float* E [[buffer(0)]], device float* H [
   const float v = E[ulong(q.y) * ulong(p.x) + ulong(d)];
   for (int s = 0; s < p.y; ++s) H[(ulong(q.x) * ulong(p.y) + ulong(s)) * ulong(p.x) + ulong(d)] = v;
 }
+
+// ---------------------------------------------------------------------------
+// GEMVs over 2-8 activation rows (verify passes: the root and its drafts): Y[m][n] (=|+=) sum_k W[n][k] X[m][k].
+// The weights stream once, as in the one-row kernels; each K block of X (32 lanes x E elements, every row) is staged
+// in threadgroup memory once per threadgroup instead of being read from the caches once per output row (from 4 rows
+// those X reads, 2 bytes of X per weight byte per row, not the weights, bound ds4_gemv_bf16 / ink_gemv_mxfp8).
+// A lane's chunks, their sums and the simdgroup reduction are those of the one-row kernels, so every row's result
+// is the one a one-row pass gives. FMT 0: bf16 [N][K]; 1: MXFP8 e4m3 [N][K] with e8m0 [N][K/32]. NR output rows
+// per simdgroup, 8 simdgroups; grid (ceil(N / (8 NR)), ceil(M / 8)), 256 threads; K % (16 / bytes) == 0.
+struct NcGemvSP {
+  int N, K, M, xs, ys, accum;
+};
+template <int FMT, int NR>
+kernel void nc_gemv_s(device const uchar* W [[buffer(0)]], device const uchar* S [[buffer(1)]],
+                      device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
+                      constant NcGemvSP& p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int E = FMT == 0 ? 8 : 16;  // elements per 16-byte chunk
+  constexpr int KB = 32 * E;            // a block: one chunk per lane
+  threadgroup float xs[8 * KB];
+  const int m0 = int(tg.y) * 8;
+  const int M = min(8, p.M - m0);
+  if (M <= 0) return;
+  X += ulong(m0) * ulong(p.xs);
+  Y += ulong(m0) * ulong(p.ys);
+  const int n0 = (int(tg.x) * 8 + int(sg)) * NR;
+  const ulong row_bytes = FMT == 0 ? ulong(p.K) * 2 : ulong(p.K);
+  float acc[NR][8];
+  for (int r = 0; r < NR; ++r)
+    for (int m = 0; m < 8; ++m) acc[r][m] = 0.0f;
+  for (int k0 = 0; k0 < p.K; k0 += KB) {
+    const int kn = min(KB, p.K - k0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(tid); i < M * KB; i += 256) {
+      const int m = i / KB, k = i - m * KB;
+      xs[i] = k < kn ? X[ulong(m) * ulong(p.xs) + ulong(k0 + k)] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int kl = int(lane) * E;
+    if (kl >= kn) continue;
+    for (int r = 0; r < NR; ++r) {
+      const int n = n0 + r;
+      if (n >= p.N) break;
+      const uint4 w = *((device const uint4*)(W + ulong(n) * row_bytes + ulong(k0 + kl) * (FMT == 0 ? 2 : 1)));
+      const uint ws[4] = {w.x, w.y, w.z, w.w};
+      float wv[E];
+      if (FMT == 0) {
+        for (int j = 0; j < 4; ++j) {
+          wv[2 * j] = as_type<float>(ws[j] << 16);
+          wv[2 * j + 1] = as_type<float>(ws[j] & 0xFFFF0000u);
+        }
+      } else {
+        const float s = ds4_e8m0(S[ulong(n) * ulong(p.K / 32) + ulong((k0 + kl) / 32)]) * 256.0f;
+        for (int j = 0; j < 4; ++j) {
+          const half2 a = ds4_e4m3x2(ws[j]), b = ds4_e4m3x2(ws[j] >> 16);
+          wv[4 * j + 0] = float(a.x) * s;
+          wv[4 * j + 1] = float(a.y) * s;
+          wv[4 * j + 2] = float(b.x) * s;
+          wv[4 * j + 3] = float(b.y) * s;
+        }
+      }
+      for (int m = 0; m < 8; ++m) {
+        if (m >= M) break;
+        threadgroup const float4* xv = (threadgroup const float4*)(xs + m * KB + kl);
+        float s = 0.0f;
+        for (int j = 0; j < E / 4; ++j) {
+          const float4 x4 = xv[j];
+          s += wv[4 * j] * x4.x + wv[4 * j + 1] * x4.y + wv[4 * j + 2] * x4.z + wv[4 * j + 3] * x4.w;
+        }
+        if (FMT == 0) acc[r][m] += s * 1.0f;
+        else acc[r][m] += s;
+      }
+    }
+  }
+  for (int r = 0; r < NR; ++r) {
+    const int n = n0 + r;
+    if (n >= p.N) break;
+    for (int m = 0; m < 8; ++m) {
+      if (m >= M) break;
+      const float s = simd_sum(acc[r][m]);
+      if (lane == 0) {
+        device float* y = Y + ulong(m) * ulong(p.ys) + ulong(n);
+        *y = p.accum ? *y + s : s;
+      }
+    }
+  }
+}
+template [[host_name("nc_gemv_s_bf16_2")]] kernel void nc_gemv_s<0, 2>(device const uchar*, device const uchar*, device const float*,
+                                                                      device float*, constant NcGemvSP&, uint2, uint, uint, uint);
+template [[host_name("nc_gemv_s_bf16_4")]] kernel void nc_gemv_s<0, 4>(device const uchar*, device const uchar*, device const float*,
+                                                                      device float*, constant NcGemvSP&, uint2, uint, uint, uint);
+template [[host_name("nc_gemv_s_mxfp8_2")]] kernel void nc_gemv_s<1, 2>(device const uchar*, device const uchar*, device const float*,
+                                                                       device float*, constant NcGemvSP&, uint2, uint, uint, uint);
+template [[host_name("nc_gemv_s_mxfp8_4")]] kernel void nc_gemv_s<1, 4>(device const uchar*, device const uchar*, device const float*,
+                                                                       device float*, constant NcGemvSP&, uint2, uint, uint, uint);

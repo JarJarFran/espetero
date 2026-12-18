@@ -93,6 +93,14 @@ struct Seq {
   int len = 0;
   int mtp_len = 0;
   std::vector<id<MTLBuffer>> st, conv, kv, ik;
+  // MTP drafts (TreeSpec::mtp): the MTP caches hold the pairs (h_t, x_{t+1}) of positions t < len - 1; mh is the
+  // final-normed state of row len - 1, lh those of the last pass's leaf rows (n_lh of them, forest.h's numbering).
+  // Pairs of entries [mtp_len, mtp_len + nq) not yet in the caches (mq_h [nq][D], mq_x [nq]): the next draft runs
+  // them with its own rows, a long backlog runs at once. Entries [dbase, ...) a draft wrote for tokens dtok.
+  bool mtp_ok = false;
+  int n_lh = 0, nq = 0, dbase = -1;
+  std::vector<float> mh, lh, mq_h;
+  std::vector<int32_t> mq_x, dtok;
 };
 
 struct LayerW {
@@ -224,6 +232,8 @@ class DevModel {
       if (q.conv[l]) std::memset([q.conv[l] contents], 0, [q.conv[l] length]);
     }
     q.len = 0, q.mtp_len = 0;
+    q.mtp_ok = false, q.n_lh = 0, q.nq = 0, q.dbase = -1;
+    q.dtok.clear();
   }
   void fork(Seq& d, const Seq& s) {
     if (&d == &s) return;
@@ -238,7 +248,53 @@ class DevModel {
       if (s.ik[l]) cp(d.ik[l], s.ik[l], size_t(n) * size_t(c_.IHD) * 2);
     }
     d.len = s.len, d.mtp_len = s.mtp_len;
+    d.mtp_ok = s.mtp_ok, d.n_lh = s.n_lh, d.mh = s.mh, d.lh = s.lh;
+    d.nq = s.nq, d.mq_h = s.mq_h, d.mq_x = s.mq_x, d.dbase = s.dbase, d.dtok = s.dtok;
   }
+
+  // The MTP entries a pass's n kept rows complete (positions P.., tokens toks, final-normed states hid [n][D]):
+  // (h_e, x_{e+1}) for e in [P - 1, P + n - 1) (h_{P-1}: q.mh), queued; those a draft already wrote for these
+  // tokens are kept. Without the entries before P - 1 (a pass without mtp since) the drafts stay off.
+  void mtp_rows(Seq& q, int P, const int32_t* toks, int n, const float* hid) {
+    const int D = c_.D, start = P > 0 ? P - 1 : 0, end = P + n - 1;
+    if (!mtp_ || n <= 0) return;
+    if (P > 0 && !q.mtp_ok) return;
+    if (q.mtp_len + q.nq > start) {
+      if (q.nq > 0) {  // queued entries past start (no draft since): keep those before it
+        q.nq = std::clamp(start - q.mtp_len, 0, q.nq);
+        q.mq_h.resize(size_t(q.nq) * D), q.mq_x.resize(size_t(q.nq));
+      }
+      if (q.mtp_len > start) {  // a draft's entries from start: keep those for these tokens
+        int e = start;
+        if (q.dbase == start)
+          while (e < std::min(q.mtp_len, end) && q.dtok[size_t(e - start)] == toks[e + 1 - P]) ++e;
+        q.mtp_len = e;
+      }
+    }
+    q.dtok.clear(), q.dbase = -1;
+    if (q.mtp_len + q.nq < start) {
+      q.mtp_ok = false;
+      return;
+    }
+    for (int e = q.mtp_len + q.nq; e < end; ++e) {
+      const float* h = e == P - 1 ? q.mh.data() : hid + size_t(e - P) * D;
+      q.mq_h.insert(q.mq_h.end(), h, h + D);
+      q.mq_x.push_back(toks[e + 1 - P]);
+      ++q.nq;
+    }
+    if (q.nq > kMtpBacklog) mtp_flush(q);
+    q.mh.assign(hid + size_t(n - 1) * D, hid + size_t(n) * D);
+    q.mtp_ok = true;
+  }
+  void mtp_flush(Seq& q) {
+    for (int i = 0; i < q.nq; i += T_) {
+      const int m = std::min(T_, q.nq - i);
+      mtp(q, q.mq_h.data() + size_t(i) * c_.D, q.mq_x.data() + i, m, nullptr, 0);
+    }
+    q.nq = 0;
+    q.mq_h.clear(), q.mq_x.clear();
+  }
+  static constexpr int kMtpBacklog = 64;
   std::vector<std::pair<id<MTLBuffer>, size_t>> state_parts(const Seq& q, int len, int mtp_len = 0) const {
     std::vector<std::pair<id<MTLBuffer>, size_t>> v;
     for (size_t l = 0; l < q.st.size(); ++l) {
@@ -251,19 +307,36 @@ class DevModel {
 
   // n tokens continuing q, in passes of up to max_rows rows; `logits` (when given) gets the last `nlog` rows'
   // logits [nlog][V] (they must lie in the last pass); `hidden` the last `nlog` rows' final-normed states.
-  void forward(Seq& q, const int32_t* toks, int n, float* logits, int nlog, const std::string& dump_dir = "", float* hidden = nullptr) {
-    for (int i = 0; i < n;) {
-      const int m = std::min(T_, n - i);
-      const bool last = i + m == n;
-      pass(q, toks + i, m, last ? logits : nullptr, std::min(nlog, m), dump_dir, last ? hidden : nullptr);
-      i += m;
+  // keep: the first `keep` rows become part of q (default all); the rest (a leaf chain) are computed in the same
+  // pass, their K/V written past q's end and the recurrent state taken after row keep - 1. hidden: the last `nhid`
+  // rows' final-normed states (default: the logits rows'), across passes.
+  void forward(Seq& q, const int32_t* toks, int n, float* logits, int nlog, const std::string& dump_dir = "", float* hidden = nullptr,
+               int keep = -1, int nhid = -1) {
+    if (n <= 0) return;
+    keep = keep < 0 ? n : std::min(keep, n);
+    nlog = std::clamp(nlog, 1, n);
+    if (nhid < 0) nhid = hidden ? nlog : 0;
+    nhid = hidden ? std::clamp(nhid, 0, n) : 0;
+    // passes of up to T_ rows, the last one [n - T_, n) holding the unkept rows and the logits rows
+    if (std::max(n - keep, logits ? nlog : 0) > T_) fail("nemochonk: unkept rows or readouts beyond max_rows");
+    const int last0 = std::max(0, n - T_);
+    std::vector<int> cut;
+    for (int i = 0; i < last0; i += T_) cut.push_back(i);
+    cut.push_back(last0);
+    for (size_t c = 0; c < cut.size(); ++c) {
+      const int i = cut[c], e = c + 1 < cut.size() ? std::min(cut[c + 1], i + T_) : n, m = e - i;
+      if (m <= 0) continue;
+      const bool last = e == n;
+      const int h0 = std::max(i, n - nhid), hn = std::max(0, e - h0);
+      pass(q, toks + i, m, last ? logits : nullptr, last ? std::min(nlog, m) : 1, dump_dir,
+           hn > 0 ? hidden + size_t(h0 - (n - nhid)) * size_t(c_.D) : nullptr, std::clamp(keep - i, 0, m), hn);
     }
   }
 
   // The MTP block over (normed hidden h_t, token x_{t+1}) pairs continuing its own caches: `hid` [T][D] (host),
   // `next` [T]; the logits of its last `nlog` rows, its final-normed states into `hout` (host, [T][D]) when given.
   void mtp(Seq& q, const float* hid, const int32_t* next, int T, float* logits, int nlog, float* hout = nullptr,
-           const std::string& dump_dir = "") {
+           const std::string& dump_dir = "", bool draft_head = false) {
     if (!mtp_) fail("nemochonk: no MTP block loaded");
     const int D = c_.D, p0 = q.mtp_len;
     if (T <= 0) return;
@@ -305,7 +378,7 @@ class DevModel {
     add_rows(E, RESID_, 0, D, Y_, 0, D, D, T);
     norm(E, Y_, 0, w.mtp_norm, T, 1, D, D);
     nlog = std::clamp(nlog, 1, T);
-    if (logits) gemv(E, head_m_, Y_, size_t(T - nlog) * D * 4, D, LOG_, 0, c_.V, nlog);
+    if (logits) gemv(E, draft_head && dhead_.w.b ? dhead_ : head_m_, Y_, size_t(T - nlog) * D * 4, D, LOG_, 0, c_.V, nlog);
     E.end();
     if (logits) std::memcpy(logits, [LOG_ contents], size_t(nlog) * size_t(c_.V) * 4);
     if (hout) std::memcpy(hout, [Y_ contents], size_t(T) * D * 4);
@@ -314,9 +387,11 @@ class DevModel {
     gpu_ms_ += E.gpu_ms;
   }
 
-  void pass(Seq& q, const int32_t* toks, int T, float* logits, int nlog, const std::string& dump_dir, float* hidden = nullptr) {
+  void pass(Seq& q, const int32_t* toks, int T, float* logits, int nlog, const std::string& dump_dir, float* hidden = nullptr,
+            int keep = -1, int nhid = -1) {
     const int D = c_.D, p0 = q.len;
     if (T <= 0) return;
+    keep_ = keep < 0 ? T : std::clamp(keep, 0, T);
     if (p0 + T > max_ctx_) fail("nemochonk: context full (" + std::to_string(max_ctx_) + " tokens)");
     for (int i = 0; i < T; ++i) {
       if (toks[i] < 0 || toks[i] >= c_.V) fail("nemochonk: token id out of range");
@@ -367,24 +442,27 @@ class DevModel {
       dump(E, dump_dir, "h" + std::to_string(b), H_, size_t(T) * c_.S * D * 4);
     }
     nlog = std::clamp(nlog, 1, T);
-    if ((logits || hidden) && has_head()) {
+    if (nhid < 0) nhid = hidden ? nlog : 0;
+    nhid = hidden ? std::clamp(nhid, 0, T) : 0;
+    const int nread = std::max(logits ? nlog : 0, nhid);
+    if (nread > 0 && has_head()) {
       E.pipe("nc_read");
       const NcReadP p{D, c_.S, D, c_.eps};
-      E.set(0, H_, size_t(T - nlog) * c_.S * D * 4);
+      E.set(0, H_, size_t(T - nread) * c_.S * D * 4);
       E.set(1, f_out_);
       E.set(2, norm_);
       E.set(3, HN_);
       E.bytes(4, p);
-      E.groups(size_t(nlog), 1, 1, 256);
-      if (logits) gemv(E, head_m_, HN_, 0, D, LOG_, 0, c_.V, nlog);
+      E.groups(size_t(nread), 1, 1, 256);
+      if (logits) gemv(E, head_m_, HN_, size_t(nread - nlog) * D * 4, D, LOG_, 0, c_.V, nlog);
       E.end();
       if (logits) std::memcpy(logits, [LOG_ contents], size_t(nlog) * size_t(c_.V) * 4);
-      if (hidden) std::memcpy(hidden, [HN_ contents], size_t(nlog) * D * 4);
+      if (hidden) std::memcpy(hidden, static_cast<const float*>([HN_ contents]) + size_t(nread - nhid) * D, size_t(nhid) * D * 4);
       if (!dump_dir.empty() && logits) write_file(dump_dir + "/logits.f32", logits, size_t(nlog) * size_t(c_.V) * 4);
     } else {
       E.end();
     }
-    q.len += T;
+    q.len += keep_;
     S_ = nullptr;
     gpu_ms_ += E.gpu_ms;
   }
@@ -406,7 +484,7 @@ class DevModel {
   size_t seq_bytes_ = 0;
   double gpu_ms_ = 0;
   Buf embed_, norm_, f_out_;
-  Mat head_m_;
+  Mat head_m_, dhead_;  // the LM head (bf16) and its MXFP8 copy for the MTP drafts
   ExpertCache xc_;
   id<MTLBuffer> zeros_ = nil, ninf_ = nil, ident_ = nil, ones_ = nil;
   // pass scratch
@@ -449,6 +527,12 @@ class DevModel {
     return e ? std::atoi(e) : 24;
   }();
   bool xdirect_ = !env_on("ESPETERO_NEMOCHONK_NO_XDIRECT");
+  int gemv_s_min_ = [] {  // rows from which a GEMV stages X per threadgroup (ESPETERO_NEMOCHONK_GEMV_S_MIN; 0: never)
+    const char* e = std::getenv("ESPETERO_NEMOCHONK_GEMV_S_MIN");
+    const int v = e ? std::atoi(e) : 2;
+    return v > 0 ? v : 1 << 30;
+  }();
+  int keep_ = 0;  // the pass's kept rows (pass()): the recurrent and conv states are those after row keep_ - 1
   bool gemm_f32_ = env_on("ESPETERO_NEMOCHONK_GEMM_F32");
   size_t scb_bytes_ = 0;
 
@@ -513,6 +597,28 @@ class DevModel {
       N += int(t(x).shape[0]);
     }
     return Mat{kBF16, N, int(t(ns[0]).shape[1]), rawcat(ns), {}};
+  }
+  // An MXFP8 copy of a bf16 matrix (per 32 columns the power-of-two scale >= max |w| / 448, e4m3 codes): the
+  // drafts' LM head, half the bytes of the bf16 one (drafts are verified: the output does not change).
+  Mat mx8_of(const Mat& b) {
+    const int N = b.N, K = b.K;
+    if (b.fmt != kBF16 || K % 32) fail("nemochonk: mx8_of needs a bf16 matrix of K % 32 == 0");
+    Mat m{kMX8, N, K, rt_.arena->alloc(size_t(N) * size_t(K)), rt_.arena->alloc(size_t(N) * size_t(K / 32))};
+    const uint16_t* w = static_cast<const uint16_t*>(ptr(b.w));
+    uint8_t* wc = static_cast<uint8_t*>(ptr(m.w));
+    uint8_t* sc = static_cast<uint8_t*>(ptr(m.s));
+    parallel_for(size_t(N), [&](size_t r) {
+      for (int blk = 0; blk < K / 32; ++blk) {
+        const size_t o = r * size_t(K) + size_t(blk) * 32;
+        float amax = 0.0f;
+        for (int k = 0; k < 32; ++k) amax = std::max(amax, std::fabs(bf16_to_f32(w[o + size_t(k)])));
+        const int e = amax > 0.0f ? std::clamp(127 + int(std::ceil(std::log2(double(amax) / 448.0))), 1, 254) : 127;
+        const float scale = std::ldexp(1.0f, e - 127);
+        sc[r * size_t(K / 32) + size_t(blk)] = uint8_t(e);
+        for (int k = 0; k < 32; ++k) wc[o + size_t(k)] = e4m3_of(std::clamp(bf16_to_f32(w[o + size_t(k)]) / scale, -448.0f, 448.0f));
+      }
+    });
+    return m;
   }
   // MXFP8: `p.weight` (bf16 [N, K]) quantized with `p.qscale_weight` (fp32 powers of two [N, K / 32]) as vLLM's
   // quantize_weight_to_mxfp8 does: w / scale clamped to +-448, rounded to e4m3; the scale's exponent as e8m0.
@@ -628,6 +734,7 @@ class DevModel {
     if (t("tok_embeddings.weight").dtype != "BF16") fail("nemochonk: tok_embeddings is not bf16");
     if (has_head()) {
       head_m_ = bf16("output.weight");
+      if (mtp_ && !env_on("ESPETERO_NEMOCHONK_DRAFT_BF16")) dhead_ = mx8_of(head_m_);
       norm_ = vecf("norm.weight");
       f_out_ = vecf(sigmoid_of(floats("wide_residual_readout.read_logit")));
     }
@@ -1131,6 +1238,21 @@ class DevModel {
     // Many rows: the tiled GEMM reads the weights once per 64 rows (the GEMV once per 8), on fp16 matrices with
     // fp32 accumulators (ESPETERO_NEMOCHONK_GEMM_F32=1: fp32 activations, the GEMV's products, 4x slower).
     const bool tiled = M >= gemm_min_ && m.fmt != kF32 && m.K % 32 == 0;
+    // A few rows (a verify pass): the GEMV with X staged per threadgroup (each row's result the one-row GEMV's).
+    if (!tiled && M >= gemv_s_min_ && !(xrow || yrow || ysc) && (m.fmt == kBF16 || m.fmt == kMX8) && m.K % 16 == 0) {
+      const int nr = m.N >= 16384 ? 4 : 2;
+      E.pipe(m.fmt == kBF16 ? (nr == 4 ? "nc_gemv_s_bf16_4" : "nc_gemv_s_bf16_2") : (nr == 4 ? "nc_gemv_s_mxfp8_4" : "nc_gemv_s_mxfp8_2"));
+      const struct {
+        int N, K, M, xs, ys, accum;
+      } q{m.N, m.K, M, xs, ys, accum ? 1 : 0};
+      E.set(0, m.w);
+      E.set(1, m.s.b ? m.s : m.w);
+      E.set(2, X, xoff);
+      E.set(3, Y, yoff);
+      E.bytes(4, q);
+      E.groups(size_t((m.N + 8 * nr - 1) / (8 * nr)), size_t((M + 7) / 8), 1, 256);
+      return;
+    }
     if (tiled && (gemm_f32_ || exact_))
       E.pipe(m.fmt == kMX8 ? "nc_gemm_mxfp8" : m.fmt == kMX4 ? "nc_gemm_f4" : "nc_gemm_bf16");
     else if (tiled)
@@ -1256,7 +1378,7 @@ class DevModel {
       E.set(3, P2_);
       E.bytes(4, p);
       E.groups(size_t((C / 128 + 7) / 8), size_t(T), 1, 256);
-      const int32_t q[3] = {T, XS, C};
+      const int32_t q[3] = {keep_, XS, C};
       E.pipe("nc_conv_save");
       E.set(0, P1_);
       E.set(1, S_->conv[size_t(l)]);
@@ -1280,8 +1402,8 @@ class DevModel {
     }
     {
       struct {
-        int rows, H, J, V, C3, write_state;
-      } p{T, H, J, V, C, 1};
+        int rows, H, J, V, C3, write_state, state_row;
+      } p{T, H, J, V, C, 1, keep_ - 1};
       E.pipe("nc_gdp_recur");
       E.set(0, P2_);
       E.set(1, G_);
@@ -1635,7 +1757,7 @@ class NemochonkModel final : public NativeModel {
     info_.prompt_lookup = false;
     info_.commit = false;
     info_.hidden_states = false;
-    info_.mtp = false;
+    info_.mtp = m_->has_mtp();
     info_.vision = m_->has_vision();
     if (info_.vision) {
       info_.vision_layout = "pixtral";
@@ -1671,7 +1793,7 @@ class NemochonkModel final : public NativeModel {
   void slot_fork(int dst, int src) override { m_->fork(user(dst), user(src)); }
   int slot_len(int s) const override { return m_->seq(s).len; }
   int slot_next_pos(int s) const override { return m_->seq(s).len; }
-  bool slot_mtp(int) const override { return false; }
+  bool slot_mtp(int s) const override { return s >= 0 && s < nuser_ && m_->has_mtp() && m_->seq(s).mtp_ok; }
   int free_slots() const override {
     int n = 0;
     for (int i = 0; i < nuser_; ++i) n += m_->seq(i).used ? 0 : 1;
@@ -1740,11 +1862,13 @@ class NemochonkModel final : public NativeModel {
   void run(const std::vector<TreeSpec>& trees, PassStats* stats) override {
     @autoreleasepool {
       const auto t0 = Clock::now();
+      const double g0 = m_->gpu_ms();
       run_trees(trees);
       int rows = 0;
       for (const TreeSpec& t : trees) rows += t.root_len;
       if (stats) {
-        stats->wall_ms = stats->gpu_ms = ms_since(t0);
+        stats->wall_ms = ms_since(t0);
+        stats->gpu_ms = m_->gpu_ms() - g0;
         stats->rows = rows;
         stats->readouts = int(trees.size());
       }
@@ -1788,8 +1912,84 @@ class NemochonkModel final : public NativeModel {
     r.sampled = o.sampled;
     return r;
   }
-  void draft(const std::vector<DraftRequest>&, PassStats*) override { fail("nemochonk: no MTP drafts in the engine yet"); }
+  // MTP drafts: one MTP pass over the slot's queued entries and the request's rows (forest.h's protocol: row 0
+  // pairs the root's last state with tokens[0], row j the saved leaf row lh_first + j - 1 with tokens[j]),
+  // then n_draft - 1 single-row steps on the MTP's own output state. The rows' entries stay (the verify pass
+  // keeps those its root matches); the chain's are dropped.
+  void draft(const std::vector<DraftRequest>& reqs, PassStats* stats) override {
+    @autoreleasepool {
+      const auto t0 = Clock::now();
+      const double g0 = m_->gpu_ms();
+      const int D = m_->cfg().D, V = m_->cfg().V;
+      std::vector<float> lg(static_cast<size_t>(V)), hid, hout;
+      std::vector<int32_t> x;
+      for (const DraftRequest& q : reqs) {
+        Seq& S = user(q.slot);
+        const int nt = q.n_tokens;
+        if (!slot_mtp(q.slot) || nt <= 0 || q.n_draft <= 0) fail("nemochonk: draft on a slot without MTP state");
+        if (S.mtp_len + S.nq != S.len - 1) fail("nemochonk: draft: the MTP entries do not end at the slot's last row");
+        if (nt > 1 && q.lh_first + nt - 1 > S.n_lh) fail("nemochonk: draft past the saved leaf rows");
+        if (S.nq + nt > m_->max_rows()) m_->mtp_flush(S);
+        const int nr = S.nq + nt;
+        hid.assign(S.mq_h.begin(), S.mq_h.end());
+        x.assign(S.mq_x.begin(), S.mq_x.end());
+        hid.insert(hid.end(), S.mh.begin(), S.mh.end());
+        for (int j = 1; j < nt; ++j) {
+          const float* h = S.lh.data() + size_t(q.lh_first + j - 1) * D;
+          hid.insert(hid.end(), h, h + D);
+        }
+        x.insert(x.end(), q.tokens, q.tokens + nt);
+        S.nq = 0, S.mq_h.clear(), S.mq_x.clear();
+        S.dbase = S.len - 1;
+        S.dtok.assign(q.tokens, q.tokens + nt);
+        hout.resize(size_t(nr) * D);
+        m_->mtp(S, hid.data(), x.data(), nr, lg.data(), 1, hout.data(), "", true);
+        const int keep = S.mtp_len;
+        std::vector<float> h(hout.end() - D, hout.end());
+        for (int j = 0; j < q.n_draft; ++j) {
+          if (j > 0) {
+            if (S.mtp_len >= max_ctx_) {  // no room: repeat the last draft (the verify pass rejects it)
+              q.out[j] = q.out[j - 1];
+              if (q.out2) q.out2[j] = q.out[j];
+              continue;
+            }
+            m_->mtp(S, h.data(), &q.out[j - 1], 1, lg.data(), 1, h.data(), "", true);
+          }
+          int32_t second = -1;
+          q.out[j] = draft_pick(q, lg.data(), j, &second);
+          if (q.out2) q.out2[j] = second;
+        }
+        S.mtp_len = keep;
+      }
+      if (stats) {
+        stats->wall_ms = ms_since(t0);
+        stats->gpu_ms = m_->gpu_ms() - g0;
+        stats->rows = int(reqs.size());
+      }
+    }
+  }
   void commit(const std::vector<CommitRequest>&, PassStats*) override { fail("nemochonk: no verify-commit"); }
+
+  // A draft token: the target's draw at position pos0 + j (DraftRequest::draw), else the argmax; `second`: the
+  // runner-up logit's id.
+  int32_t draft_pick(const DraftRequest& q, const float* L, int j, int32_t* second) {
+    const int V = m_->cfg().V;
+    int a = 0, b = -1;
+    for (int i = 1; i < V; ++i) {
+      if (L[i] > L[a]) b = a, a = i;
+      else if (b < 0 || L[i] > L[b]) b = i;
+    }
+    if (second) *second = b;
+    if (!q.draw || q.top_k <= 0) return a;
+    TreeSpec u;
+    u.topk = q.top_k;
+    u.temperature = q.temperature;
+    u.gpu_draw = true;
+    u.seed = q.seed;
+    u.top_p = q.top_p;
+    u.min_p = q.min_p;
+    return draw_token(u, L, q.pos0 + j);
+  }
   void encode_images(const std::vector<ImageRef>& images, float* out, PassStats*) override { m_->encode_images(images, out); }
   void set_profile(bool) override {}
   std::string profile_json() override { return "{\"expert_cache\":" + m_->cache_json() + "}"; }
@@ -1801,6 +2001,7 @@ class NemochonkModel final : public NativeModel {
 
  private:
   static constexpr int kScratch = 4;
+  static constexpr int kLeafRows = 16;  // saved leaf rows (model.h's kMaxDraft)
   struct Readout {
     std::vector<float> logits;
     int32_t argmax = -1, sampled = -1;
@@ -1819,68 +2020,120 @@ class NemochonkModel final : public NativeModel {
     return m_->seq(s);
   }
   Seq& any(int s) { return m_->seq(s); }
-  void segment(Seq& q, const int32_t* toks, int n, float* logits) { m_->forward(q, toks, n, logits, 1); }
+  // A root segment of q (n kept rows) and optionally a leaf chain riding in its last pass (ne unkept rows: their
+  // K/V past q's end, the recurrent state the root's). Logits: the root's last row (logits, may be null) and the
+  // chain's rows (elog [ne][V]); with mtp the kept rows' MTP entries and the chain's states (ehid [ne][D]).
+  void segment(Seq& q, const int32_t* toks, int n, float* logits, bool mtp = false, const int32_t* ext = nullptr,
+               int ne = 0, float* elog = nullptr, float* ehid = nullptr) {
+    const int D = m_->cfg().D, V = m_->cfg().V, P = q.len;
+    const bool mt = mtp && m_->has_mtp();
+    if (!mt) q.mtp_ok = false;
+    if (ne == 0 && !mt) {
+      m_->forward(q, toks, n, logits, 1);
+      return;
+    }
+    std::vector<int32_t> tk(toks, toks + n);
+    tk.insert(tk.end(), ext, ext + ne);
+    const int nlog = ne + (logits ? 1 : 0);
+    std::vector<float> lg(size_t(std::max(nlog, 1)) * V), hid(mt ? size_t(n + ne) * D : size_t(ne) * D);
+    m_->forward(q, tk.data(), n + ne, nlog > 0 ? lg.data() : nullptr, std::max(nlog, 1), "", hid.data(), n, mt ? n + ne : ne);
+    if (logits) std::memcpy(logits, lg.data(), size_t(V) * 4);
+    if (ne > 0 && elog) std::memcpy(elog, lg.data() + size_t(nlog - ne) * V, size_t(ne) * V * 4);
+    const float* eh = hid.data() + (mt ? size_t(n) * D : 0);
+    if (ne > 0 && ehid) std::memcpy(ehid, eh, size_t(ne) * D * 4);
+    if (mt) m_->mtp_rows(q, P, toks, n, hid.data());
+  }
 
+  // Leaves: each runs inside the leaf that hosts it (the longest leaf it is a prefix of, itself if none); the
+  // hosts' rows in leaf order are the saved leaf rows (DraftRequest::lh_first). The first host rides in the root's
+  // last pass, the others are passes of their own on the root's slot that keep nothing.
   void run_trees(const std::vector<TreeSpec>& trees) {
     out_.assign(trees.size(), {});
+    const int V = m_->cfg().V, D = m_->cfg().D;
     int scratch = nuser_;
     auto take_scratch = [&]() -> Seq& {
       if (scratch >= m_->nseq()) fail("nemochonk: too many trees without a slot in one pass");
       return m_->seq(scratch++);
     };
-    std::vector<Seq*> base(trees.size(), nullptr);
     for (size_t i = 0; i < trees.size(); ++i) {
       const TreeSpec& t = trees[i];
       if (t.commit_chain > 0) fail("nemochonk: no verify-commit");
       if (t.out_hidden || t.out_last_hidden || t.out_rows_hidden) fail("nemochonk: hidden-state readouts are not supported");
       if (t.root_len <= 0 && t.n_leaves <= 0) fail("nemochonk: empty tree");
-      out_[i].resize(size_t(std::max(0, t.n_leaves)) + (t.score_root ? 1 : 0));
+      const int nl = std::max(0, t.n_leaves);
+      out_[i].resize(size_t(nl) + (t.score_root ? 1 : 0));
+      // hosts
+      std::vector<int> host(static_cast<size_t>(nl));
+      auto llen = [&](int k) { return t.leaf_offsets[k + 1] - t.leaf_offsets[k]; };
+      auto ltok = [&](int k) { return t.leaf_tokens + t.leaf_offsets[k]; };
+      for (int k = 0; k < nl; ++k) {
+        if (llen(k) <= 0) fail("nemochonk: empty leaf");
+        int h = k;
+        for (int o = 0; o < nl; ++o)
+          if (llen(o) > llen(h) && std::equal(ltok(k), ltok(k) + llen(k), ltok(o))) h = o;
+        host[size_t(k)] = h;
+      }
+      std::vector<int> hosts;
+      for (int k = 0; k < nl; ++k)
+        if (host[size_t(k)] == k) hosts.push_back(k);
+      int hrows = 0;
+      for (int h : hosts) hrows += llen(h);
+      std::vector<float> hlog(size_t(hrows) * V), hhid(size_t(hrows) * D);
+      std::vector<int> hoff(static_cast<size_t>(nl), 0);
+      for (size_t j = 0, o = 0; j < hosts.size(); o += size_t(llen(hosts[j])), ++j) hoff[size_t(hosts[j])] = int(o);
+      const int ride = (t.root_len > 0 && !hosts.empty()) ? hosts[0] : -1;
+      const int32_t* rt = ride >= 0 ? ltok(ride) : nullptr;
+      const int rn = ride >= 0 ? llen(ride) : 0;
+      Seq* base = nullptr;
       if (t.root_len <= 0) {
         if (t.parent < 0) fail("nemochonk: leaves without a root need a parent");
-        base[i] = &any(t.parent);
-        continue;
-      }
-      const int save_len = t.save_len > 0 ? std::min(t.save_len, t.root_len) : t.root_len;
-      Seq& tgt = t.save >= 0 ? user(t.save) : t.work >= 0 ? user(t.work) : take_scratch();
-      if (t.parent >= 0) m_->fork(tgt, any(t.parent));
-      else m_->reset(tgt);
-      struct ImgScope {  // the root's image embeddings, dropped once its segments ran (or failed)
-        DevModel* m;
-        ~ImgScope() { m->clear_images(); }
-      } img_scope{m_.get()};
-      if (t.n_images > 0) m_->set_images(t.images, t.n_images, tgt.len, t.root_len);
-      const int first = t.save >= 0 ? save_len : t.root_len;
-      float* lg = nullptr;
-      if (t.score_root && first == t.root_len) {
-        out_[i].back().logits.resize(size_t(m_->cfg().V));
-        lg = out_[i].back().logits.data();
-      }
-      segment(tgt, t.root, first, lg);
-      base[i] = &tgt;
-      if (first < t.root_len) {
-        Seq& rest = (t.work >= 0 && &user(t.work) != &tgt) ? user(t.work) : take_scratch();
-        m_->fork(rest, tgt);
-        float* lg2 = nullptr;
+        base = &any(t.parent);
+      } else {
+        const int save_len = t.save_len > 0 ? std::min(t.save_len, t.root_len) : t.root_len;
+        Seq& tgt = t.save >= 0 ? user(t.save) : t.work >= 0 ? user(t.work) : take_scratch();
+        if (t.parent >= 0) m_->fork(tgt, any(t.parent));
+        else m_->reset(tgt);
+        struct ImgScope {  // the root's image embeddings, dropped once its segments ran (or failed)
+          DevModel* m;
+          ~ImgScope() { m->clear_images(); }
+        } img_scope{m_.get()};
+        if (t.n_images > 0) m_->set_images(t.images, t.n_images, tgt.len, t.root_len);
+        const int first = t.save >= 0 ? save_len : t.root_len;
+        float* lg = nullptr;
         if (t.score_root) {
-          out_[i].back().logits.resize(size_t(m_->cfg().V));
-          lg2 = out_[i].back().logits.data();
+          out_[i].back().logits.resize(size_t(V));
+          lg = out_[i].back().logits.data();
         }
-        segment(rest, t.root + first, t.root_len - first, lg2);
-        base[i] = &rest;
-      } else if (t.work >= 0 && &user(t.work) != &tgt) {
-        m_->fork(user(t.work), tgt);
+        const bool whole = first == t.root_len;
+        segment(tgt, t.root, first, whole ? lg : nullptr, t.mtp, whole ? rt : nullptr, whole ? rn : 0, hlog.data(), hhid.data());
+        base = &tgt;
+        if (!whole) {
+          Seq& rest = (t.work >= 0 && &user(t.work) != &tgt) ? user(t.work) : take_scratch();
+          m_->fork(rest, tgt);
+          segment(rest, t.root + first, t.root_len - first, lg, t.mtp, rt, rn, hlog.data(), hhid.data());
+          base = &rest;
+        } else if (t.work >= 0 && &user(t.work) != &tgt) {
+          m_->fork(user(t.work), tgt);
+          base = &user(t.work);
+        }
       }
-    }
-    for (size_t i = 0; i < trees.size(); ++i) {
-      const TreeSpec& t = trees[i];
-      for (int k = 0; k < t.n_leaves; ++k) {
-        const int n = t.leaf_offsets[k + 1] - t.leaf_offsets[k];
-        if (n <= 0) fail("nemochonk: empty leaf");
-        Seq& s = scratch < m_->nseq() ? m_->seq(scratch) : take_scratch();
-        m_->fork(s, *base[i]);
+      // the other hosts: passes on the root's slot that keep nothing
+      for (int h : hosts) {
+        if (h == ride) continue;
+        float* L = hlog.data() + size_t(hoff[size_t(h)]) * V;
+        float* Hd = hhid.data() + size_t(hoff[size_t(h)]) * D;
+        m_->forward(*base, ltok(h), llen(h), L, llen(h), "", Hd, 0, llen(h));
+      }
+      for (int k = 0; k < nl; ++k) {
         Readout& r = out_[i][size_t(k)];
-        r.logits.resize(size_t(m_->cfg().V));
-        segment(s, t.leaf_tokens + t.leaf_offsets[k], n, r.logits.data());
+        const float* L = hlog.data() + size_t(hoff[size_t(host[size_t(k)])] + llen(k) - 1) * V;
+        r.logits.assign(L, L + V);
+      }
+      if (t.mtp && m_->has_mtp() && nl > 0) {
+        base->n_lh = std::min(hrows, kLeafRows);
+        base->lh.assign(hhid.begin(), hhid.begin() + long(size_t(base->n_lh) * D));
+      } else if (t.root_len > 0) {
+        base->n_lh = 0;
       }
     }
     for (size_t i = 0; i < trees.size(); ++i)
@@ -1927,9 +2180,11 @@ class NemochonkModel final : public NativeModel {
     for (int i = 1; i < V; ++i)
       if (L[i] > mx) mx = L[i], am = i;
     o.argmax = am;
-    double se = 0;
-    for (int i = 0; i < V; ++i) se += std::exp(double(L[i] - mx));
-    o.lse = float(double(mx) + std::log(se));
+    if (t.out_lse) {  // (V exps: only when asked)
+      double se = 0;
+      for (int i = 0; i < V; ++i) se += std::exp(double(L[i] - mx));
+      o.lse = float(double(mx) + std::log(se));
+    }
     if (t.out_argmax) t.out_argmax[ri] = am;
     if (t.out_lse) t.out_lse[ri] = o.lse;
     const int K = std::min(32, std::max(t.topk, t.topk_min));
