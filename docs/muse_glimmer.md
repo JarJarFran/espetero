@@ -101,8 +101,7 @@ No MTP head (prompt-lookup drafts), no verify-commit (Gemma 4's rule).
   a chat prompt (188 tokens): 76 of 76 rows' argmax, worst KL 4.9e-4; 2110 tokens of prose (past the window):
   34 of 34, worst KL 2.2e-3. The residual stream peaks near 1.4e3 (fp16-safe).
 - Served (8-bit, M1 Max): answers, efforts, tool calls (auto, named, required), a tool result turn, JSON output
-  and streaming as expected; decode about 10 tokens/s.
-
+  and streaming as expected.
 - `tools/muse_glimmer_vision_ref.py`: a numpy fp32 transcription of the perception encoder (transformers'
   semantics, vLLM's position grid), compared with the rows Espetero dumps (`ESPETERO_VIT_DUMP`: the input to
   the blocks, each block's output, the image rows). Three images, partial windows included (40 x 60, 70 x 30
@@ -117,8 +116,7 @@ No MTP head (prompt-lookup drafts), no verify-commit (Gemma 4's rule).
   and at the bottom of a tall image; a one-sentence description of a landscape photo. An image of 525 to 858
   tokens takes 5 to 8 s to prefill with its prompt (the GPU shared with other jobs).
 - EQ4 (statistics of 65,536 tokens captured with the 8-bit forward): the chat prompt 76 of 76 rows' argmax,
-  worst KL 1.1e-2; the long one 34 of 34, worst KL 7.2e-2; the same served checks and image answers; decode
-  about 11 tokens/s.
+  worst KL 1.1e-2; the long one 34 of 34, worst KL 7.2e-2; the same served checks and image answers.
 
 ## 6. Quantization
 
@@ -129,3 +127,18 @@ included: `--fmt '*=affine:8:64'` 33.4 GB; preset `eq4` 20.8 GB (the decoder 16.
 EQ6, the rest EQ4 + GPTQ, embedding and LM head 6-bit affine; the down projections' inputs, 19968 wide, are past
 the capture's `--hessian-max`, so they get +imat). The BF16 forward needs about 63 GB: on a 64 GB Mac capture the
 statistics with the 8-bit file's forward (`--calib-model`).
+
+## 7. Speed
+
+M1 Max 64 GB, exclusive gputurn run, Espetero 8269fb5, 19 Dec 2026 (`bench_native --batch 1,4,16` and
+`--long 1024,8192,32768`: greedy, no drafts):
+
+| File | Prefill 128 / 1K / 4K / 8K / 32K tokens | Decode, 1 sequence, context 128 / 1K / 8K / 32K | Decode, 4 / 16 sequences (total) |
+|:--|--:|--:|--:|
+| `eq4` (20.8 GB) | 144 / 154 / 140 / 144 / 132 tok/s | 15.2 / 16.0 / 15.2 / 14.7 tok/s | 38 / 101 tok/s |
+| 8-bit affine (33.4 GB) | 146 / 156 / 145 / 146 / 134 tok/s | 10.7 / 10.8 / 10.4 / 10.1 tok/s | 30 / 90 tok/s |
+
+Decode is bound by the bytes each token reads: the EQ4 decoder's 16.9 GB at about 260 GB/s, the 8-bit one's
+29.6 GB at about 320 GB/s. Prefill is bound by compute (the same ~150 tok/s at both widths). Qwen3.8-27B
+(MLX 4-bit, dense) decodes at 14.2 tok/s on the same Mac. There are no drafts yet: the DFlash drafter
+(`-assistant`) is not ported.
