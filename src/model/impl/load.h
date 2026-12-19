@@ -919,6 +919,11 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
           for (const json::Value& x : e->as_array()) add(x);
       }
       load_muse(m, src);
+      // the perception encoder: the release's model.vision_*, or espetero quantize's vision_* (BF16)
+      if (want_vision && (src.has("model.vision_tower.ln_pre.weight") || src.has("vision_tower.ln_pre.weight"))) {
+        const VisionConfig vc = vision_from_muse(cfg);
+        if (vc.present) load_muse_vision(m, src, vc, src.has("model.vision_tower.ln_pre.weight") ? "model." : "");
+      }
       return;
     }
   }

@@ -425,6 +425,26 @@ Engine::Engine(const EngineOptions& options) : opt_(options) {
     if (image_token < 0 || ms.im_start_id < 0 || ms.im_end_id < 0 || ms.sl_start_id < 0 || ms.sl_end_id < 0 ||
         ms.id_start_id < 0 || ms.id_end_id < 0 || ms.newline_id < 0)
       throw std::runtime_error("MiniCPM-OCR model without its image tokens in its vocabulary");
+  } else if (I.vision && I.vision_layout == "muse") {
+    // Muse Glimmer: the template writes <|patch|>; the processor's run is
+    // <|image_start|> + the image's tokens + <|image_end|>; max_image_tokens
+    // from processor_config.json (within the pixel budget).
+    image_token = run_start = tok_->token_id("<|patch|>");
+    vision_start = tok_->token_id("<|image_start|>");
+    vision_end = tok_->token_id("<|image_end|>");
+    if (image_token < 0 || vision_start < 0 || vision_end < 0)
+      throw std::runtime_error("Muse Glimmer model without its image tokens in its vocabulary");
+    for (const char* name : {"/processor_config.json", "/preprocessor_config.json"}) {
+      const std::string txt = is_dir(path) ? read_text(path + name) : "";
+      if (txt.empty()) continue;
+      try {
+        json::Value pc = json::parse(txt);
+        if (const json::Value* ip = pc.get("image_processor"); ip && ip->is_object()) pc = *ip;
+        muse_max_tokens_ = int(std::max<int64_t>(1, pc.get_int("max_image_tokens", 4096)));
+      } catch (...) {
+      }
+      break;
+    }
   } else if (I.vision) {
     const bool g4 = I.family == "gemma4";
     image_token = run_start = tok_->token_id(g4 ? "<|image|>" : "<|image_pad|>");
@@ -516,7 +536,7 @@ Engine::Engine(const EngineOptions& options) : opt_(options) {
     // its run brings the start and end tokens).
     const std::string image_block =
         !I.vision ? ""
-        : gemma_vision() || vision_start < 0 || lfm2_spec_ || minicpm_spec_ ? tok_->decode(std::vector<int32_t>{image_token})
+        : gemma_vision() || muse_vision() || vision_start < 0 || lfm2_spec_ || minicpm_spec_ ? tok_->decode(std::vector<int32_t>{image_token})
                                                            : tok_->decode(std::vector<int32_t>{vision_start, image_token, vision_end});
     dp_->builder = std::make_unique<DecisionPromptBuilder>(*tok_, *template_, dp_->labels, image_block);
     header_ = dp_->builder->header();
@@ -888,6 +908,13 @@ vision::Spec Engine::image_spec(int64_t max_pixels, int64_t min_pixels) const {
     spec.vision_end_id = vision_end;
     return spec;
   }
+  if (muse_vision()) {  // max_image_tokens, fewer when the pixel budget allows fewer (vision::Spec::set_muse)
+    spec.set_muse(max_pixels > 0 ? max_pixels : opt_.image_max_pixels, muse_max_tokens_);
+    spec.image_token_id = image_token;
+    spec.vision_start_id = vision_start;
+    spec.vision_end_id = vision_end;
+    return spec;
+  }
   spec.patch = I.vision_patch;
   spec.merge = I.vision_merge;
   spec.temporal = I.vision_temporal;
@@ -1108,7 +1135,7 @@ std::vector<int32_t> Engine::expand_images(const std::vector<int32_t>& ids, cons
 
 std::vector<int32_t> Engine::mrope_positions(const std::vector<int32_t>& ids, const std::vector<PreparedImage>& images,
                                              int* next_pos) const {
-  if (gemma_vision()) {
+  if (gemma_vision() || muse_vision()) {  // plain positions
     if (next_pos) *next_pos = int(ids.size());
     return {};
   }

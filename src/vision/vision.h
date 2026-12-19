@@ -21,6 +21,7 @@
 // cores.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <stdexcept>
@@ -56,8 +57,17 @@ inline int gemma_soft_tokens(int64_t max_pixels, int patch = 16, int pool = 3) {
 // normalization) and cut into patch rows in raster order with columns
 // (y, x, channel). `merge` holds the tower's pooling kernel (3), so
 // image_tokens() counts soft tokens; `temporal` is 1.
+//
+// Muse Glimmer (kind kMuse, transformers' MuseGlimmerImageProcessor): the image
+// is resized to the patch grid (multiples of merge * patch pixels) closest to
+// its aspect ratio with at most max_tokens merged tokens (muse_resize; small
+// images are enlarged), with Pillow's LANCZOS filter (resample 1; transformers'
+// torchvision backend runs torchvision's LANCZOS on uint8 images), normalized
+// like Qwen's and cut into patch rows in raster order with columns
+// (temporal, channel, y, x), the frame repeated `temporal` times; the
+// placeholder becomes vision_start, the tokens, vision_end.
 struct Spec {
-  static constexpr int kQwenVL = 0, kGemma4 = 1;
+  static constexpr int kQwenVL = 0, kGemma4 = 1, kMuse = 2;
   int kind = kQwenVL;
   int patch = 16;     // vision_config.patch_size
   int temporal = 2;   // vision_config.temporal_patch_size
@@ -67,6 +77,7 @@ struct Spec {
   int64_t min_pixels = 65536;
   int64_t max_pixels = 131072;
   int soft_tokens = 280;              // Gemma 4: max_soft_tokens
+  int max_tokens = 4096;              // Muse Glimmer: merged tokens per image (max_image_tokens within the budget)
   int32_t image_token_id = 248056;
   int32_t vision_start_id = 248053;   // Gemma 4: <|image> (boi)
   int32_t vision_end_id = 248054;     // Gemma 4: <image|> (eoi)
@@ -84,6 +95,19 @@ struct Spec {
     min_pixels = max_px < 65536 ? max_px : 65536;
     soft_tokens = gemma_soft_tokens(max_px, patch, merge);
   }
+  // The Muse Glimmer geometry (patch 14, merge 2, two temporal copies, mean and std 0.5): at most
+  // `cap` merged tokens (max_image_tokens), fewer when the pixel budget allows fewer.
+  void set_muse(int64_t max_px, int cap = 4096) {
+    kind = kMuse;
+    patch = 14;
+    merge = 2;
+    temporal = 2;
+    for (int c = 0; c < 3; ++c) mean[c] = 0.5f, std[c] = 0.5f;
+    max_pixels = max_px;
+    min_pixels = 0;
+    const int64_t f2 = int64_t(factor()) * factor();
+    max_tokens = int(std::max<int64_t>(1, std::min<int64_t>(cap, max_px / f2)));
+  }
   // The Gemma 4 geometry (patch 16, pooling 3, rescale only) for this budget.
   void set_gemma4(int64_t max_px, int patch_size = 16, int pool = 3) {
     kind = kGemma4;
@@ -99,6 +123,13 @@ struct Spec {
 // resized image under spec (kind kGemma4). Throws std::invalid_argument
 // where the reference raises.
 std::pair<int, int> gemma_resize(int height, int width, const Spec& spec);
+
+// Muse Glimmer's smart_resize: (height, width) of the resized image under spec
+// (kind kMuse), multiples of merge * patch. Among the grids floor / ceil of the
+// ideal one (shrunk to max_tokens at the same aspect ratio) the first closest
+// in aspect ratio, in the order the reference's list(set(...)) gives them
+// (CPython's set of 2-tuples: its tuple hash and 8-slot probing).
+std::pair<int, int> muse_resize(int height, int width, const Spec& spec);
 
 // Spec from a Hugging Face checkpoint's parsed config.json and (optional)
 // preprocessor_config.json / processor_config.json, like VisionSpec.from_model.
@@ -184,6 +215,8 @@ std::pair<int, int> smart_resize(int height, int width, int factor, int64_t min_
 RGBImage resize_bicubic(const RGBImage& in, int width, int height);
 // Image.resize((w, h), Image.BILINEAR), byte for byte (LFM2-VL processors of resample 2).
 RGBImage resize_bilinear(const RGBImage& in, int width, int height);
+// Image.resize((w, h), Image.LANCZOS): the same passes with Pillow's lanczos filter (Muse Glimmer).
+RGBImage resize_lanczos(const RGBImage& in, int width, int height);
 
 // ---- processor --------------------------------------------------------------
 

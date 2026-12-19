@@ -1188,8 +1188,15 @@ int cmd_quantize(int argc, char** argv) {
   if (!a.has("fmt") && !known_preset(pname)) fail("unknown preset " + pname);
   if (a.has("fmt")) parse_rules(a.get("fmt"));  // a mistyped rule before a repo id's download
   model = source_dir(model, "--model");
-  const std::string rules_spec =
+  std::string rules_spec =
       a.has("fmt") ? a.get("fmt") : model_preset(pname, model, is_dense_preset(pname) ? text_layers(model) : 0);
+  {  // Muse Glimmer: the perception encoder, adapter and projection stay BF16 (the loader reads them dense)
+    const json::Value mc = json::parse(native::read_file(model + "/config.json"));
+    const json::Value* mtc = mc.get("text_config");
+    if (family::muse_type(mc.get_string("model_type", "")) ||
+        (mtc && mtc->is_object() && family::muse_type(mtc->get_string("model_type", ""))))
+      rules_spec = "vision_*=bf16;" + rules_spec;
+  }
   const std::vector<Rule> rules = parse_rules(rules_spec);
   set_enc_opts(parse_enc_opts(a.get("enc-opts", "")));
   for (const Rule& r : rules)

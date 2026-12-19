@@ -539,6 +539,7 @@ Geometry minicpm5_geometry(const json::Value& tc) {
 Geometry muse_geometry(const json::Value& root, const json::Value& tc) {
   Geometry g;
   g.gemma = true;
+  g.muse = true;
   g.D = int(tc.get_int("hidden_size", 0));
   g.I = int(tc.get_int("intermediate_size", 0));
   g.L = int(tc.get_int("num_hidden_layers", 0));
@@ -1033,8 +1034,6 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
       int64_t bytes = t.bytes;
       if (hf_layout) {
         if (starts_with(t.name, "model.visual.") || starts_with(t.name, "mtp.") || contains(t.name, ".quant_state.") ||
-            starts_with(t.name, "model.vision_tower.") || starts_with(t.name, "model.vision_adapter.") ||
-            starts_with(t.name, "model.vision_projection.") ||  // (Muse Glimmer's vision: not loaded yet)
             ends_with(t.name, ".absmax") || ends_with(t.name, ".quant_map"))
           continue;  // not loaded (vision, MTP head), or folded into the NF4 matrices
         if (t.dtype == "U8" && ends_with(t.name, ".weight")) bytes = t.bytes * 2 + t.bytes / 4;  // NF4: 2 weights a byte
@@ -1066,8 +1065,10 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
       if (t.name == "vision_tower.patch_embed.proj.weight" || t.name == "backbone.visual.patch_embed.proj.weight" ||
           t.name == "vision_tower.patch_embedder.input_proj.weight" || t.name == "vision_embedder.patch_dense.weight" ||
           (f.geo.lfm2 && (t.name == "vision_tower.embeddings.patch_embedding.weight" ||
-                          t.name == "model.vision_tower.vision_model.embeddings.patch_embedding.weight")))
-        vision_tower = true;  // Qwen3-VL, Gemma 4, Gemma 4 unified; LFM2-VL (MLX and Hugging Face names)
+                          t.name == "model.vision_tower.vision_model.embeddings.patch_embedding.weight")) ||
+          (f.geo.muse && (t.name == "model.vision_tower.patch_embedder.patch_embedding.weight" ||
+                          t.name == "vision_tower.patch_embedder.patch_embedding.weight")))
+        vision_tower = true;  // Qwen3-VL, Gemma 4, Gemma 4 unified; LFM2-VL, Muse Glimmer (MLX and Hugging Face names)
       if (f.geo.ds4) {  // DeepSeek-V4.1: experts and Engram tables stay on the SSD; no draft head or vision yet
         if (contains(t.name, ".ffn.experts.") || contains(t.name, ".engram.embed.")) f.streamed += t.bytes;
         else if (!starts_with(t.name, "mtp.") && !starts_with(t.name, "vision.") && !starts_with(t.name, "aligner."))
@@ -1097,7 +1098,10 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
       if (starts_with(t.name, "vision_tower.") || starts_with(t.name, "backbone.visual.") ||
           starts_with(t.name, "embed_vision.") || starts_with(t.name, "vision_embedder.") ||
           (f.geo.lfm2 && (starts_with(t.name, "multi_modal_projector.") || starts_with(t.name, "model.vision_tower.") ||
-                          starts_with(t.name, "model.multi_modal_projector."))))
+                          starts_with(t.name, "model.multi_modal_projector."))) ||
+          (f.geo.muse && (starts_with(t.name, "model.vision_tower.") || starts_with(t.name, "model.vision_adapter.") ||
+                          starts_with(t.name, "model.vision_projection.") || starts_with(t.name, "vision_adapter.") ||
+                          starts_with(t.name, "vision_projection."))))
         f.vision += bytes;
       f.weights += bytes;
     }

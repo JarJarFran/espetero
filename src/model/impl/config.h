@@ -304,10 +304,20 @@ struct VisionConfig {
   // projector linear_proj (4 D -> proj, GELU (erf), proj -> out) in the merger's place; the position
   // table's taps and weights as the reference computes them (torch.linspace, w00 = 1 - dh - w01).
   bool ling = false;
+  // Muse Glimmer 1.5 (muse_glimmer; vision_from_muse, muse_glimmer_load.h): the Qwen3-VL tower above with
+  // patch rows (temporal, channel, y, x), the position table sampled bilinearly at each patch (grid_sample,
+  // align_corners=False, zero outside the table; muse_ij false: the 1.0 checkpoints' swapped grid), ln_pre
+  // on the embedded rows, q / k / v biases, erf GELU, attention inside window x window patch windows in the
+  // blocks whose `full` entry is 0, ln_post (the merger norm) on every patch, the 2 x 2 pixel shuffle, then
+  // the adapter's fc1 (4 D -> proj) + GELU, fc2 (proj -> proj) + GELU and vision_projection (proj -> out).
+  // The decoder's embedding norm is the output's perception_emb_norm (forest.h).
+  bool muse = false, muse_ij = true;
+  int window = 0;
+  std::vector<uint8_t> full;
   int patch_dim() const { return in_ch * tps * patch * patch; }
   int unified_dim() const { return in_ch * patch * patch * merge * merge; }
   int Ip() const { return (I + 63) / 64 * 64; }
-  int merger_hidden() const { return siglip || ling ? proj : 4 * D; }
+  int merger_hidden() const { return siglip || ling || muse ? proj : 4 * D; }
 
   void validate(int text_hidden) {
     if (unified) {
@@ -317,7 +327,7 @@ struct VisionConfig {
       return;
     }
     hd = heads ? D / heads : 0;
-    if (hd != 64 && hd != 72 && hd != 80) fail("unsupported vision head size " + std::to_string(hd));
+    if (hd != 64 && hd != 72 && hd != 80 && hd != 96) fail("unsupported vision head size " + std::to_string(hd));
     if (gemma) {
       if (merge < 1 || tps != 1 || D % 64 || I % 8 || out != text_hidden || n_pos < 1 || hd % 4 || depth < 1)
         fail("unsupported Gemma 4 vision geometry");
@@ -329,6 +339,8 @@ struct VisionConfig {
     if (merge != 2 || side * side != n_pos || D % 64 || out != text_hidden || tps != (siglip ? 1 : 2) ||
         (siglip && (proj % 64 || (!minicpm && patch_dim() % 64))) || (ling && (siglip || proj % 64 || proj < 64)))
       fail("unsupported vision geometry");
+    if (muse && (proj % 64 || proj < 64 || window < 2 || window % 2 || int(full.size()) != depth || in_ch != 3))
+      fail("unsupported Muse Glimmer vision geometry");
     for (size_t j = 0; j < deepstack.size(); ++j)
       if (deepstack[j] < 0 || deepstack[j] >= depth || (j > 0 && deepstack[j] <= deepstack[j - 1]))
         fail("unsupported vision geometry (deepstack_visual_indexes)");
@@ -881,6 +893,49 @@ inline VisionConfig vision_from_ling(const json::Value& root) {
   v.n_pos = int(vc.get_int("num_position_embeddings", 0));
   v.out = int(tcp->get_int("hidden_size", 0));
   v.proj = v.out;  // linear_proj.0: [text hidden][4 D] (checked against the tensor at load)
+  v.present = v.depth > 0;
+  return v;
+}
+
+// Muse Glimmer 1.5's perception encoder (transformers' MuseGlimmerVisionModel, MuseGlimmerVisionAdapter
+// and vision_projection; VisionConfig::muse): config.json's vision_config, out_hidden_size and projector_*.
+// Video (patch_temporal frames per group, video_compression_ratio pooling) is not read: images only.
+inline VisionConfig vision_from_muse(const json::Value& root) {
+  VisionConfig v;
+  const json::Value* vcp = root.get("vision_config");
+  const json::Value* tcp = root.get("text_config");
+  if (!vcp || !vcp->is_object() || !tcp || !tcp->is_object()) return v;
+  const json::Value& vc = *vcp;
+  if (vc.get_string("hidden_act", "gelu") != "gelu" || root.get_string("projector_hidden_act", "gelu") != "gelu")
+    fail("Muse Glimmer: unsupported vision activation (gelu expected)");
+  v.muse = true;
+  v.depth = int(vc.get_int("num_hidden_layers", 0));
+  v.D = int(vc.get_int("hidden_size", 0));
+  v.I = int(vc.get_int("intermediate_size", 0));
+  v.heads = int(vc.get_int("num_attention_heads", 0));
+  v.patch = int(vc.get_int("patch_size", 14));
+  v.tps = int(vc.get_int("patch_temporal", 2));
+  v.merge = int(vc.get_int("merge_size", 2));
+  v.eps = float(vc.get_double("layer_norm_eps", 1e-5));
+  const int ph = int(vc.get_int("pos_emb_height", 32)), pw = int(vc.get_int("pos_emb_width", 32));
+  if (ph != pw) fail("Muse Glimmer: non-square vision position tables are not supported");
+  v.n_pos = ph * pw;
+  v.window = ph;  // window_size = pos_emb_height * patch_size pixels
+  v.muse_ij = vc.get_bool("use_ij_pos_encoding", false);
+  v.rope_theta = 10000.0;
+  if (const json::Value* rp = vc.get("rope_parameters"); rp && rp->is_object()) v.rope_theta = rp->get_double("rope_theta", 10000.0);
+  v.proj = int(root.get_int("projector_hidden_size", 0));
+  v.out = int(tcp->get_int("hidden_size", 0));
+  if (root.get_int("out_hidden_size", 0) != int64_t(v.D) * v.merge * v.merge)
+    fail("Muse Glimmer: out_hidden_size differs from the pixel shuffle's width (merge_size^2 x hidden_size)");
+  if (v.merge != 2) fail("Muse Glimmer: only merge_size 2 is supported");
+  const json::Value* lt = vc.get("layer_types");
+  if (!lt || !lt->is_array()) fail("Muse Glimmer: vision_config.layer_types missing");
+  for (const json::Value& t : lt->as_array()) {
+    const std::string k = t.as_string();
+    if (k != "full_attention" && k != "window_attention") fail("Muse Glimmer: unknown vision layer type " + k);
+    v.full.push_back(k == "full_attention" ? 1 : 0);
+  }
   v.present = v.depth > 0;
   return v;
 }

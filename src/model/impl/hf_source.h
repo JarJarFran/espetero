@@ -72,6 +72,7 @@ class HFSource : public WeightSource {
     spark_ = cfg.get_string("model_type", "") == "spark2_5";
     ident_ = spark_ || cfg.get_string("model_type", "") == "minicpm5_moe";  // HF's names are the engine's
     qwen4_ = family::qwen4_type(cfg.get_string("model_type", "")) || family::qwen4_type(t.get_string("model_type", ""));
+    muse_ = family::muse_type(cfg.get_string("model_type", "")) || family::muse_type(t.get_string("model_type", ""));
     static const std::regex mtp_fused(R"(^mtp\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$)");
     static const std::regex fused(R"(^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$)");
     static const std::regex single(R"(^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$)");
@@ -437,12 +438,16 @@ class HFSource : public WeightSource {
     if (n.rfind("model.language_model.", 0) == 0) return "language_model.model." + n.substr(21);
     if (n == "lm_head.weight") return "language_model.lm_head.weight";
     if (n.rfind("language_model.", 0) == 0) return n;
+    // Muse Glimmer: the perception encoder, adapter and projection as vision_* (espetero quantize keeps them BF16)
+    if (muse_)
+      for (const char* p : {"model.vision_tower.", "model.vision_adapter.", "model.vision_projection."})
+        if (n.rfind(p, 0) == 0) return n.substr(6);
     return "";
   }
 
   SafetensorsSource raw_;
   std::unique_ptr<LoraAdapter> lora_;
-  bool tied_ = false, has_mtp_ = false, unsanitized_conv_ = false, spark_ = false, ident_ = false, qwen4_ = false;
+  bool tied_ = false, has_mtp_ = false, unsanitized_conv_ = false, spark_ = false, ident_ = false, qwen4_ = false, muse_ = false;
   std::map<std::string, Ref> map_;
   std::map<std::string, std::vector<std::string>> stacks_;
   mutable std::mutex mu_;

@@ -990,7 +990,15 @@ double hessian_min_eig_if_indefinite(const float* upper, int C, double scale, do
   std::vector<double> A(static_cast<size_t>(C) * size_t(C));
   for (int i = 0; i < C; ++i)
     for (int j = i; j < C; ++j) A[size_t(i) * C + j] = A[size_t(j) * C + i] = double(upper[size_t(i) * C + j]) * scale;
+  // Cholesky of A + r I with r = 1e-9 * trace / C (at most 1e-9 lambda_max): it succeeds for a PSD matrix
+  // with exactly zero channels (a few of Muse Glimmer's MLP and attention inputs: a failed Cholesky sent
+  // each one to the full eigensolver, slow at 6656 wide) and whenever lambda_min > -r, where the
+  // capture's warning (lambda_min < -1e-9 |lambda_max|) cannot fire; the eigenvalues are computed otherwise.
   std::vector<double> A2 = A;
+  double tr = 0;
+  for (int i = 0; i < C; ++i) tr += A[size_t(i) * C + i];
+  const double r = 1e-9 * std::max(tr, 0.0) / double(std::max(C, 1));
+  for (int i = 0; i < C; ++i) A2[size_t(i) * C + i] += r;
   __LAPACK_int n = C, info = 0;
   dpotrf_("L", &n, A2.data(), &n, &info);
   if (info == 0) return NAN;

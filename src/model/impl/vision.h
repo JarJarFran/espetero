@@ -60,6 +60,7 @@ inline void ensure_vscratch(Model& m, int rows) {
   v.pw = m.buffer(size_t(R) * 16);
   v.hw = m.buffer(size_t(R) * 8);
   v.seg = m.buffer(size_t(R) * 8);
+  if (c.muse) v.seg2 = m.buffer(size_t(R) * 8);
   v.dst_rows = m.buffer(size_t(R / 4) * 4);
   if (!c.deepstack.empty()) v.ds = m.buffer(c.deepstack.size() * size_t(R / 4) * size_t(c.out) * 4);
   v.rows = R;
@@ -208,6 +209,95 @@ struct ImageJob {
   int tok0 = 0, n_tok = 0;
 };
 
+// Muse Glimmer (c.muse): the processor's patch rows are row-major; each image's
+// patches take the window order here: windows of c.window x c.window patches,
+// row-major from the top left (the last row and column of windows cut by the
+// grid), inside a window its 2 x 2 merge blocks row-major and each block's
+// patches (0, 0), (0, 1), (1, 0), (1, 1). A window is then one run of rows
+// (its attention segment, v.seg2), and every 4 consecutive rows one merged
+// token, written to its block's place in the image's raster order of blocks
+// (the pixel shuffle's order). Per row: the position table's 4 bilinear taps
+// (transformers' grid_sample with align_corners=False, zero outside the table,
+// fp32 weights: vLLM's _get_pos_emb_layout), the 2D rotary coordinates (column
+// + 1, row + 1: the first quarter of the head turns with the column) and the
+// patch's pixels. use_ij_pos_encoding false (the 1.0 checkpoints): the table is
+// sampled on a gw x gh grid laid over the raster order.
+inline void prepare_images_muse(Model& m, const std::vector<ImageJob>& jobs) {
+  const VisionConfig& c = m.vis.c;
+  VScratch& v = m.vs;
+  const int kp = m.vis.patch.kp, pd = c.patch_dim(), side = c.side, W = c.window;
+  int32_t* pidx = static_cast<int32_t*>([v.pidx contents]);
+  float* pw = static_cast<float*>([v.pw contents]);
+  int32_t* hw = static_cast<int32_t*>([v.hw contents]);
+  int32_t* seg = static_cast<int32_t*>([v.seg contents]);
+  int32_t* seg2 = static_cast<int32_t*>([v.seg2 contents]);
+  int32_t* dst = static_cast<int32_t*>([v.dst_rows contents]);
+  __fp16* pix = static_cast<__fp16*>([v.pix contents]);
+  for (const ImageJob& J : jobs) {
+    const int gh = J.im->grid_h, gw = J.im->grid_w;
+    if (J.im->grid_t != 1) fail("Muse Glimmer: video frames are not supported (images only)");
+    const int lh = c.muse_ij ? gh : gw, lw = c.muse_ij ? gw : gh;
+    auto axis = [&](int n, std::vector<int>& lo, std::vector<float>& fr) {
+      const float sc = float(double(side) / double(n));
+      lo.resize(size_t(n));
+      fr.resize(size_t(n));
+      for (int k = 0; k < n; ++k) {
+        const float g = (float(k) + 0.5f) * sc - 0.5f;
+        const float f = std::floor(g);
+        lo[size_t(k)] = int(f);
+        fr[size_t(k)] = g - f;
+      }
+    };
+    std::vector<int> hlo, wlo;
+    std::vector<float> hfr, wfr;
+    axis(lh, hlo, hfr);
+    axis(lw, wlo, wfr);
+    auto inside = [&](int y, int x) { return y >= 0 && y < side && x >= 0 && x < side; };
+    auto at = [&](int y, int x) { return std::clamp(y, 0, side - 1) * side + std::clamp(x, 0, side - 1); };
+    std::vector<int> order(size_t(J.n_patch));  // each row's patch in the raster order
+    int r = J.patch0;
+    for (int wy = 0; wy < gh; wy += W)
+      for (int wx = 0; wx < gw; wx += W) {
+        const int h1 = std::min(wy + W, gh), w1 = std::min(wx + W, gw);
+        const int r0 = r, r1 = r + (h1 - wy) * (w1 - wx);
+        for (int bh = wy; bh < h1; bh += 2)
+          for (int bw = wx; bw < w1; bw += 2) {
+            dst[r / 4] = J.dst_row0 + (bh / 2) * (gw / 2) + bw / 2;
+            for (int mh = 0; mh < 2; ++mh)
+              for (int mw = 0; mw < 2; ++mw, ++r) {
+                const int i = bh + mh, j = bw + mw, sq = i * gw + j;
+                const int a = c.muse_ij ? i : sq / gh, b = c.muse_ij ? j : sq % gh;
+                const int y0 = hlo[size_t(a)], x0 = wlo[size_t(b)];
+                const float dh = hfr[size_t(a)], dw = wfr[size_t(b)];
+                pidx[r * 4 + 0] = at(y0, x0);
+                pidx[r * 4 + 1] = at(y0, x0 + 1);
+                pidx[r * 4 + 2] = at(y0 + 1, x0);
+                pidx[r * 4 + 3] = at(y0 + 1, x0 + 1);
+                pw[r * 4 + 0] = inside(y0, x0) ? (1.0f - dh) * (1.0f - dw) : 0.0f;
+                pw[r * 4 + 1] = inside(y0, x0 + 1) ? (1.0f - dh) * dw : 0.0f;
+                pw[r * 4 + 2] = inside(y0 + 1, x0) ? dh * (1.0f - dw) : 0.0f;
+                pw[r * 4 + 3] = inside(y0 + 1, x0 + 1) ? dh * dw : 0.0f;
+                hw[r * 2 + 0] = j + 1;
+                hw[r * 2 + 1] = i + 1;
+                seg[r * 2 + 0] = J.patch0;
+                seg[r * 2 + 1] = J.patch0 + J.n_patch;
+                seg2[r * 2 + 0] = r0;
+                seg2[r * 2 + 1] = r1;
+                order[size_t(r - J.patch0)] = sq;
+              }
+          }
+      }
+    const float* src = J.im->pixels;
+    const int p0 = J.patch0;
+    parallel_for(size_t(J.n_patch), [&](size_t q) {
+      __fp16* d = pix + size_t(p0 + int(q)) * size_t(kp);
+      const float* sp = src + size_t(order[q]) * size_t(pd);
+      for (int e = 0; e < pd; ++e) d[e] = __fp16(sp[e]);
+      for (int e = pd; e < kp; ++e) d[e] = __fp16(0.0f);
+    });
+  }
+}
+
 // Per-patch metadata in the processor's merge-window order: bilinear taps of
 // the learned position table (weights rounded to bf16 like the reference),
 // 2D rotary coordinates and the image segment; pixels -> fp16.
@@ -239,6 +329,10 @@ inline void prepare_images(Model& m, const std::vector<ImageJob>& jobs) {
   int32_t* seg = static_cast<int32_t*>([v.seg contents]);
   int32_t* dst = static_cast<int32_t*>([v.dst_rows contents]);
   __fp16* pix = static_cast<__fp16*>([v.pix contents]);
+  if (c.muse) {
+    prepare_images_muse(m, jobs);
+    return;
+  }
   if (c.siglip) {
     float* X = static_cast<float*>([v.x contents]);
     const int D = c.D;
@@ -348,6 +442,17 @@ inline void encode_vision(Model& m, Enc& E, int P, id<MTLBuffer> h) {
     E.wr(v.x);
     E.threads(MTLSizeMake(size_t(D / 4), size_t(P), 1), MTLSizeMake(64, 1, 1));
   }
+  if (c.muse) {  // Muse Glimmer: ln_pre on the embedded rows (fp32, in place)
+    E.pipe("mg_vit_ln_pre");
+    E.set(0, v.x);
+    E.set(1, m.vis.lpw);
+    E.set(2, m.vis.lpb);
+    E.bytes(3, D);
+    E.bytes(4, c.eps);
+    E.rd(v.x);
+    E.wr(v.x);
+    E.groups(MTLSizeMake(size_t(P), 1, 1), MTLSizeMake(256, 1, 1));
+  }
   struct {
     int N, H, HD;
     float scale;
@@ -408,21 +513,26 @@ inline void encode_vision(Model& m, Enc& E, int P, id<MTLBuffer> h) {
     E.wr(v.k);
     E.wr(v.v);
     E.threads(MTLSizeMake(size_t(c.hd / 2), size_t(c.heads), size_t(P)), MTLSizeMake(size_t(c.hd / 2), 1, 1));
-    E.pipe(attn);
+    // Muse Glimmer's window blocks: each row attends inside its window (v.seg2); the 128-row
+    // variants need one segment per threadgroup, so those blocks run vit_attention2.
+    const bool win = c.muse && !c.full[size_t(bi - 1)];
+    const bool win2 = win && (av == 5 || av == 6);
+    const int arows = win2 ? 64 : attn_rows;
+    E.pipe(win2 ? "vit_attention2_" + std::to_string(c.hd) : attn);
     E.set(0, v.q);
     E.set(1, v.k);
     E.set(2, v.v);
-    E.set(3, v.seg);
+    E.set(3, win ? v.seg2 : v.seg);
     E.set(4, v.o);
     E.bytes(5, at);
     E.rd(v.q);
     E.rd(v.k);
     E.rd(v.v);
     E.wr(v.o);
-    E.groups(MTLSizeMake(size_t(c.heads), size_t(P + attn_rows - 1) / size_t(attn_rows), 1), MTLSizeMake(attn2 ? 256 : 128, 1, 1));
+    E.groups(MTLSizeMake(size_t(c.heads), size_t(P + arows - 1) / size_t(arows), 1), MTLSizeMake(attn2 ? 256 : 128, 1, 1));
     gemm_h(E, B.proj, v.o, 0, D, v.x, 0, D, P, 1);
     layernorm(E, v.x, B.n2w, B.n2b, v.xn, P, D, c.eps);
-    gemm_h(E, B.fc1, v.xn, 0, D, v.act, 0, c.Ip(), P, 2);
+    gemm_h(E, B.fc1, v.xn, 0, D, v.act, 0, c.Ip(), P, c.muse ? 3 : 2);  // Muse Glimmer: erf GELU
     gemm_h(E, B.fc2, v.act, 0, c.Ip(), v.x, 0, D, P, 1);
     // DeepStack merger: LayerNorm over each merged row (4 consecutive patch rows), fc1 + GELU, fc2.
     for (size_t j = 0; j < c.deepstack.size(); ++j) {
@@ -453,7 +563,12 @@ inline void encode_vision(Model& m, Enc& E, int P, id<MTLBuffer> h) {
   if (dumping) dump("norm.f16", v.xn, size_t(P) * size_t(D) * 2);
   gemm_h(E, m.vis.m1, merged, 0, Dm, v.mact, 0, Dh, P / 4, 3);
   if (dumping) dump("mid.f16", v.mact, size_t(P / 4) * size_t(Dh) * 2);
-  gemm_h(E, m.vis.m2, v.mact, 0, Dh, v.out, 0, c.out, P / 4, 0);
+  if (c.muse) {  // Muse Glimmer: the adapter's fc2 + GELU, then vision_projection
+    gemm_h(E, m.vis.m2, v.mact, 0, Dh, v.o, 0, Dh, P / 4, 3);
+    gemm_h(E, m.vis.m3, v.o, 0, Dh, v.out, 0, c.out, P / 4, 0);
+  } else {
+    gemm_h(E, m.vis.m2, v.mact, 0, Dh, v.out, 0, c.out, P / 4, 0);
+  }
   if (dumping) dump("out.f32", v.out, size_t(P / 4) * size_t(c.out) * 4);
   E.pipe("scatter_rows_f32");
   E.set(0, v.out);

@@ -8,7 +8,8 @@
 
 // Pillow-exact bicubic resampling (port of Pillow 12 src/libImaging/Resample.c
 // for 8-bit RGB with Image.BICUBIC and the default box), and Image.BILINEAR
-// (the same passes with Pillow's triangle filter of support 1).
+// and Image.LANCZOS (the same passes with Pillow's triangle filter of support
+// 1, its windowed sinc of support 3).
 //
 // What has to match for byte-identical output:
 //   * Coefficients: precompute_coeffs in double precision with Pillow's
@@ -70,6 +71,20 @@ double bilinear_filter(double x) {
   return 0.0;
 }
 
+// Pillow's lanczos_filter: sinc(x) sinc(x / 3) on [-3, 3).
+double sinc_filter(double x) {
+  if (x == 0.0) return 1.0;
+  x = x * M_PI;
+  return std::sin(x) / x;
+}
+double lanczos_filter(double x) {
+  if (-3.0 <= x && x < 3.0) return sinc_filter(x) * sinc_filter(x / 3.0);
+  return 0.0;
+}
+
+// Filters: 0 bicubic (support 2), 1 bilinear (1), 2 lanczos (3).
+constexpr int kBicubic = 0, kBilinear = 1, kLanczos = 2;
+
 // Fixed-point filter taps for one axis. Output i reads count[i] source
 // samples starting at start[i]; coefficients are padded with zeros to
 // `stride` (a multiple of 4) so NEON loops can run over whole vectors.
@@ -80,8 +95,8 @@ struct Kernel {
 };
 
 // precompute_coeffs + normalize_coeffs_8bpc for box [0, in_size].
-Kernel make_kernel(int in_size, int out_size, bool bilinear) {
-  const double kSupport = bilinear ? 1.0 : 2.0;
+Kernel make_kernel(int in_size, int out_size, int filter) {
+  const double kSupport = filter == kBilinear ? 1.0 : filter == kLanczos ? 3.0 : 2.0;
   const float in0 = 0.0f, in1 = float(in_size);
   const double scale = double(in1 - in0) / out_size;
   const double filterscale = scale < 1.0 ? 1.0 : scale;
@@ -105,7 +120,7 @@ Kernel make_kernel(int in_size, int out_size, bool bilinear) {
     double ww = 0.0;
     for (int x = 0; x < xmax; x++) {
       const double t = (double(x + xmin) - center + 0.5) * ss;
-      const double v = bilinear ? bilinear_filter(t) : bicubic_filter(t);
+      const double v = filter == kBilinear ? bilinear_filter(t) : filter == kLanczos ? lanczos_filter(t) : bicubic_filter(t);
       w[x] = v;
       ww += v;
     }
@@ -343,12 +358,12 @@ void vertical_pass(const uint8_t* src, int width, uint8_t* dst, const Kernel& ky
 #endif
 
 // ImagingResample with box = (0, 0, in.width, in.height).
-RGBImage resample(const RGBImage& in, int out_w, int out_h, bool bilinear) {
+RGBImage resample(const RGBImage& in, int out_w, int out_h, int filter) {
   const bool need_h = out_w != in.width;
   const bool need_v = out_h != in.height;
   if (!need_h && !need_v) return in;
 
-  const Kernel ky = make_kernel(in.height, out_h, bilinear);
+  const Kernel ky = make_kernel(in.height, out_h, filter);
   // Source rows the vertical pass reads; only those get the horizontal pass.
   const int ybox_first = ky.start[0];
   const int ybox_last = ky.start[out_h - 1] + ky.count[out_h - 1];
@@ -357,7 +372,7 @@ RGBImage resample(const RGBImage& in, int out_w, int out_h, bool bilinear) {
   const RGBImage* vsrc = &in;
   int ybase = 0;
   if (need_h) {
-    const Kernel kx = make_kernel(in.width, out_w, bilinear);
+    const Kernel kx = make_kernel(in.width, out_w, filter);
     tmp.width = out_w;
     tmp.height = ybox_last - ybox_first;
     tmp.rgb.resize(size_t(tmp.width) * tmp.height * 3);
@@ -378,7 +393,7 @@ RGBImage resample(const RGBImage& in, int out_w, int out_h, bool bilinear) {
   return out;
 }
 
-RGBImage resize_with(const RGBImage& in, int width, int height, bool bilinear) {
+RGBImage resize_with(const RGBImage& in, int width, int height, int filter) {
   if (width < 1 || height < 1) throw std::invalid_argument("resize: height and width must be > 0");
   if (in.width < 1 || in.height < 1 || in.rgb.size() != size_t(in.width) * in.height * 3)
     throw std::invalid_argument("resize: malformed input image");
@@ -387,16 +402,18 @@ RGBImage resize_with(const RGBImage& in, int width, int height, bool bilinear) {
   // resized in two calls, vertical first; the second call is a plain copy
   // (crop fast path) when the width does not change.
   if (int64_t(in.height) > int64_t(in.width) * 100 && height < in.height) {
-    RGBImage mid = resample(in, in.width, height, bilinear);
-    return width == in.width ? mid : resample(mid, width, height, bilinear);
+    RGBImage mid = resample(in, in.width, height, filter);
+    return width == in.width ? mid : resample(mid, width, height, filter);
   }
-  return resample(in, width, height, bilinear);
+  return resample(in, width, height, filter);
 }
 
 }  // namespace
 
-RGBImage resize_bicubic(const RGBImage& in, int width, int height) { return resize_with(in, width, height, false); }
+RGBImage resize_bicubic(const RGBImage& in, int width, int height) { return resize_with(in, width, height, kBicubic); }
 
-RGBImage resize_bilinear(const RGBImage& in, int width, int height) { return resize_with(in, width, height, true); }
+RGBImage resize_bilinear(const RGBImage& in, int width, int height) { return resize_with(in, width, height, kBilinear); }
+
+RGBImage resize_lanczos(const RGBImage& in, int width, int height) { return resize_with(in, width, height, kLanczos); }
 
 }  // namespace espetero::vision

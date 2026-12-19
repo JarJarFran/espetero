@@ -213,10 +213,126 @@ static Prepared patchify_gemma(const RGBImage& img, const Spec& spec) {
   return out;
 }
 
+// ---- Muse Glimmer --------------------------------------------------------------------
+
+namespace {
+
+// CPython 3.8+'s hash of a tuple of two non-negative ints (tuplehash: xxHash's
+// primes and rotation; an int hashes to itself below 2^61 - 1).
+uint64_t py_pair_hash(int64_t a, int64_t b) {
+  constexpr uint64_t P1 = 11400714785074694791ULL, P2 = 14029467366897019727ULL, P5 = 2870177450012600261ULL;
+  uint64_t acc = P5;
+  for (const int64_t x : {a, b}) {
+    acc += uint64_t(x) * P2;
+    acc = (acc << 31) | (acc >> 33);
+    acc *= P1;
+  }
+  acc += uint64_t(2) ^ (P5 ^ 3527539ULL);
+  return acc == ~uint64_t(0) ? 1546275796ULL : acc;
+}
+
+// list(set(items)) for at most 4 distinct pairs: a fresh set's 8 slots, slot
+// hash & 7, collisions by CPython's perturbation (its linear probes need
+// i + 9 <= mask, never with 8 slots), no resize below 5 entries.
+std::vector<std::pair<int, int>> py_set_order(const std::vector<std::pair<int, int>>& items) {
+  std::array<int, 8> slot;
+  slot.fill(-1);
+  std::vector<std::pair<int, int>> seen;
+  for (const auto& it : items) {
+    if (std::find(seen.begin(), seen.end(), it) != seen.end()) continue;
+    const uint64_t h = py_pair_hash(it.first, it.second);
+    uint64_t perturb = h;
+    size_t i = size_t(h & 7);
+    while (slot[i] >= 0) {
+      perturb >>= 5;
+      i = size_t((i * 5 + 1 + perturb) & 7);
+    }
+    slot[i] = int(seen.size());
+    seen.push_back(it);
+  }
+  std::vector<std::pair<int, int>> out;
+  for (const int s : slot)
+    if (s >= 0) out.push_back(seen[size_t(s)]);
+  return out;
+}
+
+// MuseGlimmerImageProcessor's patchify after rescale_and_normalize (the torchvision
+// backend fuses them: (x - mean / rescale) / (std / rescale) in float32): rows in
+// raster order, columns (temporal, channel, y, x), the frame repeated per temporal slot.
+Prepared patchify_muse(const RGBImage& img, const Spec& spec) {
+  const int ps = spec.patch, tps = spec.temporal, f = spec.factor();
+  const int h = img.height, w = img.width;
+  if (ps <= 0 || tps <= 0 || h <= 0 || w <= 0 || h % f || w % f)
+    throw std::invalid_argument("preprocess: image size is not a multiple of patch * merge");
+  const int gh = h / ps, gw = w / ps;
+  const size_t dim = size_t(3) * tps * ps * ps;
+  float lut[3][256];
+  for (int c = 0; c < 3; c++) {
+    const float m = float(double(spec.mean[c]) * 255.0), s = float(double(spec.std[c]) * 255.0);
+    for (int v = 0; v < 256; v++) lut[c][v] = (float(v) - m) / s;
+  }
+  Prepared out;
+  out.grid_t = 1;
+  out.grid_h = gh;
+  out.grid_w = gw;
+  out.pixels.resize(size_t(gh) * gw * dim);
+  struct Ctx {
+    float* dst;
+    const uint8_t* src;
+    const float (*lut)[256];
+    int gw, w, ps, tps;
+    size_t dim;
+  } ctx{out.pixels.data(), img.rgb.data(), lut, gw, w, ps, tps, dim};
+  dispatch_apply_f(size_t(gh), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx, [](void* p, size_t i) {
+    const Ctx& k = *static_cast<const Ctx*>(p);
+    const size_t ps = size_t(k.ps);
+    for (int j = 0; j < k.gw; ++j) {
+      float* row = k.dst + (i * size_t(k.gw) + size_t(j)) * k.dim;
+      for (size_t c = 0; c < 3; ++c)
+        for (size_t y = 0; y < ps; ++y)
+          for (size_t x = 0; x < ps; ++x) {
+            const float v = k.lut[c][k.src[((i * ps + y) * size_t(k.w) + size_t(j) * ps + x) * 3 + c]];
+            for (size_t t = 0; t < size_t(k.tps); ++t) row[((t * 3 + c) * ps + y) * ps + x] = v;
+          }
+    }
+  });
+  out.digest = digest(out.pixels.data(), out.pixels.size(), out.grid());
+  return out;
+}
+
+}  // namespace
+
+std::pair<int, int> muse_resize(int height, int width, const Spec& spec) {
+  if (height <= 0 || width <= 0) throw std::invalid_argument("image: height and width must be positive");
+  const int f = spec.factor();
+  const double max_tokens = double(spec.max_tokens);
+  double ih = double(height) / f, iw = double(width) / f;
+  const double ratio = ih > 0 ? iw / ih : 1.0;
+  if (ih * iw > max_tokens) {
+    ih = std::pow(max_tokens / ratio, 0.5);  // Python's ** 0.5 (C pow)
+    iw = ih * ratio;
+  }
+  const int fh = int(std::floor(ih)), ch = int(std::ceil(ih)), fw = int(std::floor(iw)), cw = int(std::ceil(iw));
+  std::vector<std::pair<int, int>> cand;
+  for (const auto& g : py_set_order({{fh, fw}, {fh, cw}, {ch, fw}, {ch, cw}}))
+    if (g.first >= 1 && g.second >= 1 && double(g.first) * g.second <= max_tokens) cand.push_back(g);
+  if (cand.empty())
+    cand.push_back({std::max(1, int(std::nearbyint(ih))), std::max(1, int(std::nearbyint(iw)))});  // round(): half to even
+  const double want = double(height) / double(width);
+  std::pair<int, int> best = cand[0];
+  double bd = std::fabs(double(best.first) / double(best.second) - want);
+  for (size_t k = 1; k < cand.size(); ++k) {
+    const double d = std::fabs(double(cand[k].first) / double(cand[k].second) - want);
+    if (d < bd) bd = d, best = cand[k];
+  }
+  return {best.first * f, best.second * f};
+}
+
 // ---- normalise + patchify ---------------------------------------------------------
 
 Prepared patchify(const RGBImage& img, const Spec& spec) {
   if (spec.kind == Spec::kGemma4) return patchify_gemma(img, spec);
+  if (spec.kind == Spec::kMuse) return patchify_muse(img, spec);
   const int ps = spec.patch, tps = spec.temporal, ms = spec.merge;
   if (ps <= 0 || tps <= 0 || ms <= 0) throw std::invalid_argument("preprocess: bad spec");
   const int h = img.height, w = img.width;
@@ -293,6 +409,11 @@ Prepared patchify(const RGBImage& img, const Spec& spec) {
 }
 
 Prepared preprocess(const RGBImage& image, const Spec& spec) {
+  if (spec.kind == Spec::kMuse) {
+    const auto [h, w] = muse_resize(image.height, image.width, spec);
+    if (w == image.width && h == image.height) return patchify(image, spec);
+    return patchify(resize_lanczos(image, w, h), spec);
+  }
   const auto [h, w] = spec.kind == Spec::kGemma4
                           ? gemma_resize(image.height, image.width, spec)
                           : smart_resize(image.height, image.width, spec.factor(), spec.min_pixels, spec.max_pixels);
@@ -408,6 +529,10 @@ int image_tokens(std::array<int, 3> grid, int merge) {
 
 std::array<int, 3> grid_for(int height, int width, const Spec& spec) {
   if (spec.patch <= 0) throw std::invalid_argument("preprocess: bad spec");
+  if (spec.kind == Spec::kMuse) {
+    const auto [mh, mw] = muse_resize(height, width, spec);
+    return {1, mh / spec.patch, mw / spec.patch};
+  }
   const auto [h, w] = spec.kind == Spec::kGemma4
                           ? gemma_resize(height, width, spec)
                           : smart_resize(height, width, spec.factor(), spec.min_pixels, spec.max_pixels);
@@ -426,9 +551,10 @@ std::vector<int32_t> expand_image_tokens(const std::vector<int32_t>& ids,
       continue;
     }
     if (g >= grids.size()) throw std::invalid_argument("Image placeholders and images differ in number");
-    if (spec.kind == Spec::kGemma4) out.push_back(spec.vision_start_id);
+    const bool wrap = spec.kind == Spec::kGemma4 || spec.kind == Spec::kMuse;
+    if (wrap) out.push_back(spec.vision_start_id);
     out.insert(out.end(), size_t(std::max(0, image_tokens(grids[g], spec.merge))), t);
-    if (spec.kind == Spec::kGemma4) out.push_back(spec.vision_end_id);
+    if (wrap) out.push_back(spec.vision_end_id);
     g++;
   }
   if (g != grids.size()) throw std::invalid_argument("Image placeholders and images differ in number");

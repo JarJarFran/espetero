@@ -178,3 +178,57 @@ kernel void mg_softcap_rows(
     uint gid [[thread_position_in_grid]]) {
   if (gid < n4) X[gid] = cap * precise::tanh(X[gid] * (mult / cap));
 }
+
+// The vision tower's ln_pre: LayerNorm (weight and bias) of the embedded patch
+// rows, fp32 in place (the residual stream starts from it). One threadgroup
+// per row; each thread rewrites only the elements it read.
+kernel void mg_vit_ln_pre(
+    device float* X [[buffer(0)]],
+    device const float* Wt [[buffer(1)]],
+    device const float* Bs [[buffer(2)]],
+    constant int& D [[buffer(3)]],
+    constant float& eps [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint ntg [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float partial[32];
+  device float4* x = (device float4*)(X + ulong(row) * D);
+  const int D4 = D / 4;
+  const int nsg = (ntg + 31) / 32;
+  float s = 0.0f;
+  for (int i = tid; i < D4; i += ntg) {
+    const float4 v = x[i];
+    s += v.x + v.y + v.z + v.w;
+  }
+  s = simd_sum(s);
+  if (lane == 0) partial[sg] = s;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float t = (int(lane) < nsg) ? partial[lane] : 0.0f;
+    t = simd_sum(t);
+    if (lane == 0) partial[0] = t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float mean = partial[0] / float(D);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float q = 0.0f;
+  for (int i = tid; i < D4; i += ntg) {
+    const float4 v = x[i] - mean;
+    q += dot(v, v);
+  }
+  q = simd_sum(q);
+  if (lane == 0) partial[sg] = q;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    float t = (int(lane) < nsg) ? partial[lane] : 0.0f;
+    t = simd_sum(t);
+    if (lane == 0) partial[0] = t;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv = rsqrt(partial[0] / float(D) + eps);
+  device const float4* w = (device const float4*)Wt;
+  device const float4* b = (device const float4*)Bs;
+  for (int i = tid; i < D4; i += ntg) x[i] = (x[i] - mean) * inv * w[i] + b[i];
+}

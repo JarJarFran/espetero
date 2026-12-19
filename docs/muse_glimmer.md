@@ -1,9 +1,9 @@
 # Muse Glimmer 1.5 (`muse_glimmer`) — port notes
 
 Meta's Muse Glimmer 1.5 (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B): a 30 B dense decoder with a
-perception encoder (images and video). Espetero serves its text model from the BF16 release (by repo id or path)
-and from the EQ / MLX affine checkpoints `espetero quantize` writes, with reasoning, tool calls and JSON output.
-The vision tower, video and the DFlash drafter (`-assistant`) are not ported yet.
+perception encoder (images and video). Espetero serves it from the BF16 release (by repo id or path) and from the
+EQ / MLX affine checkpoints `espetero quantize` writes (the perception encoder kept BF16), with images, reasoning,
+tool calls and JSON output. Video and the DFlash drafter (`-assistant`) are not ported yet.
 
 ## 1. Model
 
@@ -63,7 +63,34 @@ No MTP head (prompt-lookup drafts), no verify-commit (Gemma 4's rule).
   renders byte for byte as transformers does, and the prompts tokenize to the same ids
   (`tests/muse_glimmer_tok_check.cpp` against `tools/dev/muse_glimmer_render.py`).
 
-## 4. Checks
+## 4. Images
+
+- **Processor** (`src/vision/processor.cpp`, `vision::Spec::kMuse`; transformers' MuseGlimmerImageProcessor):
+  the image is resized to the patch grid (multiples of 28 pixels) closest to its aspect ratio with at most
+  `max_image_tokens` (4096) merged tokens, fewer when Espetero's pixel budget (`--image-pixels`, a request's
+  `detail`) allows fewer: 784 pixels a token, so the standard 1,003,520 pixels give 1280 tokens. Small images
+  are enlarged. Ties between equally close grids go to the first in the reference's `list(set(...))` order
+  (CPython's tuple hash and set probing, emulated): a 1000 x 1000 photo becomes 1008 x 1008. The resize is
+  Pillow's LANCZOS (the release's resample 1; transformers' torchvision backend runs torchvision's LANCZOS on
+  uint8 images, within a level of Pillow's), then (x - 127.5) / 127.5 and patch rows of 14 x 14 in raster
+  order, columns (temporal, channel, y, x), the frame repeated twice.
+- **Prompt**: the template writes `<|patch|>` per image; it becomes `<|image_start|>`, one `<|patch|>` per
+  merged token and `<|image_end|>`; positions stay 1-D and attention causal.
+- **Tower** (`vision.h` with `VisionConfig::muse`, `muse_glimmer_load.h`): 50 blocks of D 1536 (16 heads of 96,
+  q / k / v biases, LayerNorms, erf GELU MLP of 8960) on the Qwen3-VL tower's kernels. The patch embedding plus
+  the 32 x 32 position table sampled bilinearly at each patch (grid_sample, align_corners=False, zero outside),
+  then ln_pre. 2D RoPE (theta 1e4): the first quarter of each head turns with the column + 1, the second with
+  the row + 1. The blocks listed as `window_attention` attend inside windows of 32 x 32 patches (row-major from
+  the top left), the others (3, 7, ..., 47, 49) over the whole image: the rows are put in window order (2 x 2
+  merge blocks inside each window), so a window is one segment of the attention kernel. Then ln_post, the
+  2 x 2 pixel shuffle (feature d x 4 + k; the adapter's columns are reordered at load), the adapter
+  (6144 -> 4096, GELU, 4096 -> 4096, GELU) and the projection to 6656, written to the image's rows; the
+  decoder's embedding norm is its perception_emb_norm.
+- **Position grid**: `use_ij_pos_encoding` (true in 1.5) samples the table on the patch grid as it is, as vLLM's
+  implementation does; transformers' code (5.15) samples it on the swapped grid of the 1.0 checkpoints for every
+  version. Espetero follows the config.
+
+## 5. Checks
 
 - `tools/muse_glimmer_ref.py`: a numpy fp32 transcription of transformers' `models/muse_glimmer` text model (read
   as a specification), tensor by tensor from the safetensors (about 10 GB of memory for the 30 B).
@@ -76,10 +103,29 @@ No MTP head (prompt-lookup drafts), no verify-commit (Gemma 4's rule).
 - Served (8-bit, M1 Max): answers, efforts, tool calls (auto, named, required), a tool result turn, JSON output
   and streaming as expected; decode about 10 tokens/s.
 
-## 5. Quantization
+- `tools/muse_glimmer_vision_ref.py`: a numpy fp32 transcription of the perception encoder (transformers'
+  semantics, vLLM's position grid), compared with the rows Espetero dumps (`ESPETERO_VIT_DUMP`: the input to
+  the blocks, each block's output, the image rows). Three images, partial windows included (40 x 60, 70 x 30
+  and 44 x 78 patches): each block run on Espetero's input to it matches to a worst row cosine of 0.99999
+  (`--local`), the image rows computed from Espetero's last block to 0.99999. Over the 50 blocks the median row
+  cosine stays at 0.99999, but a few rows of the photo drift (the worst to 0.24): the tower amplifies its
+  input's rounding there. The reference moves as much by itself when its pixels are rounded to fp16 as
+  Espetero feeds them (`--pixels f16`: 121 of 858 rows of the photo under 0.999) and more with bfloat16 pixels,
+  as transformers runs the BF16 model (151); against the reference fed fp16 pixels, 32 of Espetero's rows are
+  under 0.999 and 4 under 0.99. The tower's residual stream reaches 2e5 in its last block (kept fp32).
+- Served (8-bit decoder, BF16 tower, M1 Max): the kind, colour and place of three shapes; what is at the top
+  and at the bottom of a tall image; a one-sentence description of a landscape photo. An image of 525 to 858
+  tokens takes 5 to 8 s to prefill with its prompt (the GPU shared with other jobs).
+- EQ4 (statistics of 65,536 tokens captured with the 8-bit forward): the chat prompt 76 of 76 rows' argmax,
+  worst KL 1.1e-2; the long one 34 of 34, worst KL 7.2e-2; the same served checks and image answers; decode
+  about 11 tokens/s.
 
-`espetero quantize` reads the BF16 release through `HFSource` (MLX names `language_model.model.*`, the vision
-tower left out); the loader reads both namings. Calibration taps: q / k / v / gate projections share the
-attention input. Sizes: `--fmt '*=affine:8:64'` 29.6 GB; preset `eq4` 16.9 GB (4.87 bits per weight: k, v, o
-EQ6, the rest EQ4 + GPTQ, embedding and LM head 6-bit affine). The BF16 forward needs about 63 GB: on a 64 GB Mac
-capture the statistics with the 8-bit file's forward (`--calib-model`).
+## 6. Quantization
+
+`espetero quantize` reads the BF16 release through `HFSource` (MLX names `language_model.model.*`; the perception
+encoder as `vision_tower.*`, `vision_adapter.*`, `vision_projection.*`, always BF16: 3.8 GB); the loader reads both
+namings. Calibration taps: q / k / v / gate projections share the attention input. Sizes, the 3.8 GB encoder
+included: `--fmt '*=affine:8:64'` 33.4 GB; preset `eq4` 20.8 GB (the decoder 16.9 GB, 4.87 bits per weight: k, v, o
+EQ6, the rest EQ4 + GPTQ, embedding and LM head 6-bit affine; the down projections' inputs, 19968 wide, are past
+the capture's `--hessian-max`, so they get +imat). The BF16 forward needs about 63 GB: on a 64 GB Mac capture the
+statistics with the 8-bit file's forward (`--calib-model`).

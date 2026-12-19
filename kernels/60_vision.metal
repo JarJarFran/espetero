@@ -459,6 +459,7 @@ kernel void vit_attention2(
 INSTANTIATE_VIT_ATTN2(64)
 INSTANTIATE_VIT_ATTN2(72)
 INSTANTIATE_VIT_ATTN2(80)
+INSTANTIATE_VIT_ATTN2(96)
 
 // vit_attention2 with RG 8-row query groups per simdgroup (64 * RG rows per
 // threadgroup) and, with PF, the next K/V block's device loads issued into
@@ -631,6 +632,7 @@ kernel void vit_attention5(
 INSTANTIATE_VIT_ATTN5(64)
 INSTANTIATE_VIT_ATTN5(72)
 INSTANTIATE_VIT_ATTN5(80)
+INSTANTIATE_VIT_ATTN5(96)
 
 #define INSTANTIATE_VIT_ATTN(HD)                                                   \
   template [[host_name("vit_attention_" #HD)]] kernel void vit_attention<HD>(     \
@@ -641,3 +643,4 @@ INSTANTIATE_VIT_ATTN5(80)
 INSTANTIATE_VIT_ATTN(64)
 INSTANTIATE_VIT_ATTN(72)
 INSTANTIATE_VIT_ATTN(80)
+INSTANTIATE_VIT_ATTN(96)

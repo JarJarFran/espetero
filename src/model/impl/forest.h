@@ -2463,7 +2463,7 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
   }
   // Gemma 4: a checkpoint inside an image's soft tokens would keep rows that
   // attended to the image's later rows (bidirectional within the image).
-  if (c.gemma)
+  if (c.gemma && !c.muse)  // (Muse Glimmer: causal everywhere)
     for (const ImageJob& J : jobs)
       for (const TreePlan& T : trees)
         if (J.dst_row0 >= T.base && J.dst_row0 < T.base + T.Tr) {
@@ -2969,8 +2969,10 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     E.wr(s.h);
     E.threads(MTLSizeMake(size_t(c.D / 8), size_t(M), 1), MTLSizeMake(size_t(std::min(c.D / 8, 256)), 1, 1));
   }
-  if (n_patch && !c.gemma) encode_vision(m, E, n_patch, s.h);
-  if (c.muse) {  // Muse Glimmer: the embeddings through a weightless RMSNorm (the image rows are written after it)
+  if (n_patch && (!c.gemma || c.muse)) encode_vision(m, E, n_patch, s.h);
+  // Muse Glimmer: the embeddings through a weightless RMSNorm, the image rows too (the tower ends at
+  // vision_projection: this norm is its perception_emb_norm, of the same eps)
+  if (c.muse) {
     E.pipe("mg_norm_rows");
     E.set(0, s.h);
     E.bytes(1, c.D);

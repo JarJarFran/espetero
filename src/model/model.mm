@@ -513,6 +513,7 @@ class MetalModel final : public NativeModel {
       I.vision_patch_dim = m.vis.c.patch_dim();
       I.vision_temporal = m.vis.c.tps;
       if (m.vis.c.minicpm) I.vision_layout = "minicpm";
+      if (m.vis.c.muse) I.vision_layout = "muse";
     }
     json::Value d = json::Value::object();
     if (c.lfm2) {
