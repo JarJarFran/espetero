@@ -533,6 +533,40 @@ Geometry minicpm5_geometry(const json::Value& tc) {
   return g;
 }
 
+// Muse Glimmer 1.5 (muse_glimmer): config_from_muse's reading (src/model/impl/config.h) and
+// Config::validate's Muse checks, on Gemma 4's pools and scratch: every layer's heads of 128, the
+// sliding layers' rings, the projection run [q; k; v; gate].
+Geometry muse_geometry(const json::Value& root, const json::Value& tc) {
+  Geometry g;
+  g.gemma = true;
+  g.D = int(tc.get_int("hidden_size", 0));
+  g.I = int(tc.get_int("intermediate_size", 0));
+  g.L = int(tc.get_int("num_hidden_layers", 0));
+  g.H = int(tc.get_int("num_attention_heads", 0));
+  g.Hkv = g.Hkv_g = int(tc.get_int("num_key_value_heads", 0));
+  g.HD = g.HDg = int(tc.get_int("head_dim", 128));
+  g.V = int(tc.get_int("vocab_size", root.get_int("vocab_size", 0)));
+  g.window = int(tc.get_int("sliding_window", 0));
+  const json::Value* types = tc.get("layer_types");
+  for (int i = 0; i < g.L; ++i) {
+    bool s = (g.L - 1 - i) % 4 != 0;  // three sliding layers, then a global one
+    if (types && types->is_array() && size_t(i) < types->size() && (*types)[size_t(i)].is_string())
+      s = (*types)[size_t(i)].as_string() == "sliding_attention";
+    s ? ++g.n_swa : ++g.n_full;
+  }
+  g.ld = std::max(2 * g.H * g.HD + 2 * g.Hkv * g.HD, g.D);
+  g.known = g.D > 0 && g.L > 0 && g.V > 0;
+  if (!g.D || !g.I || !g.L || !g.H || !g.Hkv || !g.V || !g.window)
+    g.unsupported = "incomplete Muse Glimmer configuration";
+  else if (g.HD != 128 || g.H % g.Hkv)
+    g.unsupported = "unsupported Muse Glimmer attention (head dim 128)";
+  else if (const int G = g.H / g.Hkv; G != 1 && G != 2 && G != 4 && G != 8 && G != 16)
+    g.unsupported = "unsupported Muse Glimmer GQA group " + std::to_string(G);
+  else if (g.D % 64 || g.I % 64 || tc.get_int("num_experts", 0) > 0)
+    g.unsupported = "unsupported Muse Glimmer geometry";
+  return g;
+}
+
 Geometry geometry_from_config(const json::Value& root0) {
   Geometry g;
   if (!root0.is_object()) return g;
@@ -547,6 +581,8 @@ Geometry geometry_from_config(const json::Value& root0) {
     if (top == "lfm2" || top == "lfm2_vl" || text == "lfm2") return lfm2_geometry(tc);
     if (top == "spark2_5" || text == "spark2_5") return spark_geometry(tc);
     if (top == "minicpm5_moe" || text == "minicpm5_moe") return minicpm5_geometry(tc);
+    if (top == "muse_glimmer" || top == "muse_glimmer_text" || text == "muse_glimmer_text" || text == "muse_glimmer")
+      return muse_geometry(root, tc);
   }
   g.D = int(tc.get_int("hidden_size", 0));
   g.I = int(tc.get_int("intermediate_size", 0));
@@ -997,6 +1033,8 @@ Footprint footprint_mlx(const json::Value& config, const std::vector<FileRef>& f
       int64_t bytes = t.bytes;
       if (hf_layout) {
         if (starts_with(t.name, "model.visual.") || starts_with(t.name, "mtp.") || contains(t.name, ".quant_state.") ||
+            starts_with(t.name, "model.vision_tower.") || starts_with(t.name, "model.vision_adapter.") ||
+            starts_with(t.name, "model.vision_projection.") ||  // (Muse Glimmer's vision: not loaded yet)
             ends_with(t.name, ".absmax") || ends_with(t.name, ".quant_map"))
           continue;  // not loaded (vision, MTP head), or folded into the NF4 matrices
         if (t.dtype == "U8" && ends_with(t.name, ".weight")) bytes = t.bytes * 2 + t.bytes / 4;  // NF4: 2 weights a byte

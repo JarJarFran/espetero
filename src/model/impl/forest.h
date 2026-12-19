@@ -2872,7 +2872,8 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       const char* e = std::getenv("ESPETERO_SWA_SPLIT");
       return e && *e ? std::atoi(e) : -1;
     }();
-    g4_plan_tiles(g4s, c.Hkv, swa_split >= 0 ? swa_split : m.attn_split, c.window, pos, g4dec ? 8 : g4_geom(c, true).rt_rows);
+    g4_plan_tiles(g4s, c.Hkv * g4_geom(c, true).split, swa_split >= 0 ? swa_split : m.attn_split, c.window, pos,
+                  g4dec ? 8 : g4_geom(c, true).rt_rows);
     upload(meta.a_trees, g4g.trees);
     upload(meta.a_tiles, g4g.tiles);
     upload(meta.a_comb, g4g.combine);
@@ -2969,7 +2970,16 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
     E.threads(MTLSizeMake(size_t(c.D / 8), size_t(M), 1), MTLSizeMake(size_t(std::min(c.D / 8, 256)), 1, 1));
   }
   if (n_patch && !c.gemma) encode_vision(m, E, n_patch, s.h);
-  if (c.gemma && !c.spark) {  // Gemma 4: embeddings times sqrt(D); the soft tokens are written after it
+  if (c.muse) {  // Muse Glimmer: the embeddings through a weightless RMSNorm (the image rows are written after it)
+    E.pipe("mg_norm_rows");
+    E.set(0, s.h);
+    E.bytes(1, c.D);
+    E.bytes(2, c.eps);
+    E.rd(s.h);
+    E.wr(s.h);
+    E.groups(MTLSizeMake(size_t(M), 1, 1), MTLSizeMake(256, 1, 1));
+  }
+  if (c.gemma && !c.spark && !c.muse) {  // Gemma 4: embeddings times sqrt(D); the soft tokens are written after it
     const uint32_t n4 = uint32_t(size_t(M) * size_t(c.D) / 4);
     E.pipe("g4_scale_rows");
     E.set(0, s.h);
@@ -4514,7 +4524,17 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       rmsnorm(s.h, m.final_norm, s.hn, N, meta.readout_rows.buf);
     }
     gemm(E, m.tune, m.lm_head, s.hn, 0, c.D, s.logits, 0, c.V, N, 0);
-    if (c.softcap > 0) {  // Gemma 4: cap * tanh(logits / cap) before every readout
+    if (c.softcap > 0 && c.muse) {  // Muse Glimmer: cap * tanh(logits * output_multiplier / cap)
+      const uint32_t n4 = uint32_t(size_t(N) * size_t(c.V) / 4);
+      E.pipe("mg_softcap_rows");
+      E.set(0, s.logits);
+      E.bytes(1, c.softcap);
+      E.bytes(2, c.logit_mult);
+      E.bytes(3, n4);
+      E.rd(s.logits);
+      E.wr(s.logits);
+      E.threads(MTLSizeMake(n4, 1, 1), MTLSizeMake(256, 1, 1));
+    } else if (c.softcap > 0) {  // Gemma 4: cap * tanh(logits / cap) before every readout
       const uint32_t n4 = uint32_t(size_t(N) * size_t(c.V) / 4);
       E.pipe("softcap_rows");
       E.set(0, s.logits);

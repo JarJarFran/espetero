@@ -26,6 +26,7 @@ uses only Apple's system frameworks.
 | Hugging Face transformers (LFM2, LFM2-VL and SigLIP2 model semantics; the LFM2-VL processor's geometry and token runs) | `src/model/impl/lfm2.h`, `src/model/impl/lfm2_load.h`, `src/model/impl/config.h` (`config_from_lfm2`, `vision_from_lfm2`), `src/model/impl/vision.h` (SigLIP2 position table), `kernels/90_lfm2.metal`, `src/vision/lfm2.cpp`, `tests/ref/lfm2_ref.py` | Apache-2.0 |
 | Hugging Face transformers (MiniCPM-OCR and Qwen3.5 model semantics; the MiniCPM-OCR processor's geometry and token runs) | `src/model/impl/minicpm_load.h`, `src/model/impl/config.h` (`vision_from_minicpm`), `src/model/impl/vision.h` (nearest-bucket position table), `src/vision/minicpm.cpp` | Apache-2.0 |
 | Hugging Face transformers (MiniCPM5 MoE semantics: `models/minicpm5_moe/modeling_minicpm5_moe.py`) | `src/model/impl/minicpm5.h`, `src/model/impl/minicpm5_load.h`, `kernels/89_minicpm5.metal`, `tools/minicpm5_ref.py` | Apache-2.0 |
+| Hugging Face transformers (Muse Glimmer 1.5 text model semantics: `models/muse_glimmer`) | `src/model/impl/muse_glimmer_load.h`, the `Config::muse` branches of `src/model/impl/gemma.h`, `src/model/impl/forest.h` and `src/model/impl/config.h` (`config_from_muse`), `kernels/92_muse_glimmer.metal`, `tools/muse_glimmer_ref.py` | Apache-2.0 |
 | LiquidAI d1 (`prompt.py`, `api.py`: the System One prompt, option codes, readout and answer format) | `src/engine/d1.h`, `src/engine/d1.cpp`, `tests/ref/lfm2_ref.py` | LFM Open License v1.0 |
 | Unicode Character Database 15.1 | `src/tok/unicode_data.h`, `src/tmpl/unicode_data.inc` | Unicode-3.0 |
 | mlx-lm 0.32 (Gemma 4 model semantics: `models/gemma4_text.py`, `models/rope_utils.py`) | `src/model/impl/gemma.h`, `src/model/impl/gemma_load.h`, `src/model/impl/config.h` (`config_from_gemma`), `kernels/80_gemma.metal` | MIT |
@@ -370,6 +371,21 @@ attention's per-head `[q | gate]` rows of `q_gate_proj` and its sigmoid output
 gate, RoPE over the whole head, the sigmoid router with its score-correction
 bias, renormalized top-k weights times `routed_scaling_factor`, the ungated
 shared expert, the leading dense MLP layers). The code is new; no transformers
+source is copied. Licensed under the Apache License 2.0
+([third_party/apache-2.0/LICENSE-2.0.txt](third_party/apache-2.0/LICENSE-2.0.txt)):
+
+```text
+Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+```
+
+The Muse Glimmer 1.5 text decoder (`src/model/impl/muse_glimmer_load.h`, the
+`Config::muse` branches of `src/model/impl/gemma.h`, `src/model/impl/forest.h`,
+`src/model/impl/config.h`, `src/quant/calib.cpp` and `src/server/models.cpp`,
+`kernels/92_muse_glimmer.metal`) and `tools/muse_glimmer_ref.py` follow the
+semantics of transformers' `models/muse_glimmer` (the weightless per-head q / k
+norms and the query scale factor, RoPE on the sliding layers only, the sigmoid
+output gate, the centred sandwich norms with their two epsilons, the normed
+embedding, the logit multiplier and tanh cap). The code is new; no transformers
 source is copied. Licensed under the Apache License 2.0
 ([third_party/apache-2.0/LICENSE-2.0.txt](third_party/apache-2.0/LICENSE-2.0.txt)):
 

@@ -102,6 +102,18 @@ struct Config {
   // n_group groups, renormalized, times route_scale) plus an ungated shared
   // expert of width I_shared. Runs on the Qwen3-Omni path: q3moe is set too.
   bool mcp5 = false;
+  // Muse Glimmer 1.5 (`muse_glimmer`, `muse_glimmer_text`; gemma.h with muse
+  // set, docs/muse_glimmer.md): Gemma 4's layer loop (gemma is set too) with
+  // both layer kinds at head dim HD = HDg and Hkv = Hkv_g heads: sliding
+  // layers (the last `window` positions, RoPE theta over all HD dims,
+  // rotate-half pairs) and global ones without RoPE. A weightless per-head
+  // RMSNorm of q and k (eps), q times qk_scale / sqrt(HD), the attention
+  // output times sigmoid of gate_proj (one gate per output column), four
+  // centred RMSNorms per layer (1 + w, folded at load; the two post-norms with
+  // post_eps), SwiGLU MLPs, embeddings through a weightless RMSNorm (eps),
+  // logits times logit_mult, then soft-capped at softcap.
+  bool muse = false;
+  float post_eps = 1e-8f, qk_scale = 1.0f, logit_mult = 1.0f;
 
   int W() const { return hc * D; }  // residual width per token
   int C() const { return lfm2 ? D : 2 * Hk * Dk + Hv * Dv; }  // conv channels
@@ -116,6 +128,7 @@ struct Config {
   // projection rows of a sliding / global layer ([q; k; v], no v when k_eq_v).
   int kv_dim_g() const { return Hkv_g * HDg; }
   int g4_ld(bool sliding) const {
+    if (muse) return 2 * H * HD + 2 * kv_dim();  // [q; k; v; gate]
     if (spark) return H * HD + 2 * kv_dim();  // [q; k; v] (the head gates: sp_head_gate)
     return sliding ? H * HD + 2 * kv_dim() : H * HDg + (k_eq_v ? 1 : 2) * kv_dim_g();
   }
@@ -171,6 +184,16 @@ struct Config {
       if (G != 1 && G != 2 && G != 4 && G != 8) fail("unsupported LFM2 GQA group " + std::to_string(G));
       if (conv_k != 3 || D % 64 || I % 64) fail("unsupported LFM2 geometry (conv of 3 taps, widths multiples of 64)");
       if (E) fail("LFM2 mixture-of-experts models are not supported");
+      return;
+    }
+    if (muse) {
+      // Gemma 4's forest kernels at 128-dim heads (g4_attention128_g1-8, _g8s2) for both layer kinds.
+      if (!D || !I || !L || !H || !Hkv || !V || !window) fail("incomplete muse_glimmer configuration");
+      if (HD != 128 || HDg != HD || Hkv_g != Hkv || k_eq_v) fail("unsupported muse_glimmer head size (128)");
+      if (H % Hkv) fail("unsupported muse_glimmer head grouping");
+      const int G = H / Hkv;
+      if (G != 1 && G != 2 && G != 4 && G != 8 && G != 16) fail("unsupported muse_glimmer GQA group " + std::to_string(G));
+      if (D % 64 || I % 64 || E) fail("unsupported muse_glimmer geometry (widths multiples of 64, dense MLPs)");
       return;
     }
     if (spark) {
@@ -515,6 +538,80 @@ inline Config config_from_spark(const json::Value& cfg) {
       for (const auto& x : e->as_array())
         if (x.is_int()) c.eos_ids.push_back(int(x.as_int()));
   }
+  c.eos_token_id = c.eos_ids.empty() ? -1 : c.eos_ids[0];
+  return c;
+}
+
+// Muse Glimmer 1.5: config.json of a muse_glimmer checkpoint (its
+// text_config) or of a muse_glimmer_text one, with MuseGlimmerTextConfig's
+// defaults. RoPE (default type, rope_parameters.rope_theta) exactly in the
+// sliding layers: layer_rope_theta names it per layer (0: NoPE), and the
+// engine rotates the sliding layers at one theta and none of the global ones.
+inline bool is_muse_type(const std::string& t) { return t == "muse_glimmer" || t == "muse_glimmer_text"; }
+
+inline Config config_from_muse(const json::Value& root) {
+  const json::Value* tcp = root.get("text_config");
+  const json::Value& tc = tcp && tcp->is_object() ? *tcp : root;
+  Config c;
+  c.gemma = c.muse = true;
+  c.D = int(tc.get_int("hidden_size", 0));
+  c.I = int(tc.get_int("intermediate_size", 0));
+  c.L = int(tc.get_int("num_hidden_layers", 52));
+  c.H = int(tc.get_int("num_attention_heads", 32));
+  c.Hkv = c.Hkv_g = int(tc.get_int("num_key_value_heads", 2));
+  c.HD = c.HDg = int(tc.get_int("head_dim", 128));
+  c.rot = c.HD;
+  c.rot_g = 0;
+  c.V = int(tc.get_int("vocab_size", 0));
+  c.eps = float(tc.get_double("rms_norm_eps", 1e-5));
+  c.post_eps = float(tc.get_double("post_norm_eps", 1e-8));
+  c.qk_scale = float(tc.get_double("qk_scale_factor", 3.87));
+  c.logit_mult = float(tc.get_double("output_multiplier", 0.19611613513818404));
+  c.softcap = float(tc.get_double("final_logit_softcapping", 20.0));
+  c.window = int(tc.get_int("sliding_window", 2048));
+  c.Hk = c.Hv = 0;
+  c.tie = tc.get_bool("tie_word_embeddings", root.get_bool("tie_word_embeddings", false));
+  if (tc.get_string("hidden_activation", "silu") != "silu")
+    fail("muse_glimmer: unsupported activation " + tc.get_string("hidden_activation", ""));
+  if (tc.get_bool("attention_bias", false)) fail("muse_glimmer: attention biases are not supported");
+  const json::Value* rp = tc.get("rope_parameters");
+  if (rp && rp->is_object()) {
+    const std::string type = rp->get_string("rope_type", "default");
+    if (type != "default") fail("muse_glimmer: unsupported RoPE type " + type);
+    c.theta = rp->get_double("rope_theta", 500000.0);
+  } else {
+    c.theta = tc.get_double("rope_theta", 500000.0);
+  }
+  const json::Value* types = tc.get("layer_types");
+  const json::Value* thetas = tc.get("layer_rope_theta");
+  c.linear.assign(size_t(c.L), false);
+  c.swa.clear();
+  c.n_full = c.n_swa = 0;
+  for (int i = 0; i < c.L; ++i) {
+    bool s = (c.L - 1 - i) % 4 != 0;  // MuseGlimmerTextConfig: full attention every 4th layer from the last
+    if (types && types->is_array() && size_t(i) < types->size()) {
+      const std::string t = (*types)[size_t(i)].as_string();
+      if (t != "sliding_attention" && t != "full_attention") fail("muse_glimmer: unsupported layer type " + t);
+      s = t == "sliding_attention";
+    }
+    if (thetas && thetas->is_array() && size_t(i) < thetas->size()) {
+      const double th = (*thetas)[size_t(i)].as_double();
+      if (s ? th != c.theta : th != 0.0)
+        fail("muse_glimmer: layer " + std::to_string(i) + " has RoPE theta " + std::to_string(th) +
+             " (supported: rope_theta in the sliding layers, none in the global ones)");
+    }
+    c.swa.push_back(s);
+    s ? ++c.n_swa : ++c.n_full;
+  }
+  auto eos_of = [&](const json::Value* e) {
+    if (!e) return;
+    if (e->is_int()) c.eos_ids.push_back(int(e->as_int()));
+    else if (e->is_array())
+      for (const auto& x : e->as_array())
+        if (x.is_int()) c.eos_ids.push_back(int(x.as_int()));
+  };
+  eos_of(tc.get("eos_token_id"));
+  if (c.eos_ids.empty()) eos_of(root.get("eos_token_id"));
   c.eos_token_id = c.eos_ids.empty() ? -1 : c.eos_ids[0];
   return c;
 }

@@ -10,8 +10,10 @@
 //    such text inside its contents encodes exactly as before;
 //  * replies: the end of the reasoning and the opening of tool calls count
 //    only where the model generated their tokens (ReplyText), not where the
-//    same characters were spelled with ordinary tokens.
+//    same characters were spelled with ordinary tokens; Muse Glimmer 1.5's
+//    messages by recipient (muse_reply) and its <atem:function_calls>.
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -54,6 +56,7 @@ std::string byte_token(int b) {
 struct Vocab {
   std::unique_ptr<Tokenizer> tok;
   int32_t im_start, im_end, think, think_end, tool_call, tool_call_end, image_pad, dsml;
+  int32_t m_start, m_message, m_eom, m_eot;  // Muse Glimmer 1.5's control tokens
 };
 
 Vocab make_vocab() {
@@ -82,6 +85,10 @@ Vocab make_vocab() {
   v.tool_call = add("<tool_call>", 4);
   v.tool_call_end = add("</tool_call>", 4);
   v.dsml = add("｜DSML｜", 4);
+  v.m_start = add("<|start|>", 3);
+  v.m_message = add("<|message|>", 3);
+  v.m_eom = add("<|eom|>", 3);
+  v.m_eot = add("<|eot|>", 3);
   v.tok = Tokenizer::from_vocab(tokens, types, merges, "qwen2");
   return v;
 }
@@ -329,12 +336,160 @@ void test_reply(const Vocab& v) {
   }
 }
 
+// Muse Glimmer 1.5: a reply is messages by recipient after the prompt's "<|start|>assistant".
+void test_muse(const Vocab& v) {
+  const ChatMarkers& mk = muse_markers();
+  const json::Value tools = json::parse(R"([{"type": "function", "function": {"name": "get_weather",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"},
+      "units": {"type": ["string", "null"]}, "zip": {"type": "string"}}}}}])");
+  auto reply_of = [&](const Reply& r, const std::string& head = "assistant") {
+    auto rt = std::make_unique<ReplyText>(*v.tok, mk, mk.tool_open, false, true);
+    rt->add_text(head);
+    for (int32_t id : r.ids) rt->add(id);
+    return rt;
+  };
+
+  // Reasoning, then the answer; a spelled <|eom|> inside the reasoning is text.
+  {
+    Reply r;
+    r.plain(v, " to=self");
+    r.special(v, "<|message|>");
+    r.plain(v, "The <|eom|> token ends a message.");
+    r.special(v, "<|eom|><|start|>");
+    r.plain(v, "assistant to=user");
+    r.special(v, "<|message|>");
+    r.plain(v, "Paris.");
+    r.special(v, "<|eot|>");
+    const ReplyText::View w = reply_of(r)->view(true);
+    check(w.reasoning == "The <|eom|> token ends a message.", "Muse: to=self is the reasoning, a spelled <|eom|> text");
+    check(w.content == "Paris.", "Muse: to=user is the content");
+  }
+
+  // Streaming: a header whose recipient is still being written is held back.
+  {
+    Reply r;
+    r.plain(v, " to=self");
+    r.special(v, "<|message|>");
+    r.plain(v, "Short.");
+    r.special(v, "<|eom|><|start|>");
+    r.plain(v, "assistant to=us");
+    const ReplyText::View w = reply_of(r)->view(false);
+    check(w.reasoning == "Short." && w.content.empty() && w.held == std::string("<|start|>assistant to=us").size(),
+          "Muse: a partial header waits");
+    Reply first;
+    first.plain(v, " to=se");
+    const ReplyText::View f = reply_of(first)->view(false);
+    check(f.reasoning.empty() && f.content.empty() && f.held == std::string("assistant to=se").size(),
+          "Muse: the first header waits too");
+  }
+
+  // Commentary, then a call (typed by the schema) and a parallel one.
+  {
+    Reply r;
+    r.plain(v, " to=self");
+    r.special(v, "<|message|>");
+    r.plain(v, "Need weather.");
+    r.special(v, "<|eom|><|start|>");
+    r.plain(v, "assistant to=commentary");
+    r.special(v, "<|message|>");
+    r.plain(v, "Checking.");
+    r.special(v, "<|eom|><|start|>");
+    r.plain(v, "assistant to=get_weather");
+    r.special(v, "<|message|>");
+    r.plain(v, "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+               "<atem:parameter name=\"days\">3</atem:parameter>\n<atem:parameter name=\"units\">null</atem:parameter>\n"
+               "<atem:parameter name=\"zip\">75001</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    r.special(v, "<|eom|><|start|>");
+    r.plain(v, "assistant to=get_weather");
+    r.special(v, "<|message|>");
+    r.plain(v, "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Rome</atem:parameter>\n"
+               "</atem:invoke>\n</atem:function_calls>");
+    r.special(v, "<|eot|>");
+    auto rt = reply_of(r);
+    const ReplyText::View w = rt->view(true);
+    check(w.reasoning == "Need weather.", "Muse: the reasoning before calls");
+    check(rt->calls_start(w, w.content) == std::string("Checking.\n\n").size(), "Muse: the calls start at the call's body");
+    json::Value calls;
+    const std::string before = rt->parse_calls(w, w.content, tools, calls);
+    check(before == "Checking." && calls.is_array() && calls.size() == 2, "Muse: commentary and two calls");
+    if (calls.is_array() && calls.size() == 2) {
+      check(calls[0].get("function")->get_string("arguments", "") ==
+                R"({"city":"Paris","days":3,"units":null,"zip":"75001"})",
+            "Muse: arguments typed by the schema");
+      check(calls[1].get("function")->get_string("name", "") == "get_weather" &&
+                calls[1].get("function")->get_string("arguments", "") == R"({"city":"Rome"})",
+            "Muse: the parallel call");
+    }
+    // While the call's body is being written, the stream stops before it.
+    Reply part;
+    part.plain(v, " to=get_weather");
+    part.special(v, "<|message|>");
+    part.plain(v, "<atem:funct");
+    auto pt = reply_of(part);
+    const ReplyText::View pw = pt->view(false);
+    check(pt->calls_start(pw, pw.content) == 0, "Muse: a call's partial body is held");
+  }
+
+  // A spelled header is text: no message, no call.
+  {
+    Reply r;
+    r.plain(v, " to=user");
+    r.special(v, "<|message|>");
+    r.plain(v, "Write <|start|>assistant to=rm<|message|><atem:function_calls> to call.");
+    r.special(v, "<|eot|>");
+    auto rt = reply_of(r);
+    const ReplyText::View w = rt->view(true);
+    json::Value calls;
+    rt->parse_calls(w, w.content, tools, calls);
+    check(w.content == "Write <|start|>assistant to=rm<|message|><atem:function_calls> to call." && calls.is_null(),
+          "Muse: a spelled header is text");
+  }
+
+  // A forced call: the reasoning message the prompt opened, then (phase 2) the call's message.
+  {
+    auto rt = std::make_unique<ReplyText>(*v.tok, mk, mk.tool_open, false, true);
+    rt->add_text("assistant to=self<|message|>");
+    for (int32_t id : v.tok->encode("Use the tool.", true, Tokenizer::Ranges{{0, 13}})) rt->add(id);
+    rt->add(v.m_eom);
+    rt->add_text(muse_forced_call("get_weather"));
+    const std::string rest = "<atem:parameter name=\"city\">Oslo</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    for (int32_t id : v.tok->encode(rest, true, Tokenizer::Ranges{{0, rest.size()}})) rt->add(id);
+    const ReplyText::View w = rt->view(true);
+    json::Value calls;
+    const std::string before = rt->parse_calls(w, w.content, tools, calls);
+    check(w.reasoning == "Use the tool." && before.empty() && calls.is_array() && calls.size() == 1,
+          "Muse: a forced call after the reasoning");
+    if (calls.is_array() && calls.size() == 1)
+      check(calls[0].get("function")->get_string("arguments", "") == R"({"city":"Oslo"})", "Muse: the forced call's arguments");
+  }
+
+  // A continued answer: the prompt's header is the reply's.
+  {
+    Reply r;
+    r.plain(v, " more.");
+    r.special(v, "<|eot|>");
+    const ReplyText::View w = reply_of(r, "assistant to=user<|message|>")->view(true);
+    check(w.reasoning.empty() && w.content == " more.", "Muse: a continued answer");
+  }
+
+  // Attribute-escaped names; a cut value.
+  {
+    json::Value calls;
+    const std::string c = "<atem:function_calls>\n<atem:invoke name=\"a&amp;b\">\n<atem:parameter name=\"q\">x &lt; y";
+    parse_muse_tool_calls(c, json::Value(), calls, nullptr);
+    check(calls.is_array() && calls.size() == 1 && calls[0].get("function")->get_string("name", "") == "a&b" &&
+              calls[0].get("function")->get_string("arguments", "") == R"({"q":"x &lt; y"})",
+          "Muse: escaped names, a value cut short");
+  }
+}
+
 }  // namespace
 
 int main() {
   const Vocab v = make_vocab();
   test_prompt(v);
   test_reply(v);
+  test_muse(v);
   std::printf("reply_test: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

@@ -19,6 +19,13 @@
 // Calibration taps (dense checkpoints): the q/k/v input, o_proj input, MLP
 // input and down input of every layer, as in the Qwen3.5 path.
 //
+// Muse Glimmer 1.5 (c.muse; docs/muse_glimmer.md) runs this loop with
+// 128-dim heads in both kinds (the global layers without RoPE), q and k
+// through a weightless RMSNorm (mg_attn_prep128), the attention output times
+// sigmoid(x Wgate) (mg_gate), its own post-norm epsilon (mg_post_norm), SwiGLU
+// MLPs and no layer scalar; semantics of transformers' models/muse_glimmer
+// (Apache 2.0).
+//
 // Semantics of mlx-lm's models/gemma4_text.py (MIT, THIRD_PARTY_NOTICES.md).
 // Sliding layers keep K/V in per-slot rings (Model::kvs); global layers use
 // the paged pool. The logits are soft-capped by run_forest after the LM head.
@@ -36,6 +43,19 @@ struct G4AttnParamsHost {
 struct G4PrepParamsHost {
   int32_t H, Hkv, ld, k_off, v_off, q_ld, kv_ld;
   float eps;
+};
+struct MgPrepParamsHost {
+  int32_t H, Hkv, ld, k_off, v_off, q_ld, kv_ld;
+  float eps, qscale;
+  int32_t rope;
+};
+struct MgGateParamsHost {
+  int32_t width, ld, g_off;
+};
+struct MgNormParamsHost {
+  int32_t D;
+  float eps_t, eps;
+  int32_t nout;
 };
 struct G4NormParamsHost {
   int32_t D;
@@ -125,6 +145,16 @@ struct G4Geom {
 };
 inline G4Geom g4_geom(const Config& c, bool sliding) {
   G4Geom g;
+  if (c.muse) {  // both kinds: 128-dim heads, the G query heads of a KV head in threadgroups of at most 8
+    g.hd = c.HD;
+    g.hkv = c.Hkv;
+    g.G = c.H / c.Hkv;
+    g.split = g.G > 8 ? g.G / 8 : 1;
+    g.Gk = g.G / g.split;
+    g.kernel = g.G > 8 ? "g4_attention128_g8s" + std::to_string(g.split) : "g4_attention128_g" + std::to_string(g.G);
+    g.combine = "g4_attention_combine128";
+    return g;
+  }
   if (c.spark) sliding = true;  // Spark: both layer kinds have the sliding layers' 256-dim geometry
   g.hd = sliding ? c.HD : c.HDg;
   g.hkv = sliding ? c.Hkv : c.Hkv_g;
@@ -147,6 +177,12 @@ inline G4Geom g4_geom(const Config& c, bool sliding) {
     g.combine = "g4_attention_combine512";
   }
   return g;
+}
+
+// The single-row (decode) kernel of a layer kind.
+inline std::string g4_dec_kernel(const Config& c, const G4Geom& g) {
+  if (c.muse && g.split > 1) return "g4_attention_dec128_g8s" + std::to_string(g.split);
+  return "g4_attention_dec" + std::to_string(g.hd) + "_g" + std::to_string(g.G);
 }
 
 // Passes whose trees are all single rows (decode steps) run g4_attention_dec
@@ -227,8 +263,9 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
     const KVPool& K = sliding ? m.kvs : m.kv;
     // Single-row trees: every query head of a KV head in one threadgroup (the
     // combine then reads records of G heads per KV head).
-    const bool dec = g.G <= 8 && g4_dec(m, A.trees.size(), [&](size_t i) { return A.trees[i].M; });
-    const int groups = dec ? g.hkv : g.hkv * g.split;
+    // (Muse: GQA 16 decodes in two threadgroups of 8 query heads per KV head.)
+    const bool dec = (g.G <= 8 || c.muse) && g4_dec(m, A.trees.size(), [&](size_t i) { return A.trees[i].M; });
+    const int groups = dec && !c.muse ? g.hkv : g.hkv * g.split;
     // Image soft tokens see their whole image (desc.w) in the layers m.g4_bidi names.
     const int bidi = m.g4_bidi == 2 || (m.g4_bidi == 1 && sliding) ? 1 : 0;
     const G4AttnParamsHost ap{c.H, groups, c.H * g.hd, g.hkv * g.hd, K.bt, sliding ? c.window : 0,
@@ -249,7 +286,7 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
     for (size_t gi = 0; gi + 1 < cut.size(); ++gi) {
       if (gi > 0) E.flush();
       const int rg = A.rows / 8;  // row groups per tile
-      E.pipe(dec ? "g4_attention_dec" + std::to_string(g.hd) + "_g" + std::to_string(g.G)
+      E.pipe(dec ? g4_dec_kernel(c, g)
                  : rg > 1 ? "g4_attention256_r" + std::to_string(rg) + "_g" + std::to_string(g.G) : g.kernel);
       E.set(0, s.Q);
       E.set(1, s.Kb);
@@ -310,7 +347,7 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
     } else {
       gemm(E, m.tune, L.gate, X, 0, c.D, s.g32, 0, L.I, rows, 0);
       gemm(E, m.tune, L.up, X, 0, c.D, s.u32, 0, L.I, rows, 0);
-      E.pipe(c.spark ? "geglu_erf_f32" : "geglu_f32");
+      E.pipe(c.muse ? "swiglu_f32" : c.spark ? "geglu_erf_f32" : "geglu_f32");
       E.set(0, s.g32);
       E.set(1, s.u32);
       E.set(2, act);
@@ -441,7 +478,23 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
     const int k = L.index_in_kind;
     tap_rows(m, E, li, 0, s.xn, M, c.D);  // ActivationSink::kAttnIn
     gemm_runs(E, m.tune, L.in_proj, s.xn, 0, c.D, s.proj, 0, ld, M, 0);
-    if (c.spark) {
+    if (c.muse) {  // weightless q / k norms, q * qk_scale / sqrt(HD), RoPE in the sliding layers only
+      const MgPrepParamsHost pp{c.H,  g.hkv, ld,    qd, qd + kvd, qd, kvd, c.eps, float(double(c.qk_scale) / std::sqrt(double(g.hd))),
+                                sw ? 1 : 0};
+      E.pipe("mg_attn_prep128");
+      E.set(0, s.proj);
+      E.set(1, P.pos);
+      E.set(2, m.inv_freq);
+      E.set(3, s.Q);
+      E.set(4, s.Kb);
+      E.set(5, s.Vb);
+      E.bytes(6, pp);
+      E.rd(s.proj);
+      E.wr(s.Q);
+      E.wr(s.Kb);
+      E.wr(s.Vb);
+      E.groups(MTLSizeMake(size_t(c.H + 2 * g.hkv + 3) / 4, size_t(M), 1), MTLSizeMake(128, 1, 1));
+    } else if (c.spark) {
       const int rot = sw ? c.rot : c.rot_g;
       const SpPrepParamsHost pp{c.H, g.hkv, ld, qd, qd + kvd, qd, kvd, float(1.0 / std::sqrt(double(g.hd))),
                                 sw ? 0 : c.rot / 2, sp_nf};
@@ -478,6 +531,17 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
     }
     attention(sw, k);
     kv_save(sw, k);
+    if (c.muse) {  // O *= sigmoid(x Wgate): the gate rows after q, k, v in the projection
+      const MgGateParamsHost gp{qd, ld, qd + 2 * kvd};
+      E.pipe("mg_gate");
+      E.set(0, s.O);
+      E.set(1, s.proj);
+      E.bytes(2, gp);
+      E.rd(s.O);
+      E.rd(s.proj);
+      E.wr(s.O);
+      E.threads(MTLSizeMake(size_t(qd / 4), size_t(M), 1), MTLSizeMake(64, 1, 1));
+    }
     if (c.spark) {  // O *= sigmoid(x g_proj^T) per query head (x: the layer input s.xn)
       const SpGateParamsHost gp{qd, c.D, g.hd, 0};
       E.pipe("sp_head_gate");
@@ -503,7 +567,21 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
     tap_rows(m, E, li, 1, Ob, rows, qd);  // ActivationSink::kMixOut
     E.check("attn_out", li, Ob, 0, rows, qd, qd, FDtype::F16);
     gemm(E, m.tune, L.out, Ob, 0, qd, s.proj, 0, c.D, rows, 0);
-    if (c.spark) {  // h += o, x = rmsnorm(h) * post_attention_layernorm
+    if (c.muse) {  // h += rmsnorm(o) * post_attention_layernorm (post_eps), x2 = rmsnorm(h) * pre_feedforward_layernorm
+      const MgNormParamsHost np{c.D, c.post_eps, c.eps, 1};
+      E.pipe("mg_post_norm");
+      E.set(0, s.proj);
+      E.set(1, Hb);
+      E.set(2, L.post_norm);
+      E.set(3, L.pre_ffn);
+      E.set(4, Xb);
+      E.bytes(5, np);
+      E.rd(s.proj);
+      E.rd(Hb);
+      E.wr(Hb);
+      E.wr(Xb);
+      E.groups(MTLSizeMake(size_t(rows), 1, 1), MTLSizeMake(256, 1, 1));
+    } else if (c.spark) {  // h += o, x = rmsnorm(h) * post_attention_layernorm
       const G4NormParamsHost np{c.D, c.eps, 1.0f, 1};
       E.pipe("sp_add_norm");
       E.set(0, s.proj);
@@ -543,7 +621,21 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
     mlp(L, Xb, Ab, s.proj, rows);
     const bool next = li + 1 < c.L && !last;
     const Buf& w_next = next ? m.layers[size_t(li + 1)].in_norm : (c.spark ? L.post_norm : L.post_ffn);
-    if (c.spark) {  // h += mlp, x = rmsnorm(h) * the next layer's input_layernorm
+    if (c.muse) {  // h += rmsnorm(mlp) * post_feedforward_layernorm (post_eps), x = rmsnorm(h) * the next input_layernorm
+      const MgNormParamsHost np{c.D, c.post_eps, c.eps, next ? 1 : 0};
+      E.pipe("mg_post_norm");
+      E.set(0, s.proj);
+      E.set(1, Hb);
+      E.set(2, L.post_ffn);
+      E.set(3, w_next);
+      E.set(4, s.xn);
+      E.bytes(5, np);
+      E.rd(s.proj);
+      E.rd(Hb);
+      E.wr(Hb);
+      if (next) E.wr(s.xn);
+      E.groups(MTLSizeMake(size_t(rows), 1, 1), MTLSizeMake(256, 1, 1));
+    } else if (c.spark) {  // h += mlp, x = rmsnorm(h) * the next layer's input_layernorm
       const G4NormParamsHost np{c.D, c.eps, 1.0f, next ? 1 : 0};
       E.pipe("sp_add_norm");
       E.set(0, s.proj);
@@ -606,6 +698,15 @@ inline void g4_encode_layers(Model& m, Enc& E, const G4PassIn& P) {
 // Kernels the Gemma 4 path uses (prewarm).
 inline void g4_pipelines(const Model& m, std::vector<std::pair<std::string, int>>& out) {
   const Config& c = m.cfg;
+  if (c.muse) {
+    for (const char* k : {"mg_attn_prep128", "mg_gate", "mg_post_norm", "mg_norm_rows", "mg_softcap_rows", "g4_attention_combine128",
+                          "kv_save", "kv_copy_blocks", "swiglu_f32", "rmsnorm", "gather_rows_f32", "gather_rows_f16"})
+      out.push_back({k, 0});
+    const G4Geom g = g4_geom(c, true);
+    out.push_back({g.kernel, 0});
+    out.push_back({g4_dec_kernel(c, g), 0});
+    return;
+  }
   for (const char* k : {"g4_scale_rows", "softcap_rows", "g4_attn_prep256", "g4_attn_prep512", "g4_post_attn", "g4_post_ffn",
                         "g4_attention_combine256", "g4_attention_combine512", "kv_save", "kv_copy_blocks", "geglu_f32"})
     out.push_back({k, 0});

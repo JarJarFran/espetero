@@ -307,22 +307,9 @@ const ChatMarkers& chat_markers(const Engine& engine) {
   if (engine.info().family == "gemma4") return gemma;
   // MiniCPM5: known by its template's tool-call format (<function name="..."><param name="...">).
   if (minicpm_tool_template(engine.tokenizer().chat_template())) return minicpm_markers();
+  // Muse Glimmer 1.5: messages to recipients, calls in <atem:function_calls>.
+  if (muse_tool_template(engine.tokenizer().chat_template())) return muse_markers();
   return qwen;
-}
-
-json::Value template_special_tokens(const Tokenizer& tok) {
-  // Gemma 4 (spm), LFM2 and MiniCPM5 only: every other family renders without them, as before.
-  const std::string_view pre = tok.pre_tokenizer_name();
-  if (pre != "spm" && pre != "lfm2" && pre != "minicpm5") return json::Value();
-  json::Value o = json::Value::object();
-  auto put = [&](const char* key, int32_t id) {
-    if (id >= 0 && !tok.token_text(id).empty()) o.set(key, std::string(tok.token_text(id)));
-  };
-  put("bos_token", tok.bos_id());
-  put("eos_token", tok.eos_id());
-  put("pad_token", tok.pad_id());
-  put("unk_token", tok.token_id("<unk>"));
-  return o;
 }
 
 // ---------------------------------------------------------------- prepare
@@ -403,15 +390,15 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   if (forced) {
     // The reply starts with the opening of a call in the template's format,
     // which the parser must understand: Qwen's XML calls (parse_tool_calls),
-    // GLM's, DSML or MiniCPM5's (parse_minicpm_tool_calls).
+    // GLM's, DSML, MiniCPM5's (parse_minicpm_tool_calls) or Muse Glimmer's (parse_muse_tool_calls).
     const std::string& src = engine.tokenizer().chat_template();
     const bool dsml = src.find("｜DSML｜") != std::string::npos;
     const bool glm = src.find("<arg_key>") != std::string::npos;
-    if (!dsml && !glm && !minicpm_tool_template(src) &&
+    if (!dsml && !glm && !minicpm_tool_template(src) && !muse_tool_template(src) &&
         (src.find("<tool_call>") == std::string::npos || src.find("<function=") == std::string::npos))
       invalid("tool_choice: forcing a call needs a chat template with <tool_call><function=...>, GLM's "
-              "<tool_call>NAME<arg_key>..., MiniCPM5's <function name=...> or DSML calls; this model's has another "
-              "format (only \"auto\" and \"none\" here)");
+              "<tool_call>NAME<arg_key>..., MiniCPM5's <function name=...>, Muse Glimmer's <atem:function_calls> "
+              "or DSML calls; this model's has another format (only \"auto\" and \"none\" here)");
     if (job.gen.ignore_eos) invalid("tool_choice: a forced call does not take ignore_eos");
   }
   const json::Value* msgs = body.get("messages");
@@ -580,6 +567,15 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   }
   if (engine.options().default_thinking >= 0 && !kwargs.get("enable_thinking"))  // the server's (--thinking)
     kwargs.set("enable_thinking", engine.options().default_thinking == 1);
+  // Muse Glimmer 1.5 always reasons (low, medium, high, xhigh; its template's default xhigh): thinking
+  // off, or an effort of none / minimal, is its lowest level.
+  const bool muse = muse_tool_template(engine.tokenizer().chat_template());
+  if (muse && !kwargs.get("reasoning_effort")) {
+    const json::Value* on = kwargs.get("enable_thinking");
+    const json::Value* e = body.get("reasoning_effort");
+    const std::string asked = e && e->is_string() ? e->as_string() : "";
+    if ((on && on->is_bool() && !on->as_bool()) || asked == "none" || asked == "minimal") kwargs.set("reasoning_effort", "low");
+  }
   if (const json::Value* e = body.get("reasoning_effort"); e && e->is_string() && !kwargs.get("reasoning_effort")) {
     // With thinking off the effort has no say (Qwen4's template refuses an effort beside it).
     const json::Value* on = kwargs.get("enable_thinking");
@@ -654,7 +650,22 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // "\n\n" + the opening (run_chat_stream).
   job.tool_open = chat_markers(engine).tool_open;  // Qwen's <tool_call> or Gemma 4's <|tool_call>
   if (engine.tokenizer().chat_template().find("｜DSML｜") != std::string::npos) job.tool_open = "<｜DSML｜ calls>";
-  if (forced) {
+  if (forced && muse) {
+    // Muse Glimmer 1.5: the reply opens with a reasoning message; generation stops at its <|eom|>,
+    // then a second phase continues with the call's message (muse_forced_call). A sole tool is named.
+    std::string name = choice.mode == ToolChoice::Named ? choice.name : std::string();
+    if (name.empty() && job.tools.is_array() && job.tools.size() == 1) {
+      const json::Value& t = job.tools.as_array()[0];
+      const json::Value* f = t.get("function");
+      name = (f && f->is_object() ? *f : t).get_string("name", "");
+    }
+    const int32_t eom = engine.tokenizer().token_id("<|eom|>");
+    if (eom < 0) invalid("tool_choice: this tokenizer has no <|eom|> token");
+    text += " to=self<|message|>";
+    job.force_after_think = muse_forced_call(name);
+    job.think_end = eom;
+    job.gen.stop_ids.push_back(eom);
+  } else if (forced) {
     // DSML (DeepSeek): the template writes "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"NAME\">\n" after the content.
     const std::string dsml_open = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"";
     const bool dsml = job.tool_open == "<｜DSML｜ calls>";
@@ -685,6 +696,16 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // Structured output (response_format json_object / json_schema): a
   // grammar constrains the reply, after the reasoning when the prompt opens it.
   apply_response_format(engine, body, job, text, true);
+  if (muse && job.gen.constraint) text += " to=user<|message|>";  // the JSON is the answer's body, no reasoning
+  // Muse: the reply continues the prompt's last header ("<|start|>assistant", a forced reasoning
+  // message, a continued answer): muse_reply reads it from there (ReplyText's text of ours).
+  if (muse && job.split_reasoning) {
+    const size_t s = text.rfind("<|start|>");
+    if (s != std::string::npos) {
+      const size_t h = s + std::string("<|start|>").size(), m = text.find("<|message|>", h);
+      job.prefill = m == std::string::npos ? text.substr(h) : text.substr(h, m + std::string("<|message|>").size() - h);
+    }
+  }
   // LingSante: its processor (processing_bailingmm2's _expand_image_tokens) writes "\n" after every
   // <|vision_start|><|image_pad|><|vision_end|> the template renders, before tokenizing.
   if (engine.info().vision && engine.info().family == "bailing_moe_v3_vl") ling_image_newlines(text, plain);
@@ -798,8 +819,8 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // with a system message. A checkpoint there is shared by every
   // conversation with the same system prompt (the "prefix cache").
   g.sys_split = -1;
-  // (A first turn after the BOS token, as Gemma 4's and MiniCPM5's templates write it, counts too.)
-  const size_t t0 = (mk.gemma || mk.minicpm) && !ids.empty() && ids[0] == tok.bos_id() && ids[0] != im_start ? 1 : 0;
+  // (A first turn after the BOS token, as Gemma 4's, MiniCPM5's and Muse's templates write it, counts too.)
+  const size_t t0 = (mk.gemma || mk.minicpm || mk.muse) && !ids.empty() && ids[0] == tok.bos_id() && ids[0] != im_start ? 1 : 0;
   if (im_start >= 0 && ids.size() > t0 && ids[t0] == im_start) {
     const std::vector<int32_t> system = tok.encode(mk.system, false);
     if (t0 + 1 + system.size() <= ids.size() && std::equal(system.begin(), system.end(), ids.begin() + long(t0) + 1))

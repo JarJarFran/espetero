@@ -184,6 +184,7 @@ class Sink : public ActivationSink {
     spark_ = cfg.get_string("model_type", "") == "spark2_5";
     ling_ = cfg.get_string("model_type", "") == "bailing_moe_v3_vl";
     mcp5_ = cfg.get_string("model_type", "") == "minicpm5_moe";
+    muse_ = family::muse_type(cfg.get_string("model_type", "")) || family::muse_type(tc.get_string("model_type", ""));
     n_dense_ = int(tc.get_int("first_k_dense_replace", 0));
     if (mcp5_) {  // MiniCPM5: n_routed_experts; the dense layers lead mlp_layer_types
       nexp_ = int(tc.get_int("n_routed_experts", 0));
@@ -271,6 +272,8 @@ class Sink : public ActivationSink {
                      {P + "linear_attn.in_proj_z", P + "linear_attn.in_proj_b", P + "linear_attn.in_proj_a"});
         else if (q4_)  // (the sparse-attention indexer reads the attention input too)
           add(P + "self_attn.q_proj", X, n, width, {P + "self_attn.k_proj", P + "self_attn.v_proj", P + "self_attn.indexer.index_qk_proj"});
+        else if (muse_)  // Muse Glimmer 1.5: the output gate's projection reads the attention input too
+          add(P + "self_attn.q_proj", X, n, width, {P + "self_attn.k_proj", P + "self_attn.v_proj", P + "self_attn.gate_proj"});
         else add(P + "self_attn.q_proj", X, n, width, {P + "self_attn.k_proj", P + "self_attn.v_proj"});
         break;
       case kHcAttnN:
@@ -476,7 +479,7 @@ class Sink : public ActivationSink {
 
   const CaptureOptions& o_;
   std::vector<bool> linear_;
-  bool moe_ = false, tied_ = false, spark_ = false, q4_ = false, ling_ = false, mcp5_ = false;
+  bool moe_ = false, tied_ = false, spark_ = false, q4_ = false, ling_ = false, mcp5_ = false, muse_ = false;
   int nexp_ = 0, nl_ = 0, n_dense_ = 0;
   std::map<std::string, Dense> dense_;
   std::map<std::string, Experts> experts_;
@@ -498,7 +501,9 @@ void capture(const CaptureOptions& o) {
   const json::Value* tcp = cfg.get("text_config");
   const json::Value& tc = tcp && tcp->is_object() ? *tcp : cfg;
   const std::string mt = cfg.get_string("model_type", "");
-  const bool bos = mt == "gemma4" || mt == "gemma4_text";
+  // (Muse Glimmer 1.5's template starts with <|begin_of_text|> too.)
+  const bool bos = mt == "gemma4" || mt == "gemma4_text" || family::muse_type(mt) ||
+                   family::muse_type(tc.get_string("model_type", ""));
   const int32_t bos_id = int32_t(tc.get_int("bos_token_id", cfg.get_int("bos_token_id", 2)));
   const int body = bos ? o.ctx - 1 : o.ctx;
   // The sources' tokens, joined. A source written SRC@N gives at most N whole windows of its own
