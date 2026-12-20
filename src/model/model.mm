@@ -493,7 +493,7 @@ class MetalModel final : public NativeModel {
     I.end_ids = m.cfg.eos_ids;  // Gemma 4: <eos>, <turn|>, <|tool_response>
     if (m.cfg.q3moe) I.family = m.cfg.mcp5 ? "minicpm5_moe" : "qwen3_omni_moe";
     if (m.cfg.gemma) {
-      I.family = m.cfg.spark ? "spark2_5" : "gemma4";
+      I.family = m.cfg.muse ? "muse_glimmer" : m.cfg.spark ? "spark2_5" : "gemma4";
       I.kv_heads = c.Hkv_g;  // the paged pool's (global layers'); the sliding layers' rings are slot state
     }
     if (m.cfg.lfm2) I.family = "lfm2";
@@ -514,6 +514,7 @@ class MetalModel final : public NativeModel {
       I.vision_patch_dim = m.vis.c.patch_dim();
       I.vision_temporal = m.vis.c.tps;
       if (m.vis.c.minicpm) I.vision_layout = "minicpm";
+      if (m.vis.c.muse) I.vision_layout = "muse";
     }
     json::Value d = json::Value::object();
     if (c.lfm2) {

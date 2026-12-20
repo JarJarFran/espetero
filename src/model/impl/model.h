@@ -318,6 +318,8 @@ struct Vision {
   Buf mnw, mnb, inv_freq;
   Buf pnw, pnb;             // MiniCPM-OCR: the merger's pre_norm over each 2x2 merged row (fp32 [4 D])
   Buf std_bias, std_scale;  // Gemma 4 (standardize)
+  Buf lpw, lpb;             // Muse Glimmer: ln_pre (fp32 [D])
+  HW m3;                    // Muse Glimmer: vision_projection (m1, m2: the adapter's fc1 and fc2)
   Mat proj;                 // Gemma 4: embed_vision's projection to the language model's width
   // Gemma 4 unified (no blocks): patch_ln1, patch_ln2 and pos_norm weights
   // and biases (fp32); `patch` is patch_dense with its bias, `pos` the
@@ -334,6 +336,7 @@ struct VScratch {
   id<MTLBuffer> pix, x, xn, qkv, q, k, v, o, act, mact, out;
   id<MTLBuffer> pidx, pw, hw, seg, dst_rows;
   id<MTLBuffer> ds;  // DeepStack features [n][merged rows][out] fp32 (Qwen3-Omni)
+  id<MTLBuffer> seg2;  // Muse Glimmer: each row's attention window [start, end)
 };
 
 // Multi-token prediction head (HF mtp.*, GGUF nextn): one full-attention

@@ -5,6 +5,7 @@
 // the model generated as tokens (MarkerToken, ReplyText) and Qwen / DeepSeek
 // tool calls; apart from chat.cpp so they are tested without the engine
 // (tests/reply_test.cpp).
+#include <algorithm>
 #include <random>
 #include <string>
 #include <vector>
@@ -146,11 +147,16 @@ ReplyText::ReplyText(const Tokenizer& tok, const ChatMarkers& mk, std::string to
       reasoning_open_(reasoning_open),
       split_(split),
       close_mark_(marker_token(tok, mk.think_close)),
-      tool_mark_(marker_token(tok, tool_open_)) {}
+      tool_mark_(marker_token(tok, tool_open_)) {
+  if (mk.muse)
+    for (const std::string& t : muse_control_tokens())
+      if (const int32_t id = tok.token_id(t); id >= 0) ctl_ids_.push_back(id);
+}
 
 void ReplyText::note(int32_t id, size_t at) {
   if (id == close_mark_.anchor && at >= close_mark_.anchor_off) close_raw_.push_back(at - close_mark_.anchor_off);
   if (id == tool_mark_.anchor && at >= tool_mark_.anchor_off) tool_raw_.push_back(at - tool_mark_.anchor_off);
+  if (!ctl_ids_.empty() && std::find(ctl_ids_.begin(), ctl_ids_.end(), id) != ctl_ids_.end()) ctl_raw_.push_back(at);
 }
 
 void ReplyText::add(int32_t id) {
@@ -181,6 +187,16 @@ ReplyText::View ReplyText::view(bool final_view) const {
     return to;
   };
   size_t content_at = 0;
+  if (split_ && mk_.muse) {  // messages by recipient; the calls' bodies are where muse_reply put them
+    const std::vector<size_t> marks = map(ctl_raw_);
+    MuseReply r = muse_reply(text, ctl_ids_.empty() ? nullptr : &marks);
+    v.reasoning = std::move(r.reasoning);
+    v.content = std::move(r.content);
+    v.held += r.held;
+    v.anchored = true;
+    v.tool_at = std::move(r.tool_at);
+    return v;
+  }
   if (split_) {
     const std::vector<size_t> close_at = map(close_raw_);
     Split sp = split_reasoning(text, reasoning_open_, mk_, close_mark_.anchor >= 0 ? &close_at : nullptr);
@@ -200,11 +216,17 @@ ReplyText::View ReplyText::view(bool final_view) const {
 }
 
 size_t ReplyText::calls_start(const View& v, const std::string& content) const {
+  if (mk_.muse && v.anchored) {  // a message to a function: its body is a call from its first byte
+    for (size_t p : v.tool_at)
+      if (p <= content.size()) return p;
+    return std::string::npos;
+  }
   return find_marker(content, tool_open_, v.calls_at());
 }
 
 std::string ReplyText::parse_calls(const View& v, const std::string& content, const json::Value& tools,
                                    json::Value& calls) const {
+  if (mk_.muse) return parse_muse_tool_calls(content, tools, calls, v.calls_at());
   return mk_.gemma     ? parse_gemma_tool_calls(content, calls, v.calls_at())
          : mk_.mistral ? parse_mistral_tool_calls(content, calls, v.calls_at())
                        : parse_tool_calls(content, tools, calls, v.calls_at());
@@ -249,6 +271,23 @@ std::string parse_mistral_tool_calls(const std::string& content, json::Value& ca
   }
   if (out.size()) calls = std::move(out);
   return calls.is_null() ? content : before;
+}
+
+json::Value template_special_tokens(const Tokenizer& tok) {
+  // Gemma 4 (spm), LFM2, MiniCPM5 and Muse Glimmer 1.5 (o200k, known by its template) only: every
+  // other family renders without them, as before.
+  const std::string_view pre = tok.pre_tokenizer_name();
+  if (pre != "spm" && pre != "lfm2" && pre != "minicpm5" && !muse_tool_template(tok.chat_template()))
+    return json::Value();
+  json::Value o = json::Value::object();
+  auto put = [&](const char* key, int32_t id) {
+    if (id >= 0 && !tok.token_text(id).empty()) o.set(key, std::string(tok.token_text(id)));
+  };
+  put("bos_token", tok.bos_id());
+  put("eos_token", tok.eos_id());
+  put("pad_token", tok.pad_id());
+  put("unk_token", tok.token_id("<unk>"));
+  return o;
 }
 
 // ---------------------------------------------------------------- tools

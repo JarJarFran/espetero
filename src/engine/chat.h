@@ -186,10 +186,35 @@ struct ChatMarkers {
   bool inkling = false;  // Inkling 2: every part of a reply is "<|message_model|><|content_KIND|>...<|end_message|>"
   bool minicpm = false;  // MiniCPM5: calls are <function name="...">...</function> (parse_minicpm_tool_calls); BOS first
   bool mistral = false;  // Mistral tekken (NemoChonk): the model opens [THINK] itself; calls [TOOL_CALLS]NAME[ARGS]JSON
+  bool muse = false;     // Muse Glimmer 1.5: a reply is messages by recipient (muse_reply); BOS first
 };
 const ChatMarkers& chat_markers(const Engine& engine);
 // MiniCPM5's: Qwen's reasoning block and turns, tool calls opened by its "<function" token.
 const ChatMarkers& minicpm_markers();
+
+// Muse Glimmer 1.5 (muse_tools.cpp): known by its template's <atem:function_calls> and
+// "<|start|>assistant"; its turns ("<|start|>" "assistant", "<|start|>" "system") and calls.
+bool muse_tool_template(const std::string& src);
+const ChatMarkers& muse_markers();
+// The control tokens that structure a reply: <|start|>, <|message|>, <|eom|>, <|eot|>, <|end_of_text|>.
+const std::vector<std::string>& muse_control_tokens();
+// A reply's messages read by recipient: "self" is reasoning, "user" and "commentary" content, any
+// other name a function, whose body (a call) joins the content at `tool_at`. `marks` (sorted): where
+// the model generated the control tokens (null: anywhere). A header whose recipient is still being
+// written is held back (`held` bytes at the end of `text`).
+struct MuseReply {
+  std::string reasoning, content;
+  size_t held = 0;
+  std::vector<size_t> tool_at;
+  std::vector<std::string> tool_to;
+};
+MuseReply muse_reply(const std::string& text, const std::vector<size_t>* marks);
+// The calls in `content` (its <atem:function_calls> blocks at `at_ok`, null: anywhere); the text before them.
+std::string parse_muse_tool_calls(const std::string& content, const json::Value& tools, json::Value& calls,
+                                  const std::vector<size_t>* at_ok);
+// A forced call after the reasoning message: "<|start|>assistant to=NAME<|message|>" and the call's
+// opening, or "<|start|>assistant to=" (the model names one of the tools) when `name` is empty.
+std::string muse_forced_call(const std::string& name);
 
 // `s` with invalid UTF-8 replaced by U+FFFD (the text layer only emits whole characters).
 std::string sanitize_utf8(std::string_view s);
@@ -245,13 +270,16 @@ class ReplyText {
   MarkerToken close_mark_, tool_mark_;
   std::string raw_;
   std::vector<size_t> close_raw_, tool_raw_;  // offsets in raw_ where the markers' tokens were generated
+  std::vector<int32_t> ctl_ids_;              // Muse: its control tokens (muse_control_tokens)
+  std::vector<size_t> ctl_raw_;               // Muse: offsets in raw_ where they were generated
 };
 
 // The special tokens a chat template sees, as transformers passes its
 // special_tokens_map (bos_token, eos_token, unk_token, pad_token). Gemma 4's
-// tokenizers, LFM2's and MiniCPM5's (their templates start with
-// {{ bos_token }}); null for every other family (the Qwen3.5 family,
-// DeepSeek, ...), whose templates render exactly as before.
+// tokenizers, LFM2's, MiniCPM5's and Muse Glimmer 1.5's (their templates
+// start with {{ bos_token }}); null for every other family (the Qwen3.5
+// family, DeepSeek, ...), whose templates render exactly as before. (In
+// reply.cpp: no engine needed.)
 json::Value template_special_tokens(const Tokenizer& tok);
 
 }  // namespace espetero

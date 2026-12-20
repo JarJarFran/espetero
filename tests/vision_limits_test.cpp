@@ -398,6 +398,67 @@ void test_minicpm() {
 
 }  // namespace
 
+// Muse Glimmer's processor: target sizes of MuseGlimmerImageProcessor's smart_resize (computed with
+// CPython 3.11; ties between equally close grids go to the first in list(set(...)) order, e.g. a
+// 1000 x 1000 photo becomes 1008 x 1008, not 980 x 980), the patch rows (raster order, columns
+// (temporal, channel, y, x), (byte - 127.5) / 127.5) and the <|image_start|> / <|image_end|> expansion.
+void test_muse() {
+  struct Case {
+    int h, w, tokens, th, tw;
+  };
+  const Case cases[] = {{560, 840, 4096, 560, 840},    {980, 420, 4096, 980, 420},    {1000, 1000, 4096, 1008, 1008},
+                        {1000, 1000, 1280, 980, 980},  {1024, 1024, 4096, 1036, 1036}, {3024, 4032, 4096, 1540, 2044},
+                        {3024, 4032, 1280, 868, 1148}, {4032, 3024, 167, 420, 308},    {100, 100, 4096, 112, 112},
+                        {7, 7, 4096, 28, 28},          {1, 5000, 4096, 28, 5012},      {5000, 1, 4096, 5012, 28},
+                        {30, 4000, 1280, 28, 3976},    {1080, 1920, 1280, 728, 1316},  {720, 1280, 4096, 728, 1288},
+                        {512, 512, 1280, 532, 532},    {2000, 3000, 1280, 812, 1232},  {777, 333, 1280, 784, 336},
+                        {28, 28, 4096, 28, 28},        {1500, 1500, 1280, 980, 980},   {1200, 1200, 1280, 980, 980},
+                        {640, 480, 167, 420, 308},     {4000, 30, 4096, 3976, 28}};
+  for (const Case& c : cases) {
+    Spec s;
+    s.set_muse(int64_t(c.tokens) * 784, c.tokens);
+    check(s.max_tokens == c.tokens, "muse max_tokens from the budget");
+    const auto [h, w] = muse_resize(c.h, c.w, s);
+    check(h == c.th && w == c.tw, "muse_resize " + size_str(c.w, c.h) + " at " + std::to_string(c.tokens) + ": " +
+                                      size_str(w, h) + ", expected " + size_str(c.tw, c.th));
+    const auto g = grid_for(c.h, c.w, s);
+    check(g[0] == 1 && g[1] == c.th / 14 && g[2] == c.tw / 14, "muse grid_for " + size_str(c.w, c.h));
+  }
+  {
+    Spec s;
+    s.set_muse(1003520, 4096);
+    check(s.max_tokens == 1280, "muse: 1003520 pixels allow 1280 tokens");
+    s.set_muse(1003520 * 8, 4096);
+    check(s.max_tokens == 4096, "muse: max_image_tokens caps the budget");
+  }
+  RGBImage img;
+  img.width = 84;
+  img.height = 56;
+  img.rgb.resize(size_t(84) * 56 * 3);
+  for (size_t i = 0; i < img.rgb.size(); ++i) img.rgb[i] = uint8_t((i * 7) % 251);
+  Spec s;
+  s.set_muse(1003520);
+  const Prepared p = preprocess(img, s);  // already 56 x 84: no resize
+  check(p.grid_t == 1 && p.grid_h == 4 && p.grid_w == 6 && p.pixels.size() == size_t(24) * 1176, "muse patch grid");
+  bool ok = true;
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 6; ++j)
+      for (int t = 0; t < 2; ++t)
+        for (int c = 0; c < 3; ++c)
+          for (int y = 0; y < 14; ++y)
+            for (int x = 0; x < 14; ++x) {
+              const uint8_t v = img.rgb[((size_t(i) * 14 + y) * 84 + size_t(j) * 14 + x) * 3 + c];
+              const float want = (float(v) - 127.5f) / 127.5f;
+              ok &= p.pixels[size_t(i * 6 + j) * 1176 + size_t(((t * 3 + c) * 14 + y) * 14 + x)] == want;
+            }
+  check(ok, "muse patch rows: raster order, (temporal, channel, y, x), (byte - 127.5) / 127.5");
+  s.image_token_id = 9;
+  s.vision_start_id = 7;
+  s.vision_end_id = 8;
+  const std::vector<int32_t> ex = expand_image_tokens({5, 9, 6}, {{1, 4, 6}}, s);
+  check(ex == std::vector<int32_t>({5, 7, 9, 9, 9, 9, 9, 9, 8, 6}), "muse expansion: start, 6 tokens, end");
+}
+
 int main() {
   std::printf("image bombs\n");
   test_bombs();  // first: the peak-memory check needs a low peak to start from
@@ -408,6 +469,8 @@ int main() {
   test_real_files();
   std::printf("gemma 4 processor\n");
   test_gemma();
+  std::printf("muse glimmer processor\n");
+  test_muse();
   std::printf("minicpm-ocr processor\n");
   test_minicpm();
   std::printf("%d checks, %d failures\n", checks, failures);

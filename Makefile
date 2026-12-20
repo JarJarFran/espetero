@@ -155,13 +155,14 @@ $(BUILD)/tok_load_test: tests/tok_load_test.cpp $(patsubst src/%.cpp,$(BUILD)/ob
 # Gemma 4 without a GPU: config parsing, its tool-call format, hidden-state heads.
 # Special tokens in request text and chat markers in replies (no model files).
 $(BUILD)/reply_test: tests/reply_test.cpp $(BUILD)/obj/engine/reply.o $(BUILD)/obj/engine/gemma_tools.o $(BUILD)/obj/engine/glm_tools.o \
+                     $(BUILD)/obj/engine/muse_tools.o \
                      $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
 
 # MiniCPM5 without a GPU: its tool-call format (minicpm_tools.cpp), round trips through its template, and on its
 # tokenizer (a cached snapshot, else skipped) prompt ids against transformers' and a streamed reply.
 $(BUILD)/minicpm_test: tests/minicpm_test.cpp $(BUILD)/obj/engine/minicpm_tools.o $(BUILD)/obj/engine/reply.o \
-                       $(BUILD)/obj/engine/gemma_tools.o $(BUILD)/obj/engine/glm_tools.o \
+                       $(BUILD)/obj/engine/gemma_tools.o $(BUILD)/obj/engine/glm_tools.o $(BUILD)/obj/engine/muse_tools.o \
                        $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
 
@@ -176,6 +177,13 @@ $(BUILD)/tekken_check: tests/tekken_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/
 
 # Qwen4-35B-A3B prompt ids against its model card's (not part of `make test`): build/qwen4_tok_check MODEL_DIR
 $(BUILD)/qwen4_tok_check: tests/qwen4_tok_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
+
+# Muse Glimmer 1.5 chat template and tokenizer against transformers (not part of `make test`):
+# build/muse_glimmer_tok_check MODEL_DIR CASES.json (tools/dev/muse_glimmer_render.py writes CASES.json)
+$(BUILD)/muse_glimmer_tok_check: tests/muse_glimmer_tok_check.cpp $(BUILD)/obj/engine/reply.o $(BUILD)/obj/engine/muse_tools.o \
+                                   $(BUILD)/obj/engine/gemma_tools.o $(BUILD)/obj/engine/glm_tools.o \
+                                   $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
 
 $(BUILD)/gemma_test: tests/gemma_test.cpp $(BUILD)/obj/engine/gemma_tools.o $(BUILD)/obj/engine/hidden_head.o $(BUILD)/obj/engine/pplx.o $(BUILD)/json.o

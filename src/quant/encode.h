@@ -69,8 +69,9 @@ const EncOpts& enc_opts();
 std::string enc_opts_str(const EncOpts& o);
 
 // Smallest eigenvalue of a symmetric matrix given by its upper triangle (row-major [C][C], scaled by
-// `scale`; the largest in *lmax), or NaN when its double-precision Cholesky succeeds (definite: not
-// computed). For the capture's definiteness check.
+// `scale`; the largest in *lmax), or NaN when the double-precision Cholesky of the matrix plus
+// 1e-9 x its mean eigenvalue on the diagonal succeeds (no eigenvalue below minus that: not computed).
+// For the capture's definiteness check.
 double hessian_min_eig_if_indefinite(const float* upper, int C, double scale, double* lmax);
 
 // Calibration statistics of one matrix's input (pointers into the mapped

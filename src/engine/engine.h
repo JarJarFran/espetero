@@ -340,8 +340,10 @@ class Engine {
     return l == "deepseek" || l == "pixtral";
   }
   bool gemma_vision() const { return model_->info().vision && model_->info().family == "gemma4"; }
+  // Muse Glimmer: <|patch|> placeholders, <|image_start|> / <|image_end|> around each run, plain positions.
+  bool muse_vision() const { return model_->info().vision && model_->info().vision_layout == "muse"; }
   // Tokens an image's run takes beside its soft tokens (Gemma 4: the <|image> / <image|> pair).
-  int image_wrap() const { return gemma_vision() ? 2 : 0; }
+  int image_wrap() const { return gemma_vision() || muse_vision() ? 2 : 0; }
   std::vector<int32_t> end_ids;  // tokens that end a generation
 
   // ---- decisions (blocking; thread-safe)
@@ -486,6 +488,7 @@ class Engine {
   std::unique_ptr<d1::Release> d1_;
   std::unique_ptr<vision::Lfm2Spec> lfm2_spec_;  // LFM2-VL image processor
   std::unique_ptr<vision::MinicpmSpec> minicpm_spec_;  // MiniCPM-OCR image processor
+  int muse_max_tokens_ = 4096;  // Muse Glimmer: processor_config.json's max_image_tokens
   struct EmbedJob;  // embed.cpp
   std::deque<std::shared_ptr<EmbedJob>> embed_jobs_;
   std::vector<float> embed_hidden_;  // a pass's hidden rows

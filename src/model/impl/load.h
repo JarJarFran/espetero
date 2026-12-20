@@ -750,6 +750,7 @@ inline std::string find_mmproj(const std::string& gguf_path) {
 #include "ling_load.h"
 #include "minicpm_load.h"
 #include "minicpm5_load.h"
+#include "muse_glimmer_load.h"
 
 namespace espetero::native {
 
@@ -894,6 +895,37 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     m.cfg = config_from_spark(src.config());
     load_spark(m, src);
     return;
+  }
+  {  // Muse Glimmer 1.5 (muse_glimmer_load.h): HF BF16 or EQ, no drafting head in the checkpoint
+    const json::Value& cfg = src.config();
+    const json::Value* tc = cfg.get("text_config");
+    if (is_muse_type(cfg.get_string("model_type", "")) ||
+        (tc && tc->is_object() && is_muse_type(tc->get_string("model_type", "")))) {
+      if (!mtp.empty() && mtp != "none") fail("--mtp: Muse Glimmer has no MTP head (prompt lookup drafts only)");
+      if (!lora.empty()) no_lora("a Muse Glimmer checkpoint");
+      m.format = cfg.get("quantization") ? "mlx" : "hf";
+      m.cfg = config_from_muse(cfg);
+      // generation_config.json's end tokens: <|end_of_text|> and <|eot|>, which ends every turn
+      // (config.json names the first only).
+      if (file_exists(path + "/generation_config.json")) {
+        const json::Value gc = json::parse(read_file(path + "/generation_config.json"));
+        const json::Value* e = gc.get("eos_token_id");
+        auto add = [&](const json::Value& x) {
+          if (x.is_int() && std::find(m.cfg.eos_ids.begin(), m.cfg.eos_ids.end(), int(x.as_int())) == m.cfg.eos_ids.end())
+            m.cfg.eos_ids.push_back(int(x.as_int()));
+        };
+        if (e && e->is_int()) add(*e);
+        else if (e && e->is_array())
+          for (const json::Value& x : e->as_array()) add(x);
+      }
+      load_muse(m, src);
+      // the perception encoder: the release's model.vision_*, or espetero quantize's vision_* (BF16)
+      if (want_vision && (src.has("model.vision_tower.ln_pre.weight") || src.has("vision_tower.ln_pre.weight"))) {
+        const VisionConfig vc = vision_from_muse(cfg);
+        if (vc.present) load_muse_vision(m, src, vc, src.has("model.vision_tower.ln_pre.weight") ? "model." : "");
+      }
+      return;
+    }
   }
   {  // Gemma 4 (no drafting head), with its vision tower when the checkpoint has one
     const json::Value& cfg = src.config();

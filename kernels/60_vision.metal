@@ -459,6 +459,7 @@ kernel void vit_attention2(
 INSTANTIATE_VIT_ATTN2(64)
 INSTANTIATE_VIT_ATTN2(72)
 INSTANTIATE_VIT_ATTN2(80)
+INSTANTIATE_VIT_ATTN2(96)
 // Head size 128 (NemoChonk's Pixtral encoder): 32-key blocks only (a 64-key block's tiles exceed 32 KB).
 template [[host_name("vit_attention2_128")]] kernel void vit_attention2<128, 32>(
     device const half*, device const half*, device const half*, device const int2*, device half*,
@@ -635,6 +636,7 @@ kernel void vit_attention5(
 INSTANTIATE_VIT_ATTN5(64)
 INSTANTIATE_VIT_ATTN5(72)
 INSTANTIATE_VIT_ATTN5(80)
+INSTANTIATE_VIT_ATTN5(96)
 
 #define INSTANTIATE_VIT_ATTN(HD)                                                   \
   template [[host_name("vit_attention_" #HD)]] kernel void vit_attention<HD>(     \
@@ -645,3 +647,4 @@ INSTANTIATE_VIT_ATTN5(80)
 INSTANTIATE_VIT_ATTN(64)
 INSTANTIATE_VIT_ATTN(72)
 INSTANTIATE_VIT_ATTN(80)
+INSTANTIATE_VIT_ATTN(96)
