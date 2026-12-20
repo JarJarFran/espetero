@@ -696,7 +696,9 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // Structured output (response_format json_object / json_schema): a
   // grammar constrains the reply, after the reasoning when the prompt opens it.
   apply_response_format(engine, body, job, text, true);
-  if (muse && job.gen.constraint) text += " to=user<|message|>";  // the JSON is the answer's body, no reasoning
+  // Muse: the JSON is the answer's body, no reasoning; a reasoning budget of 0 opens the answer the same way
+  // (its reasoning is a message of its own, with no single closing token to cut a longer budget at).
+  if (muse && (job.gen.constraint || (budget == 0 && !forced && !job.continued))) text += " to=user<|message|>";
   // Muse: the reply continues the prompt's last header ("<|start|>assistant", a forced reasoning
   // message, a continued answer): muse_reply reads it from there (ReplyText's text of ours).
   if (muse && job.split_reasoning) {

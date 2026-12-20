@@ -55,8 +55,9 @@ No MTP head (prompt-lookup drafts), no verify-commit (Gemma 4's rule).
   `tool_choice` `"required"` or a named function: the reply opens with a reasoning message, generation stops at
   its `<|eom|>`, then continues with the call's message (`muse_forced_call`; a sole tool is named).
 - Reasoning effort: `low`, `medium`, `high`, `xhigh` (the template's default). The model always reasons:
-  `enable_thinking: false`, `reasoning_effort` `none` or `minimal` map to `low`; `max` to `xhigh`. The reasoning
-  budget (`--reasoning-budget`) does not apply (no single closing token).
+  `enable_thinking: false`, `reasoning_effort` `none` or `minimal` map to `low`; `max` to `xhigh`. A reasoning
+  budget of 0 (`--reasoning-budget 0`, a request's `reasoning_budget_tokens`) opens the answer message in the
+  prompt, as JSON output does: no reasoning. Other budgets do not apply (no single closing token).
 - JSON output (`response_format`): the prompt opens the answer message (` to=user<|message|>`), the grammar
   applies from the first token, no reasoning.
 - The template (9 cases: system, efforts, escapes, image, tools, parallel calls, schemas, no generation prompt)
@@ -138,7 +139,15 @@ M1 Max 64 GB, exclusive gputurn run, Espetero 8269fb5, 19 Dec 2026 (`bench_nativ
 | `eq4` (20.8 GB) | 144 / 154 / 140 / 144 / 132 tok/s | 15.2 / 16.0 / 15.2 / 14.7 tok/s | 38 / 101 tok/s |
 | 8-bit affine (33.4 GB) | 146 / 156 / 145 / 146 / 134 tok/s | 10.7 / 10.8 / 10.4 / 10.1 tok/s | 30 / 90 tok/s |
 
-Decode is bound by the bytes each token reads: the EQ4 decoder's 16.9 GB at about 260 GB/s, the 8-bit one's
-29.6 GB at about 320 GB/s. Prefill is bound by compute (the same ~150 tok/s at both widths). Qwen3.8-27B
-(MLX 4-bit, dense) decodes at 14.2 tok/s on the same Mac. There are no drafts yet: the DFlash drafter
+M4 Max 128 GB (studio), exclusive gputurn run, the same build and commands, 20 Dec 2026:
+
+| File | Prefill 128 / 1K / 4K / 8K / 32K tokens | Decode, 1 sequence, context 128 / 1K / 8K / 32K | Decode, 4 / 16 sequences (total) |
+|:--|--:|--:|--:|
+| `eq4` (20.8 GB) | 272 / 294 / 289 / 283 / 261 tok/s | 27 / 26.3 / 25.8 / 25.3 tok/s | 92 / 219 tok/s |
+| 8-bit affine (33.4 GB) | 256 / 286 / 282 / 276 / 255 tok/s | 17 / 16.7 / 16.4 / 16.2 tok/s | 65 / 197 tok/s |
+
+Decode is bound by the bytes each token reads: the EQ4 decoder's 16.9 GB at about 260 GB/s on the M1 Max and
+460 GB/s on the M4 Max, the 8-bit one's 29.6 GB at about 320 and 500 GB/s. Prefill is bound by compute (the
+same ~150 tok/s at both widths on the M1 Max, ~290 on the M4 Max). Qwen3.8-27B (MLX 4-bit, dense) decodes at
+14.2 tok/s on the M1 Max and 30.1 on the M4 Max. There are no drafts yet: the DFlash drafter
 (`-assistant`) is not ported.
