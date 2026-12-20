@@ -206,6 +206,24 @@ inline int deepseek_run(int n_llm_h, int n_llm_w) { return n_llm_h * (n_llm_w + 
 // bf16, patches [grid_h * grid_w][3][patch][patch] in reading order (grid in patches).
 Prepared preprocess_deepseek(const RGBImage& image, int patch, int down, int max_tokens, int64_t min_pixels);
 
+// ---- Pixtral images (mistral_common ImageEncoder: Mistral 3, NemoChonk) ---------
+// The token grid {rows, cols} of a width x height image: sides scaled down to at
+// most max_side (aspect kept, Python round, at least 1) and covered by cells of
+// patch * merge pixels. max_pixels > 0 (a server budget, not mistral_common's) also
+// scales the image down to about that many pixels, in the same single resize.
+std::array<int, 2> pixtral_plan(int width, int height, int patch, int merge, int max_side, int64_t max_pixels = 0);
+// Tokens of the run: rows * (cols + 1) ([IMG] x cols, then [IMG_BREAK]; [IMG_END] last).
+inline int pixtral_run(int rows, int cols) { return rows * (cols + 1); }
+// cv2.resize(INTER_AREA) of the float32 RGB image to the plan's cells, (x / 255 -
+// mean) / std with CLIP's statistics, patches [grid_h * grid_w][3][patch][patch]
+// in reading order (grid in patches). Alpha is not composited over white as
+// mistral_common does: the decoder drops it.
+Prepared preprocess_pixtral(const RGBImage& image, int patch, int merge, int max_side, int64_t max_pixels = 0);
+// OpenCV's INTER_AREA resize of an interleaved float32 image (cn channels), as cv::resize
+// computes it without IPP / OpenCL: area averaging when both sides shrink, otherwise
+// bilinear with area coefficients. Exposed for tests.
+std::vector<float> resize_area(const float* src, int sw, int sh, int cn, int dw, int dh);
+
 // Digest of a grid and its pixel rows: BLAKE2b-128 over a header and the
 // BLAKE2b-256 digests of 256 KiB chunks of the little-endian float32 pixels
 // (chunks hashed in parallel):

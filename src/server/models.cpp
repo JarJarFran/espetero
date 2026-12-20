@@ -1090,6 +1090,23 @@ Footprint footprint_local(const std::string& path0, const std::string& mmproj, c
   while (path.size() > 1 && path.back() == '/') path.pop_back();
   struct stat st;
   if (::stat(path.c_str(), &st) != 0) throw std::runtime_error(path + ": no such file or directory");
+  if (S_ISDIR(st.st_mode) && read_text(path + "/config.json").empty() && !read_text(path + "/params.json").empty()) {
+    // Mistral's consolidated checkpoint (NemoChonk, impl/nemochonk_model.h): its files as they are on disk; the
+    // memory check is left to the loader (the geometry is not one models.h knows).
+    Footprint f;
+    f.format = "Mistral consolidated";
+    f.quant = "MXFP4 experts, bf16 trunk (MXFP8 at load)";
+    int n = 0;
+    for (const std::string& e : entries(path))
+      if (ends_with(e, ".safetensors")) {
+        f.disk += std::max<int64_t>(0, file_size(path + "/" + e));
+        ++n;
+      }
+    f.weights = f.base = f.disk;
+    f.arch = "nemochonk";
+    f.what = std::to_string(n) + (n == 1 ? " weight file" : " weight files");
+    return f;
+  }
   if (S_ISDIR(st.st_mode)) {
     const std::string text = read_text(path + "/config.json");
     if (text.empty()) throw std::runtime_error(path + ": no config.json");

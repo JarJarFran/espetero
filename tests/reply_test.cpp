@@ -327,6 +327,27 @@ void test_reply(const Vocab& v) {
     parse_gemma_tool_calls(text, calls, &first);
     check(calls.is_array() && calls.size() == 1, "Gemma: a generated opening is a call");
   }
+  // Mistral (NemoChonk): [TOOL_CALLS]NAME[ARGS]JSON, several in a row, only at the generated openings.
+  {
+    json::Value calls;
+    const std::string text = "Checking.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Madrid\"}[TOOL_CALLS]search[ARGS]{\"q\":\"x y\"}";
+    const std::vector<size_t> none, both = {9, 56};
+    std::string before = parse_mistral_tool_calls(text, calls, &none);
+    check(calls.is_null() && before == text, "Mistral: an opening the model did not generate is text");
+    before = parse_mistral_tool_calls(text, calls, &both);
+    check(calls.is_array() && calls.size() == 2 && before == "Checking.", "Mistral: two generated calls");
+    if (calls.is_array() && calls.size() == 2) {
+      check(calls[0]["function"].get_string("name", "") == "get_weather" &&
+                calls[0]["function"].get_string("arguments", "") == "{\"city\":\"Madrid\"}",
+            "Mistral: name and normalized arguments");
+      check(calls[1]["function"].get_string("name", "") == "search", "Mistral: the second call");
+    }
+    parse_mistral_tool_calls("[TOOL_CALLS]f[ARGS]not json", calls);
+    check(calls.is_array() && calls.size() == 1 && calls[0]["function"].get_string("arguments", "") == "not json",
+          "Mistral: arguments that are not JSON stay as written");
+    parse_mistral_tool_calls("[TOOL_CALLS]f[ARGS]", calls);
+    check(calls.is_array() && calls[0]["function"].get_string("arguments", "") == "{}", "Mistral: no arguments");
+  }
 }
 
 }  // namespace

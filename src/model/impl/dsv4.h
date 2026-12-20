@@ -176,11 +176,12 @@ struct Ckpt {
     for (int fd : fds_nc) ::close(fd);
   }
   // partial: files not downloaded yet are skipped (development: the first layers only).
-  void open(const std::string& d, bool partial = false) {
+  // index: the index file's name (Mistral's consolidated checkpoints: consolidated.safetensors.index.json).
+  void open(const std::string& d, bool partial = false, const std::string& index = "model.safetensors.index.json") {
     dir = d;
-    const json::Value idx = json::parse(read_file(dir + "/model.safetensors.index.json"));
+    const json::Value idx = json::parse(read_file(dir + "/" + index));
     const json::Value* wm = idx.get("weight_map");
-    if (!wm || !wm->is_object()) fail(dir + ": model.safetensors.index.json has no weight_map");
+    if (!wm || !wm->is_object()) fail(dir + ": " + index + " has no weight_map");
     std::unordered_map<std::string, int> fid;
     for (const json::Value& f : wm->as_object().vals)
       if (!fid.count(f.as_string())) {

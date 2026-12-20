@@ -170,6 +170,10 @@ $(BUILD)/minicpm_test: tests/minicpm_test.cpp $(BUILD)/obj/engine/minicpm_tools.
 $(BUILD)/plain_ids_check: tests/plain_ids_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
 
+# Mistral tekken.json (NemoChonk) against mistral_common (not part of `make test`): tests/tekken_check.py
+$(BUILD)/tekken_check: tests/tekken_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
+
 # Qwen4-35B-A3B prompt ids against its model card's (not part of `make test`): build/qwen4_tok_check MODEL_DIR
 $(BUILD)/qwen4_tok_check: tests/qwen4_tok_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
@@ -215,6 +219,10 @@ $(BUILD)/glm5_run: tests/glm5_run.mm $(BUILD)/kernels_src.h $(BUILD)/json.o $(MO
 # Inkling 2 (inkling2_loop) development driver: per-token NLL over token windows (docs/inkling2.md)
 $(BUILD)/inkling2_run: tests/inkling2_run.mm $(BUILD)/kernels_src.h $(BUILD)/json.o $(MODEL_HDRS)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/inkling2_run.mm $(BUILD)/json.o $(FRAMEWORKS) -o $@
+
+# NemoChonk development driver: build/nemochonk_run MODEL_DIR IDS_FILE OUT_DIR|- [blocks] [split] (tools/nemochonk_ref.py's case)
+$(BUILD)/nemochonk_run: tests/nemochonk_run.mm $(BUILD)/kernels_src.h $(BUILD)/json.o $(MODEL_HDRS)
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -I$(BUILD) tests/nemochonk_run.mm $(BUILD)/json.o $(FRAMEWORKS) -o $@
 
 # GLM-5.3-Flash loader skeleton without a GPU: config and checkpoint index on a (fake) checkpoint directory
 # (python3 -I tests/ref/glm5_ref.py fake-ckpt DIR; build/glm5_load_test DIR).
@@ -286,6 +294,10 @@ $(BUILD)/vision_limits_test: tests/vision_limits_test.cpp $(VISION_OBJS) $(BUILD
 
 # LingSante's centred image positions and processor settings (no model, no reference data).
 $(BUILD)/ling_vision_test: tests/ling_vision_test.cpp $(VISION_OBJS) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
+
+# Pixtral image preprocessing against tools/nemochonk_vision_ref.py's pixels (REF_DIR).
+$(BUILD)/pixtral_check: tests/pixtral_check.cpp $(VISION_OBJS) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework Foundation -framework CoreFoundation -framework ImageIO -framework CoreGraphics -o $@
 
 # Hugging Face ids, downloads into the hub cache from a fake Hub on 127.0.0.1,

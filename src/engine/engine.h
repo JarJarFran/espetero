@@ -136,6 +136,7 @@ struct EngineOptions {
   // own ceiling for Qwen-VL towers (mlx-vlm's default budget). Per request,
   // detail low = 512x512, high = 4x standard (at most max), max = image_detail_max.
   int64_t image_max_pixels = 1003520;
+  int64_t pixtral_max_pixels = 0;  // Pixtral images (no detail levels): 0 = mistral_common's size, else this budget too
   int64_t image_detail_max = 16777216;
   // A request may ask for a detail above the server's own budget (high, max:
   // up to 16K image tokens and minutes of vision tower per image) only when the
@@ -333,6 +334,11 @@ class Engine {
   // <|vision_start|>; LFM2-VL: <|image_start|>; Gemma 4 and DeepSeek: the
   // placeholder itself).
   int32_t image_token = -1, vision_start = -1, vision_end = -1, run_start = -1;
+  int32_t image_break = -1, image_end = -1;  // Pixtral: [IMG_BREAK] ends a row of the run, [IMG_END] the last
+  bool plain_vision_positions() const {  // DeepSeek, Pixtral: no M-RoPE positions
+    const std::string& l = model_->info().vision_layout;
+    return l == "deepseek" || l == "pixtral";
+  }
   bool gemma_vision() const { return model_->info().vision && model_->info().family == "gemma4"; }
   // Tokens an image's run takes beside its soft tokens (Gemma 4: the <|image> / <image|> pair).
   int image_wrap() const { return gemma_vision() ? 2 : 0; }

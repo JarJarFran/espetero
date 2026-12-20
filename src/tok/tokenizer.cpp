@@ -317,6 +317,8 @@ std::unique_ptr<Tokenizer::Impl> build(BuildInput&& in) {
   }
 
   // Merges: resolve texts to ids; the merged token is the concatenation.
+  if (!in.merge_rank.empty() && in.merge_rank.size() != in.merges.size())
+    throw std::runtime_error("tokenizer: merge_rank does not give one rank per merge");
   t.merges.init(in.merges.size());
   std::string joined;
   for (size_t r = 0; r < in.merges.size(); ++r) {
@@ -330,7 +332,7 @@ std::unique_ptr<Tokenizer::Impl> build(BuildInput&& in) {
     if (ia < 0 || ib < 0 || im2 < 0)
       throw std::runtime_error("tokenizer: merge #" + std::to_string(r) + " '" + std::string(a) + " " + std::string(b) +
                                "' uses a token missing from the vocabulary");
-    t.merges.put(uint32_t(ia), uint32_t(ib), uint32_t(r), uint32_t(im2));
+    t.merges.put(uint32_t(ia), uint32_t(ib), in.merge_rank.empty() ? uint32_t(r) : in.merge_rank[r], uint32_t(im2));
   }
 
   // Added tokens: their content is their text; decoded like any token.

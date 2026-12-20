@@ -204,6 +204,18 @@ void check_model_supported(const std::string& path) {
                                     "or a Hugging Face repo id such as mlx-community/Qwen3.8-27B-4bit)");
   if (S_ISDIR(st.st_mode)) {
     std::string text;
+    // Mistral's consolidated checkpoints (NemoChonk): params.json, consolidated-*.safetensors and tekken.json.
+    if (!read_text(path + "/config.json", text) && read_text(path + "/params.json", text)) {
+      json::Value p;
+      try {
+        p = json::parse(text);
+      } catch (const std::exception& e) {
+        throw std::runtime_error(path + "/params.json: " + e.what());
+      }
+      if (p.is_object() && p.get("hybrid_layer_pattern") && p.get("gdp")) return;
+      throw std::runtime_error(path + ": a Mistral consolidated checkpoint of an architecture this engine does not "
+                                      "run (it runs NemoChonk's: params.json with hybrid_layer_pattern and gdp)");
+    }
     if (!read_text(path + "/config.json", text))
       throw std::runtime_error(path + ": no config.json (an MLX model directory holds config.json, tokenizer.json and "
                                       "the *.safetensors weights)");

@@ -15,6 +15,7 @@
 #include "impl/dsv4_model.h"
 #include "impl/glm5_model.h"
 #include "impl/inkling2_model.h"
+#include "impl/nemochonk_model.h"
 #include "kernels_src.h"
 
 #include <fcntl.h>
@@ -1226,6 +1227,12 @@ std::unique_ptr<NativeModel> NativeModel::load(const std::string& path, const Lo
       // Inkling 2 (inkling2_loop, impl/inkling2_model.h): the release as it is (NVFP4 / MXFP8 experts)
       if (mt.rfind("inkling2_loop", 0) == 0)
         return std::make_unique<native::inkling2::Inkling2Model>(path, options, kernel_source_text());
+    }
+    // NemoChonk (Mistral Large 5 architecture, impl/nemochonk_model.h): the consolidated checkpoint, params.json
+    if (is_dir(path) && file_exists(path + "/params.json") && file_exists(path + "/consolidated.safetensors.index.json")) {
+      const json::Value p = json::parse(read_file(path + "/params.json"));
+      if (p.get("hybrid_layer_pattern") && p.get("gdp"))
+        return std::make_unique<native::nemochonk::NemochonkModel>(path, options, kernel_source_text());
     }
     // GLM-5.3-Flash GGUF (unsloth's split files): any shard names the model; its directory holds the rest
     if (path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0 && !is_dir(path)) {
