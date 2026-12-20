@@ -1,6 +1,6 @@
 # NemoChonk (Mistral Large 5 architecture)
 
-Status: Nano 95B-A7B Preview, text + vision + MTP drafts (branch arch/nemochonk). Flash 422B-A24B Preview:
+Status: Nano 95B-A7B Preview, text + vision + MTP drafts. Flash 422B-A24B Preview:
 same architecture, see section 11.
 Checkpoints: mistralai/NemoChonk-Nano-95B-A7B-Preview (and -Flash-422B-A24B-Preview), the consolidated
 safetensors as Mistral publishes them (`consolidated-*.safetensors`, `params.json`, `tekken.json`); no

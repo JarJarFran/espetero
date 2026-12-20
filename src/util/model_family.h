@@ -61,7 +61,8 @@ inline std::string unsupported_mlx(const std::string& path, const std::string& m
          "Ornith 1.5), Qwen3.8-Flash-Next (qwen4_exp), Gemma 4 (gemma4: 31B, 26B-A4B; gemma4_unified: 12B), LFM2 / LFM2-VL "
          "(lfm2, lfm2_vl: LFM2.5-VL and d1 decision models), DeepSeek-V4.1 (deepseek_v41), GLM-5.3-Flash (glm5_next), "
          "Inkling 2 (inkling2_loop), Spark-X2.5 / X2.6 (spark2_5), MiniCPM-OCR (minicpm_ocr), MiniCPM5 (minicpm5_moe), "
-         "Muse Glimmer 1.5 (muse_glimmer) and Cloudflare Clef classifiers";
+         "Muse Glimmer 1.5 (muse_glimmer), NemoChonk (Mistral's consolidated checkpoints: params.json) and "
+         "Cloudflare Clef classifiers";
 }
 
 inline std::string unsupported_gguf(const std::string& path, const std::string& arch) {
