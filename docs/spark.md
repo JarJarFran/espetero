@@ -159,16 +159,17 @@ Neither is published.
 ### Repeated runs
 
 At temperature 1.0 one run does not tell the 1.7B files apart, so each was
-run three more times (same server flags, same sampling) and every run judged
-the same way:
+run three more times (same server flags, same sampling), the EQ6 file with
+mixed calibration three times in all, and every run judged the same way:
 
-| 1.7B file, 4 runs | Office-Usable | Strict Pass | Mean score | Latency median / mean | Tokens in / out (mean) | Tool calls (mean) |
+| 1.7B file, 4 runs unless noted | Office-Usable | Strict Pass | Mean score | Latency median / mean | Tokens in / out (mean) | Tool calls (mean) |
 |:--|--:|--:|--:|--:|--:|--:|
 | Q4_K_M (GGUF) | 15.25 (13-17) | 3.25 (2-5) | 90.7 (87.9-92.9) | 41.6 s / 56.6 s | 127.7K / 8.5K | 15.0 |
 | EQ-C4 | 16.0 (14-17) | 2.5 (1-3) | 91.7 (89.5-92.6) | 55.5 s / 86.0 s | 238.4K / 12.4K | 19.4 |
+| EQ6, mixed calibration (1.47 GB, 3 runs) | 17.0 (17-17) | 3.67 (1-5) | 92.9 (91.4-94.2) | 42.5 s / 55.4 s | 106.2K / 7.5K | 14.4 |
 
 Ranges are the lowest and highest run; latency and tokens are the means of
-the four runs' figures. Natural Delivery was 20/20 in every run but one
+the runs' figures. Natural Delivery was 20/20 in every run but one
 (19/20, Q4_K_M).
 
 - The two files finish the same work: over 80 attempts each, the EQ-C4 has
@@ -188,3 +189,9 @@ the four runs' figures. Natural Delivery was 20/20 in every run but one
   own agent output the EQ-C4 is three times closer to it than the Q4_K_M
   (table above), and closer on the text from its own runs than on the
   Q4_K_M's.
+- The EQ6 file (mixed calibration) has the best runs of the three, though
+  three runs do not separate it from the others: 17 Office-Usable in each,
+  mean score 92.9, at the Q4_K_M's latency and with fewer input tokens. The
+  harness cut a runaway thought 0, 4 and 2 times, so the loops start there too
+  but end sooner. It is the only file with HR-01 and PC-02 both usable in at
+  least two runs; PS-02 and EX-01 failed once each.
