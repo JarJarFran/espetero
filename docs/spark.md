@@ -140,7 +140,51 @@ run in fp32, over 202K tokens of wikitext-2 test and C++/Metal code:
 | Q4_K_M (GGUF) | 8.26 (6.92 in the quantized tensors) | 0.120 | 1.21 | 85.7 % | 1.048 |
 | EQ-C4 | 5.76 | 0.024 | 0.25 | 93.5 % | 1.040 |
 
-The two 1.7B files are one run each, and at temperature 1.0 one run does not
-tell them apart on these 20 tasks: Office-Usable 17 and 16, mean score 90.7
-and 92.3, while the Q4_K_M's earlier run had two more Strict Passes than its
-second.
+The same files on Chinese chat text (held out from the calibration set
+below) and on the 1.7B's own agent output (its reasoning, replies and tool
+arguments from the OfficeBench runs, half from each file's runs, 4K context),
+KLD mean against the BF16 model in fp32:
+
+| 1.7B file | Bits per weight | Chinese, 2K | Chinese, 8K | Agent output, 4K | Top-1, agent output |
+|:--|--:|--:|--:|--:|--:|
+| Q4_K_M (GGUF) | 8.26 | 0.055 | 0.059 | 0.035 | 94.1 % |
+| EQ-C4 | 5.76 | 0.017 | 0.017 | 0.011 | 96.4 % |
+| EQ-C4, mixed calibration | 5.76 | 0.011 | 0.012 | 0.0095 | 96.7 % |
+| EQ6, mixed calibration | 6.87 | 0.0028 | 0.0032 | 0.0024 | 98.4 % |
+
+"Mixed calibration" is half the default calibration set and half Chinese chat
+text; the EQ6 file is `*g_proj=bf16;model.embedding=affine:8:64:f16;*=eql:6:16+gptq`.
+Neither is published.
+
+### Repeated runs
+
+At temperature 1.0 one run does not tell the 1.7B files apart, so each was
+run three more times (same server flags, same sampling) and every run judged
+the same way:
+
+| 1.7B file, 4 runs | Office-Usable | Strict Pass | Mean score | Latency median / mean | Tokens in / out (mean) | Tool calls (mean) |
+|:--|--:|--:|--:|--:|--:|--:|
+| Q4_K_M (GGUF) | 15.25 (13-17) | 3.25 (2-5) | 90.7 (87.9-92.9) | 41.6 s / 56.6 s | 127.7K / 8.5K | 15.0 |
+| EQ-C4 | 16.0 (14-17) | 2.5 (1-3) | 91.7 (89.5-92.6) | 55.5 s / 86.0 s | 238.4K / 12.4K | 19.4 |
+
+Ranges are the lowest and highest run; latency and tokens are the means of
+the four runs' figures. Natural Delivery was 20/20 in every run but one
+(19/20, Q4_K_M).
+
+- The two files finish the same work: over 80 attempts each, the EQ-C4 has
+  3 more Office-Usable deliverables, within run-to-run spread. The tasks
+  that fail fail the same way on both (MT-01 invents a confirmed task, QA-01
+  gets the "below 10 %" threshold wrong, PC-02 moves or copies the photos out
+  of their project folders). HR-01, the raise calculation, is the one task
+  apart: usable in 2 of 4 runs on the Q4_K_M, 0 of 4 on the EQ-C4 (two of
+  those apply the 5 % tier as 5).
+- The EQ-C4 spends more: about 1.5x the latency and 1.9x the input tokens,
+  from longer tasks rather than slower decoding (both give about 150 output
+  tokens a second over a whole task, prompt processing included). Its runs
+  have more long loops: the harness cut a runaway thought 3, 3, 5 and 1 times
+  in its four runs, 0, 2, 0 and 0 in the Q4_K_M's, and its HR-01 ran to
+  114 and 78 tool calls in two of them (the Q4_K_M's longest: QA-02, 89, in one run).
+- The loops are not explained by distance from the BF16 model: on the 1.7B's
+  own agent output the EQ-C4 is three times closer to it than the Q4_K_M
+  (table above), and closer on the text from its own runs than on the
+  Q4_K_M's.
