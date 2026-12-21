@@ -79,7 +79,7 @@ struct EngineOptions {
   int max_seqs = 64;               // concurrent generation sequences
   int prefill_chunk = 2048;        // prefill rows per pass while other sequences decode
   bool image_checkpoint = true;    // chats: a checkpoint after the last image, shared by questions about it
-  bool instr_checkpoint = true;    // chats: a checkpoint after the user's instructions before the first image
+  bool instr_checkpoint = true;    // chats: a checkpoint after the user's instructions before the first image (text: the previous assistant turn's header)
   bool single_flight = true;       // a prompt waits for a shared prefix another request is computing
   bool keep_live = true;           // checkpoints running sequences continue or saved are evicted last, made recent when they end
   bool prompt_checkpoint = true;   // chats: a checkpoint at the prompt end for later turns (requests override with cache_prompt)
@@ -210,7 +210,7 @@ struct GenRequest {
   int split = -1;                       // checkpoint boundary (chat: after the assistant header); -1: none
   int sys_split = -1;                   // second boundary: end of the system message (shared across conversations); -1: none
   int img_split = -1;                   // third boundary: right after the last image run (shared by questions about the same images); -1: none
-  int pre_split = -1;                   // fourth boundary: end of the user's own text before the first image (instructions shared by a set of photos); -1: none
+  int pre_split = -1;                   // fourth boundary: end of the user's own text before the first image (instructions shared by a set of photos), or in a text prompt the previous assistant turn's header; -1: none
   uint64_t sys_hash = 0, pre_hash = 0;  // hashes of the prompt up to sys_split / pre_split (single-flight prefixes)
   int cache_prompt = -1;                // save the prompt-end checkpoint: 1 yes, 0 no (a flow never re-sends the prompt), -1 the server's default
   bool reply_checkpoint = true;         // false: the finished reply is not saved as a checkpoint (a continued, still open turn)

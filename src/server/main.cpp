@@ -255,7 +255,9 @@ void usage_all() {
                "                        timed at load (~2.5 s on a 27B); a prompt waits only before its first chunk\n"
                "  --no-image-checkpoint no chat checkpoint after the last image (default: questions about one image share it)\n"
                "  --no-instr-checkpoint no chat checkpoint after the user's instructions before the first image (default:\n"
-               "                        photos under the same instructions share them)\n"
+               "                        photos under the same instructions share them), nor, in text prompts, after the\n"
+               "                        previous assistant turn's header (default: an agent's next step shares it when\n"
+               "                        its client drops that turn's reasoning)\n"
                "  --no-single-flight    requests sharing an uncached prefix each compute it (default: they wait for one)\n"
                "  --no-keep-live        plain LRU for checkpoints (default: those running requests continue are evicted last)\n"
                "  --no-prompt-checkpoint no chat checkpoint at the prompt end (later turns re-read the prompt; requests can\n"
@@ -309,7 +311,8 @@ void usage_all() {
                "                        refuses requests from web pages of other origins (DNS rebinding, cross-site requests)\n"
                "  --harness NAME        print the client setup for an agent harness at start: deepseek (deepseek-harness,\n"
                "                        the default: chat completions and Files), pi (the pi coding agent, through\n"
-               "                        Espetero's provider extension), claude-code, codex, opencode, or none\n"
+               "                        Espetero's provider extension), claude-code, codex, opencode, spark-ace\n"
+               "                        (SparkACEHarness, its custom model endpoint), or none\n"
                "                        (espetero harness: pi, its default, deepseek or claude-code, the one it runs once\n"
                "                        the model is ready; -- CMD ARGS... replaces its command line, --harness-log FILE\n"
                "                        takes the server's log meanwhile, default ~/Library/Logs/espetero-harness.log)\n"
@@ -999,6 +1002,18 @@ void print_harness(const std::string& harness, const std::string& base, bool key
                  "[espetero] harness opencode (provider options):\n"
                  "[espetero]   baseURL: \"%s/v1\"   apiKey: %s\n",
                  base.c_str(), key.c_str());
+  } else if (harness == "spark-ace") {
+    // SparkACEHarness's custom endpoint: its settings page, or "model" in settings.json (~/.sparkaceharness,
+    // or $SPARKACEHARNESS_HOME). Its gateway sends reasoning_effort "none" and a trailing thought-only
+    // assistant message to end a runaway thought; both are served (docs/spark.md).
+    std::fprintf(stderr,
+                 "[espetero] harness spark-ace (SparkACEHarness: Settings, Model, Custom endpoint; or \"model\" in\n"
+                 "[espetero]   ~/.sparkaceharness/settings.json):\n"
+                 "[espetero]   {\"source\": \"custom\", \"baseUrl\": \"%s/v1\", \"modelId\": \"espetero\",\n"
+                 "[espetero]    \"contextWindow\": 262144, \"outputTokenLimit\": 131072%s}\n"
+                 "[espetero]   contextWindow at most the model's context (GET /v1/models: info.max_ctx); the model id is "
+                 "not checked\n",
+                 base.c_str(), keyed ? ", \"apiKey\": the --api-key value" : "");
   }
 }
 
@@ -1027,8 +1042,9 @@ HarnessRun harness_run(const Args& a, std::vector<std::string> argv) {
   HarnessRun h;
   h.name = a.get("harness", "pi");
   if (h.name != "deepseek" && h.name != "claude-code" && h.name != "pi")
-    config_error("espetero harness runs pi (the default), deepseek (deepseek-harness) or claude-code; codex and "
-                 "opencode take their setup in their own config files: use espetero serve --harness " + h.name);
+    config_error("espetero harness runs pi (the default), deepseek (deepseek-harness) or claude-code; codex, "
+                 "opencode and spark-ace take their setup in their own config files: use espetero serve --harness " +
+                 h.name);
   if (argv.empty())
     argv = h.name == "deepseek" ? std::vector<std::string>{"dsh", "web"}
            : h.name == "pi"     ? std::vector<std::string>{"pi"}
@@ -1165,8 +1181,8 @@ void open_port(Listener& L, const Args& a) {
   ho.log_requests = a.has("verbose");
   const std::string harness = a.get("harness", "deepseek");
   if (harness != "none" && harness != "deepseek" && harness != "pi" && harness != "claude-code" && harness != "codex" &&
-      harness != "opencode")
-    config_error("--harness: deepseek, pi, claude-code, codex, opencode or none");
+      harness != "opencode" && harness != "spark-ace")
+    config_error("--harness: deepseek, pi, claude-code, codex, opencode, spark-ace or none");
   try {
     L.server = std::make_unique<http::Server>(ho);
   } catch (const http::ListenError& e) {

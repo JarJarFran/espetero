@@ -825,11 +825,14 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   const int32_t im_start = tok.token_id(mk.turn);
   const std::vector<int32_t> assistant = tok.encode(mk.assistant, true);  // (Spark's <|Bot|> is an added token)
   g.split = -1;
+  int final_turn = -1;  // where that final assistant header starts
   for (int i = int(ids.size()) - 1; i >= 0 && im_start >= 0; --i)
     if (ids[size_t(i)] == im_start) {
       if (size_t(i) + 1 + assistant.size() <= ids.size() &&
-          std::equal(assistant.begin(), assistant.end(), ids.begin() + i + 1))
+          std::equal(assistant.begin(), assistant.end(), ids.begin() + i + 1)) {
         g.split = i + 1 + int(assistant.size());
+        final_turn = i;
+      }
       break;
     }
   // Gemma 4 continues the model's turn after tool results (no new turn
@@ -885,6 +888,19 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
       if (mk.front() < g.img_split) g.pre_split = mk.front();
     }
   }
+  // History boundary (text prompts with no other instruction boundary): right after the header of the
+  // last assistant message before the final turn. Agent harnesses that send an earlier step's reasoning
+  // back only with the latest step (SparkACEHarness's gateway keeps one) render that message without it in
+  // the next request, so the previous prompt's end no longer matches; the next step still shares
+  // everything up to here, instead of only the system prompt (each step then computed the whole history).
+  if (g.pre_split < 0 && g.image_rows.empty() && final_turn > 0)
+    for (int i = final_turn - 1; i >= 0; --i)
+      if (ids[size_t(i)] == im_start && size_t(i) + 1 + assistant.size() <= ids.size() &&
+          std::equal(assistant.begin(), assistant.end(), ids.begin() + i + 1)) {
+        const int p = i + 1 + int(assistant.size());
+        if (p - std::max(g.sys_split, 0) >= 32 && p < g.split) g.pre_split = p;
+        break;
+      }
   // Prefix hashes (FNV-1a over the token ids): a prompt whose shared prefix
   // another request is computing waits for that checkpoint.
   auto fnv = [&](int n) {
