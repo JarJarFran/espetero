@@ -22,7 +22,7 @@ which are the model's own recommendation:
 | Memory | slots and KV sized from free GPU memory | |
 | Model choice | `espetero recommend` (and `espetero serve` without `--model`) lists the models of a curated table that fit this Mac, best first, with the `--model` to pass and the downloaded ones marked: 8-bit files first, 6-bit next, 4-bit only when memory forces it, a smaller `--context` (16384, then 8192) only when nothing else fits | see below |
 | Memory check | a model that cannot fit this Mac's GPU memory is refused before it is downloaded and before it is loaded, with what it needs, a `--context` that fits and smaller files of the same model (`--skip-memory-check` to try anyway) | a 16 GB Mac does not download 30 GB of a 27B 8-bit to fail at load; see below |
-| Sampling defaults | requests that leave out `temperature`, `top_p`, `top_k` or `min_p` get the model's `generation_config.json` values (GGUF: `general.sampling.*`; Qwen3.8-27B: 1.0, 0.95, 20), the rest OpenAI's; set values always win, greedy requests unchanged; `--no-generation-config` for OpenAI's (1, 1, off, 0) | the settings the model's authors recommend, applied as vLLM and llama.cpp apply them; `top_k` 1–32 also puts sampled requests on the GPU sampling path. Details below |
+| Sampling defaults | requests that leave out `temperature`, `top_p`, `top_k` or `min_p` get the model's `generation_config.json` values (GGUF: `general.sampling.*`; Qwen3.8-27B: 1.0, 0.95, 20), the rest OpenAI's; set values always win, greedy requests unchanged; `--no-generation-config` for OpenAI's (1, 1, off, 0); `--temperature` / `--top-p` / `--top-k` / `--min-p` set the server's own | the settings the model's authors recommend, applied as vLLM and llama.cpp apply them; `top_k` 1–32 also puts sampled requests on the GPU sampling path. Details below |
 | Model by repo id | `--model ORG/NAME` or `ORG/NAME:QUANT` (GGUF) runs the Hugging Face cache's snapshot, downloaded into that cache by Espetero itself when missing, resumable and verified (`--offline`: never) | no separate download step, no Python; one copy shared with `hf`, transformers and mlx-lm; see below |
 | Prompt caching | system-prompt, instruction and image checkpoints; a shared prefix is computed once even when many requests arrive together | repeated system prompts, instructions placed before a photo (shared by a set of photos) and several questions about one photo cost one prefill; with `--prefix-dir` (on in `--preset flow`) a restarted server loads them from disk instead of computing them again (a shared prompt of tens of thousands of tokens loads in a fraction of a second instead of minutes on Flash-Next); checkpoints that running requests restored from or saved are evicted last, so the next question about the same image still finds it (`--no-keep-live` for plain LRU); a finished chat reply's state stays cached as a checkpoint of the prompt and the reply, so an agent's next turn (the reply, the tool's result, the next reply) reads only what is new: on Qwen3.8-27B an 8-turn tool loop prefilled 1,128 tokens after its first turn instead of 2,227 (first tokens 12.3 s instead of 22.2 s in all), replies unchanged; forks of the reply's state every 256 tokens (`--reply-snapshot N`, the latest 2 kept) serve a turn that renders the end of the reply differently (`--no-reply-checkpoint`: none) |
 | Models larger than memory (Qwen3.8-Flash-Next) | the n-gram table read from the SSD by rows; the most recently used experts kept in GPU memory that macOS never compresses or swaps (automatic: what the GPU working set and the memory available before loading leave after the model, the slots + KV and 2.5 GB of scratch: and at most 18 GB under the RAM counting what is wired or compressed before loading: ~31 GB on a 64 GB Mac, every expert on 128 GB; `--expert-cache-gb X` to set it, `-1` for none; `--memory-gb` for slots + KV, 3 GB by default for this model), the rest read from the SSD when a token routes to them; the next layer's likely experts read ahead; expert records (one read per missing expert instead of nine) used when built: `--expert-store-build` writes them once (~68 GB, ~40 s) to ~/Library/Caches/espetero/xstore.noindex/&lt;model&gt; (outside Time Machine and Spotlight), `--expert-store DIR\|none` to choose; MTP drafts (3 per pass) from a Qwen3.8-Flash-Next-MTP-Drafter directory found beside the model (8-bit at load, ~2.7 GB; `--mtp PATH\|none`) | answers identical to a model held in memory (drafts are verified); reads do not wear the SSD; on a 64 GB M1 Max it decodes 12.9 tok/s (17.8 with MTP) and describes a photo in ~20 s |
@@ -206,6 +206,11 @@ path (drafts drawn as the target draws its tokens).
 off) gives -inf to every token that would repeat an N-gram of the reply,
 the loop guard OCR pipelines such as MiniCPM-OCR's SDK send (N = 100).
 `--no-generation-config` gives every request OpenAI's defaults again.
+`--temperature`, `--top-p`, `--top-k` and `--min-p` on `espetero serve` set
+the server's own defaults over the model's; llama-server mode reads `--temp`,
+`--top-k`, `--top-p` and `--min-p` the same way. Values a request sets still
+win. llama-server also reads a GGUF's `general.sampling.*` but keeps its own
+min-p 0.05 where the file sets none: `--min-p 0.05` samples as it does.
 `--print-config` and `GET /v1/config` show the defaults in effect and where
 they come from (`effective.sampling-defaults`). `espetero chat` uses
 `--temperature`, `--top-p` and `--top-k` when given, else the model's values,
@@ -223,8 +228,9 @@ harness, with the address the server listens on. The default is `deepseek`
 `/chat/completions`, `/models` and `/files` answer without `/v1` too);
 `pi` (the pi coding agent, which works with any model: the command line
 below, with Espetero's provider extension), `claude-code`
-(`ANTHROPIC_BASE_URL`), `codex` (`wire_api = "responses"`) and `opencode`
-(`baseURL` with `/v1`) are the other choices, and `none` prints nothing. It
+(`ANTHROPIC_BASE_URL`), `codex` (`wire_api = "responses"`), `opencode`
+(`baseURL` with `/v1`) and `spark-ace` (SparkACEHarness's custom model
+endpoint, below) are the other choices, and `none` prints nothing. It
 only prints: the harness's own config is still written by hand.
 `espetero harness --model ORG/NAME` runs the harness too: the same server,
 then, once the model is ready, Pi by default (`pi -e
@@ -648,6 +654,20 @@ and the previous reply an agent re-sends every turn from being computed again.
      "options": {"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local"},
      "models": {"local": {"name": "Espetero", "limit": {"context": 65536, "output": 8192}}}}},
    "model": "espetero/local"}
+  ```
+
+- **SparkACEHarness** (OpenAI Chat Completions; the office agent of
+  [XHToken/spark-ace-harness](https://github.com/XHToken/spark-ace-harness)
+  for Spark-X2.6), as its custom model endpoint: its settings page, or
+  `"model"` in `~/.sparkaceharness/settings.json`. Its gateway ends a
+  runaway thought by sending the thought back as a final assistant message
+  with `reasoning_effort: "none"`; Espetero continues that thought, as
+  llama-server does. Spark-X2.6-1.7B Q4_K_M on Spark-ACE OfficeBench:
+  [docs/spark.md](spark.md).
+
+  ```json
+  {"model": {"source": "custom", "baseUrl": "http://127.0.0.1:8080/v1", "modelId": "espetero",
+             "contextWindow": 262144, "outputTokenLimit": 131072}, "toolMode": "auto"}
   ```
 
 ### Clef decision models
