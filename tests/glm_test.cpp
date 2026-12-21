@@ -69,6 +69,25 @@ void test_tool_calls() {
   before = parse_glm_tool_calls("<tool_call>f<arg_key>n</arg_key><arg_value>12</arg_value><arg_key>s</arg_key><arg_value>x y</arg_value></tool_call>",
                             json::Value(), calls);
   check(calls.is_array() && calls.size() == 1 && fn_args(calls, 0) == R"({"n":12,"s":"x y"})", "undeclared tools: JSON when it parses");
+  // Function-call notation (SparkACEHarness's skills write calls as NAME({...}); Spark-X2.6 copies it inside
+  // <tool_call>): read as a call when NAME is declared, also beside a call in GLM's format.
+  before = parse_glm_tool_calls(
+      "I'll scan it first.<tool_call>get_weather({\"city\": \"Oslo\", \"days\": 2})</tool_call>"
+      "<tool_call>get_time<arg_key>tz</arg_key><arg_value>UTC</arg_value></tool_call>", tools, calls);
+  check(before == "I'll scan it first." && calls.is_array() && calls.size() == 2 && fn_name(calls, 0) == "get_weather" &&
+            fn_args(calls, 0) == R"({"city":"Oslo","days":2})" && fn_name(calls, 1) == "get_time" &&
+            fn_args(calls, 1) == R"({"tz":"UTC"})",
+        "call notation beside a GLM call: " + (calls.size() ? fn_args(calls, 0) : "none"));
+  json::Value call;
+  check(call_notation_tool_call(" get_time ( {} ) \n", tools, call) && call.get("function")->get_string("name", "") == "get_time",
+        "call notation: whitespace, empty object");
+  check(!call_notation_tool_call("rm_rf({\"path\": \"/\"})", tools, call), "call notation: an undeclared name is not a call");
+  check(call_notation_tool_call("rm_rf({\"path\": \"/\"})", json::Value(), call), "call notation: any name without declared tools");
+  check(!call_notation_tool_call("get_time([1, 2])", tools, call) && !call_notation_tool_call("get_time({\"a\": 1}) and more", tools, call) &&
+            !call_notation_tool_call("get_time({oops})", tools, call) && !call_notation_tool_call("({\"a\": 1})", tools, call),
+        "call notation: arrays, trailing text, bad JSON and no name are not calls");
+  before = parse_glm_tool_calls("<tool_call>nope({\"a\": 1})</tool_call>", tools, calls);
+  check(calls.is_null() && before == "<tool_call>nope({\"a\": 1})</tool_call>", "call notation: an undeclared name stays text");
   // The body test parse_tool_calls (chat.cpp) uses to hand a call over: Qwen's "\n<function=" bodies stay with it.
   check(glm_tool_call_body("get_weather<arg_key>city</arg_key><arg_value>Rome</arg_value>") && glm_tool_call_body("get_time") &&
             !glm_tool_call_body("\n<function=get_time>\n</function>\n") && !glm_tool_call_body("<arg_key>x</arg_key>"),
