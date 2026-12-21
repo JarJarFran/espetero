@@ -263,6 +263,17 @@ SamplingDefaults read_sampling_defaults(const std::string& path) {
   return d;
 }
 
+void apply_sampling_flags(SamplingDefaults& d, const SamplingDefaults& flags) {
+  if (flags.empty()) return;
+  const bool model_left = (d.temperature && !flags.temperature) || (d.top_p && !flags.top_p) ||
+                          (d.top_k && !flags.top_k) || (d.min_p && !flags.min_p);
+  d.source = model_left ? "the command line and " + d.source : "the command line";
+  if (flags.temperature) d.temperature = flags.temperature;
+  if (flags.top_p) d.top_p = flags.top_p;
+  if (flags.top_k) d.top_k = flags.top_k;
+  if (flags.min_p) d.min_p = flags.min_p;
+}
+
 json::Value SamplingDefaults::to_json(bool enabled) const {
   const SamplingDefaults none;
   const SamplingDefaults& d = enabled ? *this : none;

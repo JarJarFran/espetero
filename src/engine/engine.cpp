@@ -361,6 +361,7 @@ Engine::Engine(const EngineOptions& options) : opt_(options) {
   // or geometry would fail with a less clear one.
   check_model_supported(path);
   if (opt_.generation_config) sampling_defaults_ = read_sampling_defaults(path);
+  apply_sampling_flags(sampling_defaults_, opt_.sampling_flags);
   trace.mark("model checks");
   const bool gguf = path.size() > 5 && path.compare(path.size() - 5, 5, ".gguf") == 0;
   tok_ = gguf ? Tokenizer::from_gguf(path) : Tokenizer::from_hf_dir(path);

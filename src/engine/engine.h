@@ -76,6 +76,7 @@ struct EngineOptions {
   LoadOptions load;
   bool generation_config = true;   // requests that omit temperature / top_p / top_k / min_p get the model's
                                    // generation_config.json (GGUF: general.sampling.*) values (--no-generation-config: OpenAI's)
+  SamplingDefaults sampling_flags;  // --temperature / --top-p / --top-k / --min-p: over those defaults
   int max_seqs = 64;               // concurrent generation sequences
   int prefill_chunk = 2048;        // prefill rows per pass while other sequences decode
   bool image_checkpoint = true;    // chats: a checkpoint after the last image, shared by questions about it

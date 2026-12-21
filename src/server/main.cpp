@@ -204,6 +204,9 @@ void usage_all() {
                "  --no-generation-config  requests that omit temperature / top_p / top_k / min_p get OpenAI's defaults\n"
                "                        (1, 1, off, 0) instead of the model's generation_config.json (GGUF:\n"
                "                        general.sampling.*); requests that set them always win\n"
+               "  --temperature X, --top-p X, --top-k N, --min-p X\n"
+               "                        sampling of requests that omit them, over the model's defaults (llama-server\n"
+               "                        mode: --temp, --top-p, --top-k, --min-p); requests that set them always win\n"
                "  --max-ctx N           tokens per sequence (default 32768)\n"
                "  --slots N             state slots (default: automatic)\n"
                "  --kv-gb X             KV cache size (default: automatic)\n"
@@ -517,7 +520,9 @@ json::Value effective_json(const EngineOptions& o, const std::string& repo = "")
   if (!o.model_revision.empty()) e.set("model-revision", o.model_revision);
   // Defaults of requests that omit them (the model's generation_config.json).
   e.set("generation-config", o.generation_config);
-  json::Value sd = read_sampling_defaults(o.model_path).to_json(o.generation_config);
+  SamplingDefaults sdv = o.generation_config ? read_sampling_defaults(o.model_path) : SamplingDefaults{};
+  apply_sampling_flags(sdv, o.sampling_flags);
+  json::Value sd = sdv.to_json(o.generation_config || !o.sampling_flags.empty());
   struct stat st;
   if (o.generation_config && ::stat(o.model_path.c_str(), &st) != 0) sd.set("source", "known once the model is downloaded");
   e.set("sampling-defaults", std::move(sd));
@@ -595,6 +600,28 @@ EngineOptions engine_options(const Args& a) {
   o.model_name = a.get("name");
   o.model_revision = g_model_revision;
   o.generation_config = !a.has("no-generation-config");
+  {  // Server-wide sampling defaults (llama-server's --temp / --top-k / --top-p / --min-p)
+    auto bad = [&](const char* k, const char* range) {
+      std::fprintf(stderr, "--%s %s: %s\n", k, a.get(k).c_str(), range);
+      std::exit(2);
+    };
+    if (a.has("temperature")) {
+      const double t = a.d("temperature", 1);
+      if (!(t >= 0 && t <= 100)) bad("temperature", "0 or more");
+      o.sampling_flags.temperature = t;
+    }
+    if (a.has("top-p")) {
+      const double p = a.d("top-p", 1);
+      if (!(p > 0 && p <= 1)) bad("top-p", "above 0, at most 1");
+      o.sampling_flags.top_p = p;
+    }
+    if (a.has("top-k")) o.sampling_flags.top_k = std::max(0, a.i("top-k", 0));
+    if (a.has("min-p")) {
+      const double p = a.d("min-p", 0);
+      if (!(p >= 0 && p <= 1)) bad("min-p", "0 to 1");
+      o.sampling_flags.min_p = p;
+    }
+  }
   o.load.max_ctx = a.i("max-ctx", 32768);
   o.load.slots = a.i("slots", 0);
   o.load.kv_gb = a.d("kv-gb", 0);
