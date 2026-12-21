@@ -22,6 +22,7 @@ struct ChatJob {
   GenRequest gen;
   bool reasoning_open = false;      // the prompt opened a <think> block
   bool continued = false;           // continue_final_message: the prompt ends inside the final assistant turn
+  bool continued_reasoning = false; // ... inside its reasoning (a final message of reasoning only)
   bool split_reasoning = true;      // report reasoning separately (chat)
   std::vector<std::string> stops;
   bool stream = false;
