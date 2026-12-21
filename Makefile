@@ -170,6 +170,10 @@ $(BUILD)/minicpm_test: tests/minicpm_test.cpp $(BUILD)/obj/engine/minicpm_tools.
 $(BUILD)/plain_ids_check: tests/plain_ids_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
 
+# A GGUF vocabulary's ids for JSON-lines strings (not part of `make test`): build/gguf_tok_dump MODEL.gguf STRINGS.jsonl
+$(BUILD)/gguf_tok_dump: tests/gguf_tok_dump.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC)) $(BUILD)/json.o
+	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@
+
 # Qwen4-35B-A3B prompt ids against its model card's (not part of `make test`): build/qwen4_tok_check MODEL_DIR
 $(BUILD)/qwen4_tok_check: tests/qwen4_tok_check.cpp $(patsubst src/%.cpp,$(BUILD)/obj/%.o,$(TOK_SRC) $(TMPL_SRC)) $(BUILD)/json.o
 	$(CXX) $(CXXFLAGS) $^ -framework CoreFoundation -o $@

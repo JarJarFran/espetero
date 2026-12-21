@@ -1053,6 +1053,50 @@ inline Config config_from_gemma_gguf(const GGUFFile& f) {
   return c;
 }
 
+// Spark-X2.5 / X2.6 from llama.cpp's spark2_5 GGUF metadata (XHToken's
+// Spark-X2.6-1.7B-GGUF and -4B-GGUF): the checkpoint config_from_spark
+// reads from config.json. rope.freq_base / dimension_count are the full
+// layers' (theta_g, rot_g), the _swa keys the sliding layers' (theta, rot);
+// the norms are stored as they are (no Gemma +1) and attn_qkv stays fused.
+inline Config config_from_spark_gguf(const GGUFFile& f) {
+  const std::string a = "spark2_5.";
+  Config c;
+  c.gemma = c.spark = true;
+  c.D = int(f.get_int(a + "embedding_length", 0));
+  c.I = int(f.get_int(a + "feed_forward_length", 0));
+  c.L = int(f.get_int(a + "block_count", 0));
+  c.H = int(f.get_int(a + "attention.head_count", 0));
+  c.Hkv = c.Hkv_g = int(f.get_int(a + "attention.head_count_kv", 0));
+  c.HD = c.HDg = int(f.get_int(a + "attention.key_length", 256));
+  if (f.get_int(a + "attention.value_length", c.HD) != c.HD) fail("GGUF spark2_5: value heads of another width than the keys");
+  c.eps = float(f.get_float(a + "attention.layer_norm_rms_epsilon", 1e-6));
+  c.window = int(f.get_int(a + "attention.sliding_window", 0));
+  c.Hk = c.Hv = 0;
+  c.theta_g = f.get_float(a + "rope.freq_base", 1e4);
+  c.theta = f.get_float(a + "rope.freq_base_swa", c.theta_g);
+  c.rot_g = int(f.get_int(a + "rope.dimension_count", c.HD));
+  c.rot = int(f.get_int(a + "rope.dimension_count_swa", c.HD));
+  c.tie = f.find("output.weight") == nullptr;
+  for (const char* k : {"attn_q.weight", "attn_q_norm.weight", "attn_qkv.bias", "ffn_up.bias"})
+    if (f.find(std::string("blk.0.") + k)) fail(std::string("GGUF spark2_5: unexpected tensor blk.0.") + k);
+  const std::vector<int64_t> pattern = f.get_ints(a + "attention.sliding_window_pattern");
+  if (int(pattern.size()) != c.L) fail("GGUF spark2_5: attention.sliding_window_pattern does not list every layer");
+  c.linear.assign(size_t(c.L), false);
+  c.swa.clear();
+  c.n_full = c.n_swa = 0;
+  for (int i = 0; i < c.L; ++i) {
+    const bool s = pattern[size_t(i)] != 0;
+    c.swa.push_back(s);
+    s ? ++c.n_swa : ++c.n_full;
+  }
+  const GGUFFile::Tensor* emb = f.find("token_embd.weight");
+  if (!emb || emb->dims.size() != 2) fail("GGUF: token_embd.weight missing");
+  c.V = int(emb->dims[1]);
+  c.eos_token_id = int(f.get_int("tokenizer.ggml.eos_token_id", -1));
+  if (c.eos_token_id >= 0) c.eos_ids.push_back(c.eos_token_id);
+  return c;
+}
+
 // Gemma 4's mmproj (llama.cpp clip, projector gemma4v; gemma4uv: the
 // unified 12B's embedder, which has no blocks).
 inline VisionConfig vision_from_gemma_gguf(const GGUFFile& f, int text_hidden) {
