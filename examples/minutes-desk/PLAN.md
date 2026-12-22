@@ -88,3 +88,18 @@ Written 2026-12-22 after the 10 runs on `cases_fresh.py`, scored with skill and 
   rows for things that were cancelled or are not tasks (4, none says OK).
 - **So**: OK means that the quote, the owner and the deadline are where the row says. It does not mean the row is right,
   and the list has to be read beside the minutes.
+
+## Amendment 3: a fault of the server, not of the skill
+
+Written 2026-12-22 15:28 CET, before any run with the fixed server.
+
+- **What was seen**: four more runs of two of the minutes of the last test (amateur-theatre and flats-residents, two each),
+  with a proxy that records what passes between the harness and the server. They are not scored. Three of the four
+  delivered no file. When a thought reaches 16,000 characters the harness cuts it and asks for the same turn again, with
+  the thought so far and thinking off. In 9 of 11 such requests the reply was another 16,000 characters of thought.
+- **Why**: Espetero left the thought open in that request, so the model went on with it. That is a fault of the server for
+  this use: the harness asks for thinking off. Fixed in Espetero at d76a503: with thinking off the thought is closed.
+- **Test of the fix**: (a) the 11 recorded requests again, once on the server as it was and once on the fixed one; (b) the
+  10 runs of the last test again on the fixed server. Skill v3, minutes, key and scorer as they were, all frozen.
+- **What counts**: (a) how many requests end in a call or an answer; (b) how many of the 10 runs deliver a file, against 7
+  of 10. The numbers of the check are reported too, but the verdict on it stands: version 3 failed, and it is not changed.
