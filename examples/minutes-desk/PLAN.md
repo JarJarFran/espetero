@@ -66,3 +66,25 @@ Written 2026-12-22 12:45 CET, after the 20 runs on the held-out minutes and befo
   amendment; only faults in the new key may be fixed, and are listed.
 - **Success**: no wrong or extra row says OK, no missing action goes unlisted, and fewer than half of the right rows say
   REVIEW. There is no version 4: this result is published whatever it is.
+
+## Result of the last test: version 3 failed too
+
+Written 2026-12-22 after the 10 runs on `cases_fresh.py`, scored with skill and scorer as frozen at dba60a1.
+
+- **By the rule, a failure.** 7 of the 15 wrong or extra rows say OK, and one missing action is not listed. The third
+  condition held: 7 of 27 right rows say REVIEW.
+- **26 of 62 actions right.** 3 of 10 runs delivered no file (19 actions): the harness cut three thoughts of the model at
+  16,000 characters and the run ended before the skill was called. No run reached the 1800 s limit. In the 7 files, 26 of
+  43 actions are right by the scorer.
+- **The scorer again could not read some dates**, and stays as it is this time. "12 noon on Monday 10 May" and "12:00 on
+  22/09" (3 rows) are right and count as wrong. "The 20th", "Sunday the 24th" and "Five o'clock on the 29th" (3 rows, 4
+  actions) copy the minutes but do not name the month. Read by hand: 29 of 43 actions right, or 33 if a day without its
+  month will do.
+- **What the check missed on any reading**: a loan that Leila took over from Ruth is there twice, once with each name, and
+  both rows say OK. The check looks for a later paragraph that no row cites, and here the second row cites it. The
+  unlisted action, a quiz sheet nobody decided on, sits in a paragraph that another row cites, so it is not on the list
+  of paragraphs to review.
+- **Other errors of the model**: agreed tasks marked `pending` (4 rows, 2 of them tasks nobody took; none says OK), and
+  rows for things that were cancelled or are not tasks (4, none says OK).
+- **So**: OK means that the quote, the owner and the deadline are where the row says. It does not mean the row is right,
+  and the list has to be read beside the minutes.
