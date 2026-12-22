@@ -195,3 +195,68 @@ the runs' figures. Natural Delivery was 20/20 in every run but one
   harness cut a runaway thought 0, 4 and 2 times, so the loops start there too
   but end sooner. It is the only file with HR-01 and PC-02 both usable in at
   least two runs; PS-02 and EX-01 failed once each.
+
+### Better files: calibration and per-layer widths
+
+A search on 22 Dec 2026 looked for a better file at each of the two sizes above.
+What it changed, with the file format and the engine as they were:
+
+- **Calibration**: six captures mixed with `--calib A:w,...` (Chinese chat 0.35,
+  the BF16 model's own replies and tool calls on office prompts written for this
+  0.25, chat with tools in Spark's template 0.15, calibration_v5 0.10, prose 0.10,
+  C/C++ 0.05), about 1.1M tokens. No OfficeBench task, answer or transcript is in it.
+- **Encoder**: `--enc-opts schur6,refit`, and the embedding / LM head encoded with
+  the calibration statistics too (`affine:B:64:f16+gptq`).
+- **Widths per layer**: 32 probes (the model at EQ8, one group at EQ4) gave each
+  tensor class and layer its cost in KLD, and an exact allocation spent the bytes.
+  Layers 0-7 carry most of the loss on English text and the late `gate_proj`
+  almost none, so the even EQ6 file spends its bits in the wrong places.
+
+| 1.7B file | GB | Wikitext + code | Chinese, 2K | Chinese, 8K | Agent output, 4K | Top-1, agent output |
+|:--|--:|--:|--:|--:|--:|--:|
+| Q4_K_M (GGUF) | 1.77 | 0.119 | 0.055 | 0.059 | 0.035 | 94.1 % |
+| EQ-C4, mixed calibration | 1.23 | 0.0223 | 0.0114 | 0.0119 | 0.0095 | 96.7 % |
+| **S2** | 1.23 | **0.0161** | **0.0095** | **0.0097** | **0.0059** | 97.6 % |
+| EQ6, mixed calibration | 1.47 | 0.0094 | 0.0028 | 0.0032 | 0.0024 | 98.4 % |
+| **M2** | 1.46 | **0.0062** | 0.0026 | **0.0027** | **0.0017** | 98.7 % |
+
+KLD against the fp32 BF16 reference; the BF16 weights run by Espetero give
+1.6e-5 and 3.4e-6 on the first two columns. Bold: lower than the file of the
+same size above it with the 95 % interval of a paired bootstrap over windows
+excluding 0 (M2 on Chinese 2K: -7 % [-18, +6], not significant). The files were
+chosen on the first two columns and on a separate set of the model's own
+replies; the agent output was read once, for these two files (M2 -31 %
+[-38, -24], S2 -38 % [-44, -30]).
+
+Widths of M2 (embedding MLX 8-bit) and S2 (embedding MLX 6-bit; 4 = codebook):
+
+| Layers | M2: qkv / out / gate / up / down | S2: qkv / out / gate / up / down |
+|:--|:--|:--|
+| 0, 2 | 8 / 8 / 6 / 6 / 6 | 6 / 6 / 6 (layer 2: 5) / 6 / 6 |
+| 1, 3 | 8 / 8 / 6 / 8 / 8 | 6 / 8 (layer 3: 6) / 6 / 6 / 6 |
+| 4-7 | 8 / 8 / 6 / 6 / 6 | 6 / 6 / 5 (layer 5: 6) / 6 / 6 |
+| 8-12 | 6 / 8 / 6 / 6 / 6 | 6 / 6 / 5 / 5 / 5 |
+| 13-17 | 6 / 6 / 5 / 6 / 6 | 6 / 6 / 4 / 5 / 5 |
+| 18-22 | 6 / 6 / 5 / 6 / 6 | 5 / 5 / 4 / 4 / 5 |
+| 23-27 | 6 / 6 / 5 / 5 / 5 | 5 / 5 / 4 / 4 / 4 |
+
+Decode, M4 Max, one sequence (`bench_native`, exclusive run, files in ABCDE EDCBA
+order, mean of two):
+
+| 1.7B file | Prefill, 4K rows | Decode, context 128 / 8K / 32K |
+|:--|--:|--:|
+| Q4_K_M (GGUF) | 4,535 tok/s | 222 / 199 / 170 tok/s |
+| EQ-C4, mixed calibration | 4,504 tok/s | 236 / 209 / 178 tok/s |
+| S2 | 4,473 tok/s | 231 / 205 / 176 tok/s |
+| EQ6, mixed calibration | 4,501 tok/s | 220 / 194 / 168 tok/s |
+| M2 | 4,467 tok/s | 210 / 187 / 163 tok/s |
+
+M2 decodes 3-4 % slower than the EQ6 file of its size, S2 1-2 % slower than the
+EQ-C4. Neither has been through OfficeBench, and neither is published.
+
+**The long thoughts are the model's own.** On 20 short office prompts, five seeds
+each, at the harness's sampling, replies still thinking after 4,000 tokens:
+BF16 40 of 100, Q4_K_M 49, EQ-C4 mixed 36, S2 44, EQ6 mixed 45, M2 44. The files
+do not differ beyond sampling noise (about 5 in 100), so quantization does not
+start the runaway thoughts; whether it lengthens them inside a tool loop is
+not measured.
