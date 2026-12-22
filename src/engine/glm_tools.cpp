@@ -46,6 +46,43 @@ bool name_char(char c) {
 }
 }  // namespace
 
+bool call_notation_tool_call(const std::string& body, const json::Value& tools, json::Value& call) {
+  auto space = [](char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; };
+  size_t b = 0, e = body.size();
+  while (b < e && space(body[b])) ++b;
+  while (e > b && space(body[e - 1])) --e;
+  size_t n = b;
+  while (n < e && name_char(body[n])) ++n;
+  if (n == b) return false;
+  const std::string name = body.substr(b, n - b);
+  size_t p = n;
+  while (p < e && space(body[p])) ++p;
+  if (p >= e || body[p] != '(' || body[e - 1] != ')') return false;
+  json::Value args;
+  try {
+    args = json::parse(body.substr(p + 1, e - 1 - (p + 1)));
+  } catch (...) {
+    return false;
+  }
+  if (!args.is_object()) return false;
+  if (tools.is_array()) {
+    bool declared = false;
+    for (const auto& t : tools.as_array()) {
+      const json::Value* f = t.get("function");
+      if (f && f->get_string("name", "") == name) declared = true;
+    }
+    if (!declared) return false;
+  }
+  json::Value fn = json::Value::object();
+  fn.set("name", name);
+  fn.set("arguments", json::dump(args));
+  call = json::Value::object();
+  call.set("id", call_id());
+  call.set("type", "function");
+  call.set("function", std::move(fn));
+  return true;
+}
+
 bool glm_tool_call_body(const std::string& body) {
   // NAME, then <arg_key> or the end: not Qwen's "\n<function=".
   size_t n = 0;
@@ -71,7 +108,10 @@ std::string parse_glm_tool_calls(const std::string& content, const json::Value& 
     size_t n = 0;
     while (n < body.size() && name_char(body[n])) ++n;
     const std::string name = body.substr(0, n);
-    if (!name.empty() && glm_tool_call_body(body)) {
+    json::Value noted;
+    if (call_notation_tool_call(body, tools, noted)) {
+      out.push_back(std::move(noted));
+    } else if (!name.empty() && glm_tool_call_body(body)) {
       json::Value args = json::Value::object();
       size_t p = n;
       while (true) {

@@ -69,6 +69,9 @@ std::optional<SplitPattern> split_pattern_from_gguf_pre(std::string_view pre) {
   // DeepSeek-V4.1's tokenizer so because the checksum matches JoyAI-LLM-Flash's first.
   if (pre == "deepseek-v3" || pre == "joyai-llm") return SplitPattern::kDeepSeekV3;
   if (pre == "lfm2") return SplitPattern::kLfm2;
+  // spark2_5 (XHToken's llama.cpp: LLAMA_VOCAB_PRE_TYPE_SPARK2_5): the Hugging Face tokenizer's four splits
+  // (numbers in threes, CJK runs, its word pattern, single digits) as kSpark runs them, merges not ignored.
+  if (pre == "spark2_5") return SplitPattern::kSpark;
   return std::nullopt;
 }
 

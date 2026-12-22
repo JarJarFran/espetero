@@ -22,6 +22,7 @@ struct ChatJob {
   GenRequest gen;
   bool reasoning_open = false;      // the prompt opened a <think> block
   bool continued = false;           // continue_final_message: the prompt ends inside the final assistant turn
+  bool continued_reasoning = false; // ... inside its reasoning (a final message of reasoning only)
   bool split_reasoning = true;      // report reasoning separately (chat)
   std::vector<std::string> stops;
   bool stream = false;
@@ -149,6 +150,12 @@ std::string parse_gemma_tool_calls(const std::string& content, json::Value& call
 std::string parse_glm_tool_calls(const std::string& content, const json::Value& tools, json::Value& calls,
                                  const std::vector<size_t>* at = nullptr);
 bool glm_tool_call_body(const std::string& body);  // "NAME" or "NAME<arg_key>...": not Qwen's "\n<function="
+// A call body in function-call notation, NAME({"key": value, ...}) (whitespace around allowed): the notation
+// some agent prompts write calls in (SparkACEHarness's skills: skills_op_edge_tables_inspect({"file": ...})),
+// which small models copy inside <tool_call> instead of their template's format. When NAME is one of `tools`
+// (any name when no tools are declared) and the parentheses hold one JSON object, fills `call` (OpenAI shape)
+// and returns true. Both tool-call parsers read such bodies too.
+bool call_notation_tool_call(const std::string& body, const json::Value& tools, json::Value& call);
 // Tool calls in MiniCPM5 format (minicpm_tools.cpp):
 //   <function name="NAME"><param name="P">VALUE</param>...</function>
 // several in a row; VALUE as written or inside <![CDATA[...]]>, JSON for the parameter's declared non-string

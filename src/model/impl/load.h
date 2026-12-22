@@ -826,6 +826,12 @@ inline void load_qwen35(Model& m, const std::string& path, bool want_vision, std
     no_lora("the GGUF file");
     GGUFSource text(path);
     m.format = "gguf";
+    if (text.file().get_string("general.architecture", "") == "spark2_5") {  // Spark-X2.5 / X2.6 (model.* names)
+      if (!mtp.empty() && mtp != "none") fail("--mtp: Spark has no drafting head (prompt lookup drafts only)");
+      m.cfg = config_from_spark_gguf(text.file());
+      load_spark(m, text);
+      return;
+    }
     if (text.file().get_string("general.architecture", "") == "gemma4") {
       if (!mtp.empty() && mtp != "none") fail("--mtp: Gemma 4 has no drafting head (prompt lookup drafts only)");
       m.cfg = config_from_gemma_gguf(text.file());

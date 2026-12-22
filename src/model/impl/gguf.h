@@ -336,6 +336,7 @@ class GGUFSource : public WeightSource {
     const std::string arch = f_.get_string("general.architecture", "");
     if (!family::gguf_arch_supported(arch)) fail(family::unsupported_gguf(path, arch));
     gemma_ = arch == "gemma4";
+    spark_ = arch == "spark2_5";
     arch_ = arch;
     // The multi-token-prediction (nextn) layer follows the decoder blocks.
     const int64_t nextn = f_.get_int(arch + ".nextn_predict_layers", 0);
@@ -478,6 +479,7 @@ class GGUFSource : public WeightSource {
   }
 
   bool map(const std::string& name, std::string& out) const {
+    if (spark_) return map_spark(name, out);
     static const std::string L = "language_model.model.layers.";
     static const std::string MTP = "language_model.mtp.";
     // Gemma 4 (llama.cpp's gemma4 names): the feed-forward norms, the
@@ -618,10 +620,38 @@ class GGUFSource : public WeightSource {
     return false;
   }
 
+  // Spark-X2.5 / X2.6 (llama.cpp's spark2_5 names) under the Hugging Face
+  // names load_spark reads (model.*): llama.cpp keeps the fused q_k_v_proj and
+  // the head gates (g_proj, BF16) as they are and stores input_layernorm /
+  // post_attention_layernorm as attn_norm / ffn_norm.
+  static bool map_spark(const std::string& name, std::string& out) {
+    static const std::string L = "model.layers.";
+    if (name == "model.embedding.weight") return out = "token_embd.weight", true;
+    if (name == "model.norm.weight") return out = "output_norm.weight", true;
+    if (name == "lm_head.weight") return out = "output.weight", true;
+    if (name.compare(0, L.size(), L) != 0) return false;
+    const size_t dot = name.find('.', L.size());
+    if (dot == std::string::npos) return false;
+    static const std::vector<std::pair<std::string, std::string>> suffix = {
+        {".input_layernorm.weight", ".attn_norm.weight"},
+        {".post_attention_layernorm.weight", ".ffn_norm.weight"},
+        {".self_attn.q_k_v_proj.weight", ".attn_qkv.weight"},
+        {".self_attn.g_proj.weight", ".attn_gate.weight"},
+        {".self_attn.out_proj.weight", ".attn_output.weight"},
+        {".mlp.gate_proj.weight", ".ffn_gate.weight"},
+        {".mlp.up_proj.weight", ".ffn_up.weight"},
+        {".mlp.down_proj.weight", ".ffn_down.weight"},
+    };
+    const std::string rest = name.substr(dot);
+    for (const auto& [hf, gg] : suffix)
+      if (rest == hf) return out = "blk." + name.substr(L.size(), dot - L.size()) + gg, true;
+    return false;
+  }
+
   GGUFFile f_;
   std::string arch_;
   int mtp_block_ = -1;
-  bool gemma_ = false;
+  bool gemma_ = false, spark_ = false;
   mutable std::unordered_map<std::string, std::vector<float>> owned_;
   mutable std::unordered_map<std::string, std::vector<uint8_t>> owned_bytes_;
 };

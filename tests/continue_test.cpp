@@ -134,6 +134,31 @@ int main(int argc, char** argv) {
     const std::string want = "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe answer is";
     check(text == want, "qwen3.5 thinking: got " + show(text));
   }
+  // Spark-X2.6 (the template of XHToken/Spark-X2.6-1.7B-GGUF): SparkACEHarness ends a runaway thought
+  // with a final assistant message that holds only the thought (reasoning_content, empty content) and
+  // thinking off. The cut goes right after the thought, inside <think>: the generation prompt's header
+  // without its closed thought, then the thought, left open for the model to continue.
+  {
+    auto t = tmpl::Template::parse(read_file(dir + "/XHToken__Spark-X2.6-1.7B-GGUF.jinja"));
+    json::Value special = json::Value::object();
+    special.set("bos_token", std::string("<｜start▁of▁sentence｜>"));
+    special.set("eos_token", std::string("<｜end▁of▁sentence｜>"));
+    const std::string thought = "Two plus two is four.\n\nStop thinking. Act on the reasoning above now.";
+    json::Value one = json::Value::array();
+    one.push_back(msg("user", "What is 2+2?"));
+    json::Value two = one;
+    json::Value last = msg("assistant", "");
+    last.set("reasoning_content", thought);
+    two.push_back(last);
+    const std::string gen = tmpl::apply_chat_template(*t, one, json::Value(), true, nothink, special);
+    const std::string closed = "</think>";
+    check(gen.size() > closed.size() && gen.compare(gen.size() - closed.size(), closed.size(), closed) == 0,
+          "spark: the generation prompt without thinking closes the thought: got " + show(gen));
+    std::string text = tmpl::apply_chat_template(*t, two, json::Value(), false, nothink, special);
+    check(tmpl::cut_after_final_content(text, thought), "spark: thought found");
+    const std::string want = gen.substr(0, gen.size() - closed.size()) + "<think>" + thought;
+    check(text == want, "spark: got " + show(text) + "\n  want " + show(want));
+  }
   // Not found / empty: nothing changes.
   {
     std::string text = "<|im_start|>assistant\nHello<|im_end|>\n";

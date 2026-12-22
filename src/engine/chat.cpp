@@ -307,9 +307,15 @@ const ChatMarkers& chat_markers(const Engine& engine) {
   // prompt that ends with [THINK] opened it: a JSON grammar does so); calls are [TOOL_CALLS]NAME[ARGS]JSON.
   static const ChatMarkers mistral{"[THINK]", "[/THINK]", "[THINK]", "[TOOL_CALLS]", "", "[/INST]", "", "",
                                    false, false, false, true};
+  // Spark-X2.5 / X2.6: each turn opens with <｜start▁of▁sentence｜> and a role token (<|System|>, <|User|>,
+  // <|Bot|>, <|Tool|>: added tokens), the thought in <think>...</think>, GLM-style <tool_call>. With Qwen's
+  // markers it had no checkpoint boundary at all: every agent step computed its whole prompt again.
+  static const ChatMarkers spark{"<think>", "</think>", "<think>", "<tool_call>", "</tool_call>",
+                                 "<｜start▁of▁sentence｜>", "<|Bot|>", "<|System|>", false};
   if (engine.info().family == "inkling2") return inkling;
   if (engine.tokenizer().pre_tokenizer_name() == "tekken") return mistral;
   if (engine.info().family == "gemma4") return gemma;
+  if (engine.info().family == "spark2_5") return spark;
   // MiniCPM5: known by its template's tool-call format (<function name="..."><param name="...">).
   if (minicpm_tool_template(engine.tokenizer().chat_template())) return minicpm_markers();
   // Muse Glimmer 1.5: messages to recipients, calls in <atem:function_calls>.
@@ -487,7 +493,13 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     } else {
       invalid("content: a string or a list of parts");
     }
-    if (const json::Value* rc = m.get("reasoning_content"); rc && rc->is_string()) out.set("reasoning_content", *rc);
+    // An earlier reply's reasoning: reasoning_content (DeepSeek, llama.cpp), or reasoning (vLLM, OpenRouter) and
+    // reasoning_text, the names other servers stream it under and clients send it back with.
+    for (const char* key : {"reasoning_content", "reasoning", "reasoning_text"})
+      if (const json::Value* rc = m.get(key); rc && rc->is_string()) {
+        out.set("reasoning_content", *rc);
+        break;
+      }
     if (const json::Value* tc = m.get("tool_calls"); tc && tc->is_array()) {
       // Templates iterate arguments as a mapping; OpenAI sends a JSON string.
       json::Value calls = *tc;
@@ -517,6 +529,7 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // the text is cut right after that message's content
   // (tmpl::cut_after_final_content).
   std::string cont_text;    // the final assistant content the prompt ends with ("" : a new turn)
+  std::string cont_reasoning;  // or its reasoning, when it has no content: the prompt ends inside the open block
   bool cont_asked = false;  // continue_final_message: true (what cannot be continued is a 400)
   {
     const json::Value* cf = body.get("continue_final_message");
@@ -527,11 +540,32 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     cont_asked = cf && cf->as_bool();
     const json::Value& last = conv[conv.size() - 1];
     const bool last_assistant = last.get_string("role", "") == "assistant";
+    // A final assistant message that holds only reasoning (no content, no calls) is a thought to go on
+    // from, as llama-server continues it (COMMON_CHAT_CONTINUATION_REASONING, its prefill_assistant
+    // default): agent harnesses cut a runaway thought and ask for the same turn again with the thought
+    // so far and thinking off (SparkACEHarness's budget forcing). The prompt ends inside the reasoning
+    // block, after that text; the reply finishes the thought, closes it and answers.
+    auto thought_only = [&](const json::Value& msg) {
+      const json::Value* tc = msg.get("tool_calls");
+      if (tc && tc->is_array() && tc->size()) return false;
+      const json::Value* rc = msg.get("reasoning_content");
+      if (!rc || !rc->is_string() || rc->as_string().find_first_not_of(" \t\r\n") == std::string::npos) return false;
+      const json::Value* c = msg.get("content");
+      if (c && c->is_string()) return c->as_string().find_first_not_of(" \t\r\n") == std::string::npos;
+      if (c && c->is_array())
+        for (const json::Value& part : c->as_array())
+          if (part.get_string("type", "") != "text" || part.get_string("text", "").find_first_not_of(" \t\r\n") != std::string::npos)
+            return false;
+      return true;
+    };
+    const bool thought = last_assistant && !forced && thought_only(last) &&
+                         parse_response_format(body.get("response_format")).type == ResponseFormat::Text;
+    if (thought && !(agp && agp->as_bool()) && !(cf && !cf->as_bool())) cont_reasoning = last.get_string("reasoning_content", "");
     if (cont_asked && agp && agp->as_bool())
       throw RequestError(400, "continue_final_message: not with add_generation_prompt true");
     if (cont_asked && !last_assistant)
       throw RequestError(400, "continue_final_message: the last message must be an assistant message");
-    if (cont_asked || (!cf && agp && !agp->as_bool() && last_assistant)) {
+    if (cont_reasoning.empty() && (cont_asked || (!cf && agp && !agp->as_bool() && last_assistant))) {
       const json::Value* c = last.get("content");
       std::string why;  // why it cannot be continued
       if (const json::Value* tc = last.get("tool_calls"); tc && tc->is_array() && tc->size()) {
@@ -572,6 +606,10 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   }
   if (engine.options().default_thinking >= 0 && !kwargs.get("enable_thinking"))  // the server's (--thinking)
     kwargs.set("enable_thinking", engine.options().default_thinking == 1);
+  // reasoning_effort "none" turns thinking off (llama-server's rule, OpenAI's level for no reasoning).
+  if (const json::Value* e = body.get("reasoning_effort"); e && e->is_string() && e->as_string() == "none" &&
+                                                            !body.get("enable_thinking"))
+    kwargs.set("enable_thinking", false);
   // Thinking off for a template with efforts but no enable_thinking (Mistral 5's low / high / max, always
   // thinking): its lowest effort, the closest it takes.
   if (const json::Value* on = kwargs.get("enable_thinking"); on && on->is_bool() && !on->as_bool() &&
@@ -639,16 +677,19 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
       invalid(std::string("chat template: ") + e.what());
     }
   };
-  render(cont_text.empty());
-  if (!cont_text.empty() && !tmpl::cut_after_final_content(text, cont_text, &plain)) {
+  const std::string& cont_on = cont_text.empty() ? cont_reasoning : cont_text;
+  render(cont_on.empty());
+  if (!cont_on.empty() && !tmpl::cut_after_final_content(text, cont_on, &plain)) {
     if (cont_asked)
-      throw RequestError(400, "continue_final_message: this model's chat template does not render the final assistant "
-                              "message's text as it was sent");
+      throw RequestError(400, std::string("continue_final_message: this model's chat template does not render the final "
+                              "assistant message's ") + (cont_text.empty() ? "reasoning" : "text") + " as it was sent");
     cont_text.clear();  // add_generation_prompt false: a new turn, as before
+    cont_reasoning.clear();
     render(true);
   }
   if (parse_special_content) plain.clear();  // added tokens read everywhere: the ranges only placed the cut
-  job.continued = !cont_text.empty();
+  job.continued = !cont_text.empty() || !cont_reasoning.empty();
+  job.continued_reasoning = !cont_reasoning.empty();
   // A reasoning budget of 0 ends the reasoning at once (llama-server's rule): the prompt closes the
   // block it opened, with the budget message, so the reply is the answer alone.
   if (budget == 0 && !job.continued) {
@@ -823,17 +864,20 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   }
   // Checkpoint boundary: right after the final "<|im_start|>assistant\n"
   // (templates drop earlier reasoning when a conversation is re-sent, so that
-  // is where the next turn's prompt still matches). Gemma 4: "<|turn>model\n"
+  // is where the next turn's prompt still matches; Spark: "<｜start▁of▁sentence｜><|Bot|>"). Gemma 4: "<|turn>model\n"
   // (its empty thought channel after it is dropped from history too).
   const ChatMarkers& mk = chat_markers(engine);
   const int32_t im_start = tok.token_id(mk.turn);
-  const std::vector<int32_t> assistant = tok.encode(mk.assistant, false);
+  const std::vector<int32_t> assistant = tok.encode(mk.assistant, true);  // (Spark's <|Bot|> is an added token)
   g.split = -1;
+  int final_turn = -1;  // where that final assistant header starts
   for (int i = int(ids.size()) - 1; i >= 0 && im_start >= 0; --i)
     if (ids[size_t(i)] == im_start) {
       if (size_t(i) + 1 + assistant.size() <= ids.size() &&
-          std::equal(assistant.begin(), assistant.end(), ids.begin() + i + 1))
+          std::equal(assistant.begin(), assistant.end(), ids.begin() + i + 1)) {
         g.split = i + 1 + int(assistant.size());
+        final_turn = i;
+      }
       break;
     }
   // Gemma 4 continues the model's turn after tool results (no new turn
@@ -846,7 +890,7 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   // (A first turn after the BOS token, as Gemma 4's, MiniCPM5's and Muse's templates write it, counts too.)
   const size_t t0 = (mk.gemma || mk.minicpm || mk.muse) && !ids.empty() && ids[0] == tok.bos_id() && ids[0] != im_start ? 1 : 0;
   if (im_start >= 0 && ids.size() > t0 && ids[t0] == im_start) {
-    const std::vector<int32_t> system = tok.encode(mk.system, false);
+    const std::vector<int32_t> system = tok.encode(mk.system, true);
     if (t0 + 1 + system.size() <= ids.size() && std::equal(system.begin(), system.end(), ids.begin() + long(t0) + 1))
       for (size_t i = t0 + 1 + system.size(); i < ids.size(); ++i)
         if (ids[i] == im_start) {
@@ -889,6 +933,19 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
       if (mk.front() < g.img_split) g.pre_split = mk.front();
     }
   }
+  // History boundary (text prompts with no other instruction boundary): right after the header of the
+  // last assistant message before the final turn. Agent harnesses that send an earlier step's reasoning
+  // back only with the latest step (SparkACEHarness's gateway keeps one) render that message without it in
+  // the next request, so the previous prompt's end no longer matches; the next step still shares
+  // everything up to here, instead of only the system prompt (each step then computed the whole history).
+  if (g.pre_split < 0 && g.image_rows.empty() && final_turn > 0)
+    for (int i = final_turn - 1; i >= 0; --i)
+      if (ids[size_t(i)] == im_start && size_t(i) + 1 + assistant.size() <= ids.size() &&
+          std::equal(assistant.begin(), assistant.end(), ids.begin() + i + 1)) {
+        const int p = i + 1 + int(assistant.size());
+        if (p - std::max(g.sys_split, 0) >= 32 && p < g.split) g.pre_split = p;
+        break;
+      }
   // Prefix hashes (FNV-1a over the token ids): a prompt whose shared prefix
   // another request is computing waits for that checkpoint.
   auto fnv = [&](int n) {
@@ -915,6 +972,7 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
       job.reasoning_open = job.reasoning_open || (!think.empty() && ids.size() >= think.size() &&
                                                   std::equal(think.begin(), think.end(), ids.end() - long(think.size())));
     }
+  if (job.continued_reasoning) job.reasoning_open = true;  // the prompt ends inside the final message's reasoning
   // A reasoning budget: a reply that reasons this long without closing the block is cut there and
   // continued with the budget message and the close (run_chat_stream). It needs the close as one
   // token, and a reply whose reasoning the prompt opened or (Gemma 4) the model opens with its first

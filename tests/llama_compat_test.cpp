@@ -149,6 +149,9 @@ int main() {
     check(!has(l, "--lora") && !has(l, "--embedding-pooling") && !has(l, "cls"), "a GGUF LoRA and cls pooling: ignored: " + joined(l));
     const auto d = run({"-m", "m.gguf", "--lora", "/tmp"});
     check(has(d, "--lora /tmp"), "a LoRA directory: merged at load: " + joined(d));
+    const auto s = run({"-m", "m.gguf", "--temp", "0.8", "--top-k", "40", "--top-p", "0.95", "--min-p", "0.05"});
+    check(has(s, "--temperature 0.8") && has(s, "--top-k 40") && has(s, "--top-p 0.95") && has(s, "--min-p 0.05"),
+          "sampling flags: the server's defaults: " + joined(s));
   }
   {
     // llama-server passes enable_thinking to the template, true unless turned off.

@@ -64,6 +64,10 @@ const std::vector<Opt>& options() {
       {{"--reasoning-budget"}, true, ""},
       {{"--reasoning-budget-message"}, true, "reasoning-budget-message"},
       {{"--pooling"}, true, ""},
+      {{"--temp", "--temperature"}, true, "temperature"},
+      {{"--top-k"}, true, "top-k"},
+      {{"--top-p"}, true, "top-p"},
+      {{"--min-p"}, true, "min-p"},
       {{"--lora"}, true, ""},
       // accepted, nothing to do
       {{"-ngl", "--gpu-layers", "--n-gpu-layers"}, true, nullptr},
@@ -95,10 +99,6 @@ const std::vector<Opt>& options() {
       {{"-to", "--timeout"}, true, nullptr},
       {{"--threads-http"}, true, nullptr},
       {{"-s", "--seed"}, true, nullptr},
-      {{"--temp"}, true, nullptr},
-      {{"--top-k"}, true, nullptr},
-      {{"--top-p"}, true, nullptr},
-      {{"--min-p"}, true, nullptr},
       {{"--repeat-penalty"}, true, nullptr},
       {{"--keep"}, true, nullptr},
       {{"--load-mode"}, true, nullptr},
@@ -203,7 +203,9 @@ void print_help() {
       "-rea,  --reasoning [on|off|auto]           thinking for requests that do not say (default: auto, on)\n"
       "--chat-template-kwargs STRING              read for enable_thinking (true / false) only\n"
       "--lora FNAME                               a LoRA adapter directory (PEFT or mlx_lm), merged at load\n"
-      "--pooling {mean,last}                      embeddings pooling (default: last)\n\n"
+      "--pooling {mean,last}                      embeddings pooling (default: last)\n"
+      "--temp, --top-k, --top-p, --min-p N        sampling of requests that omit it (default: the model's\n"
+      "                                           generation config, else OpenAI's)\n\n"
       "----- server params -----\n\n"
       "--host HOST                                ip address to listen (default: 127.0.0.1)\n"
       "--port PORT                                port to listen (default: 8080)\n"

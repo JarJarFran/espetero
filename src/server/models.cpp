@@ -470,6 +470,22 @@ Geometry lfm2_geometry(const json::Value& tc) {
   return g;
 }
 
+// Config::validate's Spark checks (config.json and GGUF alike).
+void spark_validate(Geometry& g, bool experts) {
+  g.ld = std::max(g.H * g.HD + 2 * g.Hkv * g.HD, g.D);
+  g.known = g.D > 0 && g.L > 0 && g.V > 0;
+  if (!g.D || !g.I || !g.L || !g.H || !g.Hkv || !g.V || !g.window)
+    g.unsupported = "incomplete Spark configuration";
+  else if (g.HD != 256)
+    g.unsupported = "unsupported Spark head size (256)";
+  else if (g.H % g.Hkv)
+    g.unsupported = "unsupported Spark head grouping";
+  else if (const int G = g.H / g.Hkv; G != 1 && G != 2 && G != 4 && G != 8)
+    g.unsupported = "unsupported Spark GQA group " + std::to_string(G);
+  else if (g.D % 64 || g.I % 64 || experts)
+    g.unsupported = "unsupported Spark geometry";
+}
+
 // Spark-X2.5 / X2.6: config_from_spark's reading (src/model/impl/config.h)
 // and Config::validate's Spark checks, on Gemma 4's pools and scratch.
 Geometry spark_geometry(const json::Value& tc) {
@@ -490,18 +506,7 @@ Geometry spark_geometry(const json::Value& tc) {
       s = (*types)[size_t(i)].as_string() == "sliding_attention";
     s ? ++g.n_swa : ++g.n_full;
   }
-  g.ld = std::max(g.H * g.HD + 2 * g.Hkv * g.HD, g.D);
-  g.known = g.D > 0 && g.L > 0 && g.V > 0;
-  if (!g.D || !g.I || !g.L || !g.H || !g.Hkv || !g.V || !g.window)
-    g.unsupported = "incomplete Spark configuration";
-  else if (g.HD != 256)
-    g.unsupported = "unsupported Spark head size (256)";
-  else if (g.H % g.Hkv)
-    g.unsupported = "unsupported Spark head grouping";
-  else if (const int G = g.H / g.Hkv; G != 1 && G != 2 && G != 4 && G != 8)
-    g.unsupported = "unsupported Spark GQA group " + std::to_string(G);
-  else if (g.D % 64 || g.I % 64 || tc.get_int("num_experts", 0) > 0)
-    g.unsupported = "unsupported Spark geometry";
+  spark_validate(g, tc.get_int("num_experts", 0) > 0);
   return g;
 }
 
@@ -754,6 +759,21 @@ Geometry geometry_from_gguf(const GgufHeader& h) {
     for (const Tensor& t : h.tensors)
       if (t.name == "token_embd.weight" && t.shape.size() == 2) g.V = int(t.shape[1]);
     g.known = g.D > 0 && g.L > 0 && g.V > 0;
+    return g;
+  }
+  if (arch == "spark2_5") {  // Spark-X2.5 / X2.6: config_from_spark_gguf's reading
+    g.gemma = g.spark = true;
+    g.D = int(h.get_int(a + "embedding_length", 0));
+    g.I = int(h.get_int(a + "feed_forward_length", 0));
+    g.L = int(h.get_int(a + "block_count", 0));
+    g.H = int(h.get_int(a + "attention.head_count", 0));
+    g.Hkv = g.Hkv_g = int(h.get_int(a + "attention.head_count_kv", 0));
+    g.HD = g.HDg = int(h.get_int(a + "attention.key_length", 256));
+    g.window = int(h.get_int(a + "attention.sliding_window", 0));
+    for (const Tensor& t : h.tensors)
+      if (t.name == "token_embd.weight" && t.shape.size() == 2) g.V = int(t.shape[1]);
+    for (int i = 0; i < g.L; ++i) (i % 4 != 3 ? g.n_swa : g.n_full)++;  // the pattern's 3 sliding : 1 full
+    spark_validate(g, h.get_int(a + "expert_count", 0) > 0);
     return g;
   }
   if (arch == "gemma4") {

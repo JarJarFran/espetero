@@ -37,4 +37,8 @@ struct SamplingDefaults {
 // throws: unreadable files give no defaults.
 SamplingDefaults read_sampling_defaults(const std::string& path);
 
+// The server's --temperature / --top-p / --top-k / --min-p (llama-server
+// mode: --temp ...) over the model's defaults: each one given wins.
+void apply_sampling_flags(SamplingDefaults& d, const SamplingDefaults& flags);
+
 }  // namespace espetero

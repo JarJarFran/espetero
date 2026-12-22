@@ -366,10 +366,14 @@ std::string parse_tool_calls(const std::string& content, const json::Value& tool
   const std::string open = "<tool_call>", close = "</tool_call>";
   size_t at = find_marker(content, open, at_ok);
   if (at == std::string::npos) return content;
-  {  // GLM: <tool_call>NAME<arg_key>... (no <function=)
-    const size_t b0 = at + open.size(), e = content.find(close, b0);
+  // GLM: <tool_call>NAME<arg_key>... (no <function=). Any call of that shape hands the reply over: a reply
+  // can open with a call in function-call notation (NAME({...})), which both parsers read, then go on in GLM's.
+  for (size_t a = at; a != std::string::npos;) {
+    const size_t b0 = a + open.size(), e = content.find(close, b0);
     if (glm_tool_call_body(content.substr(b0, e == std::string::npos ? std::string::npos : e - b0)))
       return parse_glm_tool_calls(content, tools, calls, at_ok);
+    if (e == std::string::npos) break;
+    a = find_marker(content, open, at_ok, e + close.size());
   }
   std::string before = content.substr(0, at);
   while (!before.empty() && (before.back() == '\n' || before.back() == ' ')) before.pop_back();
@@ -392,7 +396,10 @@ std::string parse_tool_calls(const std::string& content, const json::Value& tool
     size_t end = content.find(close, body0);
     const std::string body = content.substr(body0, end == std::string::npos ? std::string::npos : end - body0);
     const size_t f0 = body.find("<function=");
-    if (f0 != std::string::npos) {
+    json::Value noted;
+    if (f0 == std::string::npos && call_notation_tool_call(body, tools, noted)) {
+      out.push_back(std::move(noted));
+    } else if (f0 != std::string::npos) {
       const size_t f1 = body.find('>', f0);
       std::string name = body.substr(f0 + 10, f1 == std::string::npos ? std::string::npos : f1 - f0 - 10);
       json::Value args = json::Value::object();
