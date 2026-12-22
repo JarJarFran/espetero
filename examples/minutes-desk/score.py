@@ -16,7 +16,10 @@ from openpyxl import load_workbook
 
 sys.path.insert(0, str(Path(__file__).parent / "skill/minutes-desk/scripts"))
 from minutes import MONTHS, NONE, check, clock_times, plain  # noqa: E402
-from cases import CASES  # noqa: E402
+from cases import CASES as FIRST  # noqa: E402
+from cases_heldout import CASES as HELDOUT  # noqa: E402
+
+CASES = {**FIRST, **HELDOUT}
 
 COLUMNS = ("action", "owner", "deadline", "status", "quote", "paragraph")
 
