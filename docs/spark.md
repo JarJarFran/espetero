@@ -67,12 +67,19 @@ needs from the server, and Espetero does:
 - its gateway's budget forcing: when a thought runs away, the gateway sends
   the request again with the thought so far as a final assistant message
   (`reasoning` or `reasoning_content`, empty content, ending with "Stop
-  thinking. Act on the reasoning above now…") and thinking off. Espetero, as
-  llama-server, continues that message inside the open thought: the model
-  closes it and calls the tool or answers (`tests/continue_test.cpp`). Any
-  final assistant message that holds only a thought is continued this way
-  unless the request sets `add_generation_prompt: true` or
-  `continue_final_message: false`.
+  thinking. Act on the reasoning above now…") and thinking off. Espetero
+  closes the thought there, as the model's template closes it, and the reply
+  is the tool call or the answer (`tests/continue_test.cpp`). Without thinking
+  off, a final assistant message that holds only a thought is continued inside
+  the open thought, as llama-server does, unless the request sets
+  `add_generation_prompt: true` or `continue_final_message: false`.
+
+Until 22 December 2026 Espetero left the thought open with thinking off too. In
+the OfficeBench runs below the model closed it by itself every time, but the
+4B, turning English meeting minutes into an action list, went on for another
+16,000 characters in 9 of 11 such requests, and after three in a row the
+harness ends the run. The same 11 requests again: 5 ended in a tool call with
+the thought left open, 11 with it closed.
 
 ## Spark-ACE OfficeBench
 

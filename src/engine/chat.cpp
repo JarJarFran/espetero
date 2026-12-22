@@ -544,7 +544,8 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
     // from, as llama-server continues it (COMMON_CHAT_CONTINUATION_REASONING, its prefill_assistant
     // default): agent harnesses cut a runaway thought and ask for the same turn again with the thought
     // so far and thinking off (SparkACEHarness's budget forcing). The prompt ends inside the reasoning
-    // block, after that text; the reply finishes the thought, closes it and answers.
+    // block, after that text; the reply finishes the thought, closes it and answers. With thinking off the
+    // block is closed there (below): left open, the model may go on thinking as long again.
     auto thought_only = [&](const json::Value& msg) {
       const json::Value* tc = msg.get("tool_calls");
       if (tc && tc->is_array() && tc->size()) return false;
@@ -679,6 +680,7 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   };
   const std::string& cont_on = cont_text.empty() ? cont_reasoning : cont_text;
   render(cont_on.empty());
+  const std::string whole = cont_reasoning.empty() ? std::string() : text;  // before the cut
   if (!cont_on.empty() && !tmpl::cut_after_final_content(text, cont_on, &plain)) {
     if (cont_asked)
       throw RequestError(400, std::string("continue_final_message: this model's chat template does not render the final "
@@ -690,6 +692,13 @@ ChatJob prepare_chat(Engine& engine, const json::Value& body, bool run, ImageMem
   if (parse_special_content) plain.clear();  // added tokens read everywhere: the ranges only placed the cut
   job.continued = !cont_text.empty() || !cont_reasoning.empty();
   job.continued_reasoning = !cont_reasoning.empty();
+  // Thinking off: the thought ends where the client left it, closed as the template closes it, and the reply
+  // is the answer or the call.
+  if (const json::Value* on = kwargs.get("enable_thinking"); job.continued_reasoning && on && on->is_bool() && !on->as_bool()) {
+    const std::string closing = tmpl::reasoning_closing(whole.substr(text.size()), chat_markers(engine).think_close);
+    text += closing;
+    job.continued_reasoning = closing.empty();
+  }
   // A reasoning budget of 0 ends the reasoning at once (llama-server's rule): the prompt closes the
   // block it opened, with the budget message, so the reply is the answer alone.
   if (budget == 0 && !job.continued) {

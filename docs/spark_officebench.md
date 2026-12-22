@@ -105,7 +105,8 @@ What SparkACEHarness needed from the server, now in `main` (details in [spark.md
 
 - The `spark2_5` GGUF layout and tokenizer. The Q4_K_M agrees with an fp32 reference on the same weights in the argmax
   of all 272 rows compared.
-- The harness's budget forcing: a last message that holds only a thought is continued inside that thought.
+- The harness's budget forcing: a last message that holds only a thought is continued inside that thought. (Later
+  versions close the thought when the request turns thinking off: [spark.md](spark.md#sparkaceharness).)
 - Tool calls in the function-call notation above, and `reasoning_effort: "none"` for no thinking.
 - Prompt checkpoints at Spark's turn markers. The harness drops the reasoning of earlier steps, so a step's prompt no
   longer starts with the whole previous one; a checkpoint after the last assistant header keeps the rest. In one task
