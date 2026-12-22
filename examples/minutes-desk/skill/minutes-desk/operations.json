@@ -3,7 +3,7 @@
   "script": "scripts/minutes.py",
   "operations": {
     "action_list": {
-      "description": "Write the action list workbook from your rows. Every row is compared with the minutes; rows that cannot be confirmed are marked REVIEW with the reason.",
+      "description": "Write the action list workbook from your rows. Every row is compared with the minutes; each is marked OK, REVIEW (with the reason) or OPEN (pending).",
       "function": "action_list",
       "parameters": {
         "type": "object",
@@ -44,7 +44,7 @@
       "reads": ["minutes"],
       "writes": ["output"],
       "dependencies": [],
-      "summary_fields": ["rows", "confirmed_by_check", "to_review", "left_out"],
+      "summary_fields": ["rows", "marks", "to_review", "left_out"],
       "tool": "op_minutes_desk_action_list"
     }
   }

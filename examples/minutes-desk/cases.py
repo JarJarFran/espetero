@@ -119,10 +119,12 @@ PROMPT = """Turn inputs/minutes.docx into an action list for the person who chai
 - If a later paragraph changes an action, the row shows the final version.
 - Do not list rejected ideas or work already done."""
 
-if __name__ == "__main__":  # python cases.py DIR [heldout]: DIR/<case>/minutes.docx and DIR/prompt.txt
+if __name__ == "__main__":  # python cases.py DIR [heldout|fresh]: DIR/<case>/minutes.docx and DIR/prompt.txt
     import sys
     if "heldout" in sys.argv[2:]:
         from cases_heldout import CASES
+    if "fresh" in sys.argv[2:]:
+        from cases_fresh import CASES
     from pathlib import Path
     from docx import Document
     root = Path(sys.argv[1])

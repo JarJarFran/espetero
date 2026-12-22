@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Action list from meeting minutes: the model proposes rows, this file checks each one against the
-minutes and writes the workbook. Nothing here corrects a row's content; a row that cannot be
-confirmed says REVIEW and why."""
+minutes and writes the workbook. Nothing here corrects a row's content. A row says REVIEW, and why, when
+its quote, owner or deadline is not where it says or a later paragraph speaks of it again; OPEN when it is
+pending, which is for the chair to decide; OK otherwise. Whether something was agreed is not checked."""
 import re
 from pathlib import Path
 
@@ -12,11 +13,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 
 MONTHS = "january february march april may june july august september october november december".split()
 DAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
-AGREED = re.compile(r"\b(agreed|agrees|approved|accepted|confirmed|decided|go ahead|yes|ok|okay|fine|settled)\b", re.I)
-UNDECIDED = re.compile(r"\b(not (?:yet )?(?:agreed|approved|confirmed|decided|sure)|no decision|undecided|to be decided|pending|let us (?:decide|ask|see)|"
-                       r"needs? (?:the |an? )?(?:approval|budget)|before (?:I|we) (?:say yes|decide|agree)|(?:could|should|shall) we|we could|would like|what about|"
-                       r"maybe|perhaps|leave it open|come back to (?:it|this)|next (?:meeting|time)|parked?)\b", re.I)
 NONE = re.compile(r"^\W*(not stated|none|n/?a|unknown|tbd|-)?\W*$", re.I)
+OPEN = "pending: decide it, or correct the status if it was agreed"
 STOP = set("the a an and or of to in on at by for with from is are be will it its this that we i you our as not".split())
 
 
@@ -40,7 +38,8 @@ def plain(text):
 
 
 def content_words(text):
-    return {w for w in re.findall(r"[a-z]{4,}", plain(text)) if w not in STOP and w not in MONTHS and w not in DAYS}
+    """Words of four letters or more without their ending, so that "posters printed" meets "print the posters"."""
+    return {re.sub(r"(ings?|ers?|ed|es|s)$", "", w) for w in re.findall(r"[a-z]{4,}", plain(text)) if w not in STOP and w not in MONTHS and w not in DAYS}
 
 
 def clock_times(text):
@@ -77,7 +76,7 @@ def date_tokens(text):
 
 
 def check(row, text):
-    """(paragraph, reasons): where the quote is, and why the row needs a person (empty: confirmed)."""
+    """(paragraph, reasons): where the quote is, and what the minutes do not confirm there (empty: nothing)."""
     why, where, quote = [], row["paragraph"], plain(row["quote"]).strip('"').rstrip(".")
     if not quote or quote not in plain(text.get(where, "")):
         found = [k for k, t in text.items() if quote and quote in plain(t)]
@@ -103,12 +102,11 @@ def check(row, text):
             why.append(f"deadline {row['deadline']!r} is not in {where}")
     elif re.search(r"\bby (?:the )?(?:\d|noon|%s)" % "|".join(DAYS + MONTHS), plain(source)):
         why.append(f"no deadline, but {where} says \"by ...\"")
-    undecided, agreed = UNDECIDED.search(source), AGREED.search(source)
-    if row["status"] == "confirmed" and (undecided or not agreed):
-        why.append(f"marked confirmed, but {where} " + (f"says \"{undecided.group(0)}\"" if undecided else "has no word of agreement"))
-    if row["status"] == "pending" and agreed and not undecided:
-        why.append(f"marked pending, but {where} says \"{agreed.group(0)}\"")
     return where, why
+
+
+def mark(row, why):
+    return "REVIEW" if why else "OPEN" if row["status"] == "pending" else "OK"
 
 
 def action_list(minutes, rows, output, base=None, replace_existing=False):
@@ -132,7 +130,7 @@ def action_list(minutes, rows, output, base=None, replace_existing=False):
 
     book = Workbook()
     bold, wrap = Font(bold=True), Alignment(wrap_text=True, vertical="top")
-    amber, green, head = (PatternFill("solid", fgColor=c) for c in ("FFE699", "E2EFDA", "D9E1F2"))
+    amber, blue, green, head = (PatternFill("solid", fgColor=c) for c in ("FFE699", "DDEBF7", "E2EFDA", "D9E1F2"))
 
     def sheet(ws, header, widths):
         ws.append(header)
@@ -146,17 +144,17 @@ def action_list(minutes, rows, output, base=None, replace_existing=False):
     actions.title = "Actions"
     sheet(actions, ["#", "Action", "Owner", "Deadline", "Status", "Quote", "Paragraph", "Check", "Why"], [4, 38, 18, 22, 11, 52, 11, 9, 44])
     for n, (row, where, why) in enumerate(checked, 1):
-        actions.append([n, row["action"], row["owner"], row["deadline"], row["status"], row["quote"], where, "REVIEW" if why else "OK", "; ".join(why)])
+        actions.append([n, row["action"], row["owner"], row["deadline"], row["status"], row["quote"], where, mark(row, why), "; ".join(why) or (OPEN if row["status"] == "pending" else "")])
         line = actions[actions.max_row]
-        line[7].fill = amber if why else green
+        line[7].fill = {"REVIEW": amber, "OPEN": blue, "OK": green}[mark(row, why)]
         if where in lines:
             line[6].hyperlink = f"#Minutes!A{lines[where]}"
             line[6].font = Font(color="0563C1", underline="single")
     review = book.create_sheet("To review")
     sheet(review, ["What", "Where", "Why", "Decision (yours)"], [44, 12, 60, 30])
     for n, (row, where, why) in enumerate(checked, 1):
-        if why:
-            review.append([f"Row {n}: {row['action']}", where, "; ".join(why), None])
+        if mark(row, why) != "OK":
+            review.append([f"Row {n}: {row['action']}", where, "; ".join(why) or OPEN, None])
     for key in left_out:
         review.append(["Left out: is that right?", key, text[key], None])
     if review.max_row == 1:
@@ -173,6 +171,6 @@ def action_list(minutes, rows, output, base=None, replace_existing=False):
                     cell.data_type = "s"  # text from the minutes is never a formula
     target.parent.mkdir(parents=True, exist_ok=True)
     book.save(target)
-    return {"rows": len(checked), "confirmed_by_check": sum(not why for *_, why in checked),
+    return {"rows": len(checked), "marks": {m: sum(mark(row, why) == m for row, _, why in checked) for m in ("OK", "REVIEW", "OPEN")},
             "to_review": [{"row": n, "action": row["action"], "why": why} for n, (row, _, why) in enumerate(checked, 1) if why],
             "left_out": [{"paragraph": k, "text": text[k][:240]} for k in left_out]}

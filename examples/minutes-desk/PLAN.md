@@ -40,3 +40,29 @@ opened the new minutes.
 - **Success**: as before: no wrong or extra row says OK, and no missing action goes unlisted. Listing every paragraph left
   out makes the second half easy, so the number of paragraphs the user has to read, and the right rows marked REVIEW, are
   reported beside it.
+
+## Amendment 2: version 2 failed too; version 3, the last one
+
+Written 2026-12-22 12:45 CET, after the 20 runs on the held-out minutes and before the minutes of the last test exist.
+
+- **Version 2, 20 runs on another author's minutes** (58 actions per arm), scored as frozen at 89bbb20: `builtin` 28 right
+  in 7 delivered files of 10, `skill` 48 right in 10 of 10. In the skill's workbooks 10 rows were wrong and **6 of them
+  said OK**; 35 of 48 right rows said REVIEW. By the rule, a failure, and a worse one than the numbers of the rule show:
+  the mark was no help in telling wrong rows from right ones. The 3 missing actions were listed, among 117 paragraphs.
+- **Why**: the check looked for words of agreement ("agreed", "yes", "fine"). Its author's minutes used them; the new ones
+  said "Go for it", "took him up on it", "please do", "non-negotiable". The 6 rows that said OK were all `pending`: 4 tasks
+  the chair wanted done that nobody took, and a wish listed twice.
+- **A second fault of the scorer**, fixed for both arms: it could not read "22/04" and called it wrong. With the fix the
+  counts are 29 and 50 right, and 8 wrong rows with the same 6 saying OK. No fault was found in the new key.
+- **Time limit**: runs were stopped at 900 s, on a Mac whose GPU other jobs were using. It stopped 3 runs of `builtin` (2
+  before any file) and 3 of `skill` (all after the file). So part of the difference in files delivered comes from the load.
+- **Version 3**: the check no longer judges agreement. Marks are REVIEW (quote, owner or deadline not where the row says,
+  a later paragraph on the same action, or two rows for one action), OPEN (every `pending` row: the chair decides it) and OK. Words are compared
+  without their endings. The instructions say that a task nobody took is `confirmed` with no owner, and that a wish is not
+  a row. Its check, put over the workbooks of the first two tests, leaves none of the 11 wrong rows at OK and puts 11
+  of the 93 right ones at REVIEW; it was chosen by looking at them, so this proves nothing.
+- **Test**: five more minutes by another author, told the format and the traps and not to look here, as `cases_fresh.py`.
+  The `skill` arm only, two runs each, 10 runs, 1800 s each. Skill and scorer are frozen at the commit that adds this
+  amendment; only faults in the new key may be fixed, and are listed.
+- **Success**: no wrong or extra row says OK, no missing action goes unlisted, and fewer than half of the right rows say
+  REVIEW. There is no version 4: this result is published whatever it is.
