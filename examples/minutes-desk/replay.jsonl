@@ -1,0 +1,22 @@
+{"server": "fixed", "request": 0, "seconds": 16.8, "ended": "tool call", "thought_characters": 0, "tools": ["read"]}
+{"server": "fixed", "request": 1, "seconds": 7.3, "ended": "tool call", "thought_characters": 0, "tools": ["skills_load"]}
+{"server": "fixed", "request": 2, "seconds": 16.0, "ended": "tool call", "thought_characters": 0, "tools": ["skills_op_minutes_desk_action_list"]}
+{"server": "fixed", "request": 3, "seconds": 19.7, "ended": "tool call", "thought_characters": 0, "tools": ["skills_load"]}
+{"server": "fixed", "request": 4, "seconds": 8.8, "ended": "tool call", "thought_characters": 0, "tools": ["skills_load"]}
+{"server": "fixed", "request": 5, "seconds": 8.5, "ended": "tool call", "thought_characters": 0, "tools": ["skills_load"]}
+{"server": "fixed", "request": 6, "seconds": 25.7, "ended": "tool call", "thought_characters": 0, "tools": ["skills_load"]}
+{"server": "fixed", "request": 7, "seconds": 24.6, "ended": "tool call", "thought_characters": 0, "tools": ["skills_load"]}
+{"server": "fixed", "request": 8, "seconds": 14.9, "ended": "tool call", "thought_characters": 0, "tools": ["read"]}
+{"server": "fixed", "request": 9, "seconds": 37.9, "ended": "tool call", "thought_characters": 0, "tools": ["skills_op_minutes_desk_action_list"]}
+{"server": "fixed", "request": 10, "seconds": 10.1, "ended": "tool call", "thought_characters": 0, "tools": ["bash"]}
+{"server": "before", "request": 0, "seconds": 21.4, "ended": "tool call", "thought_characters": 70, "tools": ["read"]}
+{"server": "before", "request": 1, "seconds": 140.9, "ended": "cut at 16,000 characters of thought", "thought_characters": 16007, "tools": []}
+{"server": "before", "request": 2, "seconds": 62.8, "ended": "tool call", "thought_characters": 4845, "tools": ["skills_op_minutes_desk_action_list"]}
+{"server": "before", "request": 3, "seconds": 144.2, "ended": "tool call", "thought_characters": 11833, "tools": ["skills_op_minutes_desk_action_list"]}
+{"server": "before", "request": 4, "seconds": 147.3, "ended": "cut at 16,000 characters of thought", "thought_characters": 16002, "tools": []}
+{"server": "before", "request": 5, "seconds": 169.9, "ended": "cut at 16,000 characters of thought", "thought_characters": 16002, "tools": []}
+{"server": "before", "request": 6, "seconds": 176.2, "ended": "cut at 16,000 characters of thought", "thought_characters": 16004, "tools": []}
+{"server": "before", "request": 7, "seconds": 146.9, "ended": "cut at 16,000 characters of thought", "thought_characters": 16003, "tools": []}
+{"server": "before", "request": 8, "seconds": 10.5, "ended": "tool call", "thought_characters": 0, "tools": ["bash"]}
+{"server": "before", "request": 9, "seconds": 130.0, "ended": "tool call", "thought_characters": 10363, "tools": ["skills_op_minutes_desk_action_list"]}
+{"server": "before", "request": 10, "seconds": 145.4, "ended": "cut at 16,000 characters of thought", "thought_characters": 16002, "tools": []}

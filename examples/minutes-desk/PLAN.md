@@ -103,3 +103,17 @@ Written 2026-12-22 15:28 CET, before any run with the fixed server.
   10 runs of the last test again on the fixed server. Skill v3, minutes, key and scorer as they were, all frozen.
 - **What counts**: (a) how many requests end in a call or an answer; (b) how many of the 10 runs deliver a file, against 7
   of 10. The numbers of the check are reported too, but the verdict on it stands: version 3 failed, and it is not changed.
+
+## Result of the test of the fix
+
+Written 2026-12-22 after its runs, scored with skill and scorer as frozen at dba60a1.
+
+- **(a) The 11 recorded requests again**: on the server as it was 5 end in a tool call and 6 are cut again at 16,000
+  characters; on the fixed one all 11 end in a tool call, with no more thought.
+- **(b) The 10 runs again**: 10 of 10 files, against 7 of 10. Both times the harness cut 35 thoughts. Before, 17 of the
+  cuts were followed by no action; now none.
+- **The check, again a failure by the rule.** 39 of 62 actions right; 18 wrong or extra rows, 11 of them OK; 7 actions
+  missing in the files, 1 of them not listed; 12 of 39 right rows say REVIEW. Of the 11, 2 are right with a date the
+  scorer cannot read ("12 noon on Monday 10 May"), 6 lack the month, and 3 are wrong on any reading: a cancelled
+  projector, the freeholder letter given to Hester, who only noted it, and "leave the lane hedge alone" as a task.
+- **So**: the fix is about finishing. About 60 % of the actions in delivered files are right, before and after.

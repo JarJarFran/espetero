@@ -1,0 +1,6 @@
+Turn inputs/minutes.docx into an action list for the person who chairs the meeting. Write output/actions.xlsx with one row per action and these columns: Action, Owner, Deadline, Status, Quote, Paragraph.
+- Status is confirmed (the chair agreed) or pending (proposed, not agreed).
+- Quote is the sentence of the minutes that supports the row, copied word for word. Paragraph is its locator, such as body/7.
+- Write "not stated" for an owner or a deadline the minutes do not give.
+- If a later paragraph changes an action, the row shows the final version.
+- Do not list rejected ideas or work already done.
