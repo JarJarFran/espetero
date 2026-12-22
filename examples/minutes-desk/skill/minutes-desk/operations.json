@@ -44,7 +44,7 @@
       "reads": ["minutes"],
       "writes": ["output"],
       "dependencies": [],
-      "summary_fields": ["rows", "confirmed_by_check", "to_review", "not_cited"],
+      "summary_fields": ["rows", "confirmed_by_check", "to_review", "left_out"],
       "tool": "op_minutes_desk_action_list"
     }
   }

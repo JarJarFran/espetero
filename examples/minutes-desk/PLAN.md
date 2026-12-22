@@ -19,3 +19,24 @@ Written 2026-12-22 07:31 CET, before the model has seen any of these files.
 - Every run counts. A run is repeated only if the server or the Mac failed, and that is said.
 - The skill, the cases, the key and the scorer are frozen at the commit that adds this file. The author wrote both the
   check's cue words and the minutes, so the check's hit rate here says little about minutes written by others.
+
+## Amendment 1: version 1 failed the rule above; version 2 and new minutes
+
+Written 2026-12-22 08:38 CET, after the 20 runs of version 1 (commit b8032d9) and before anyone but their author has
+opened the new minutes.
+
+- **Version 1, 20 runs**: `builtin` 44 of 48 actions right, `skill` 42 of 48. In the skill's workbooks 3 rows were wrong:
+  2 said REVIEW, 1 said OK (the old deadline of an action listed again beside the new one). 3 proposals without a decision
+  were missing and "To review" did not list them. By the rule, a failure.
+- **The scorer had a fault**, fixed for both arms: it looked for an action in the quote too, so two actions quoted from one
+  paragraph were taken for each other (it had scored 40 and 38). It now also reads the workbook's own Check column.
+- **Version 2 of the skill**: every paragraph no row cites is listed under "To review", instead of those with a commitment
+  word; two rows that look like the same action are marked; a later paragraph on the same subject that no row cites marks
+  the row; a pending row whose paragraph shows agreement is marked; am/pm, noon and short month names are read; the
+  instructions say that an undecided proposal is a row and that no other tool may change the workbook.
+- **Test**: five new minutes by another author (an AI agent that was told the format of a key and the kinds of traps, and
+  not to look at this folder), as `cases_heldout.py`. Both arms, two runs each, 20 runs. The skill and the scorer are
+  frozen at the commit that adds this amendment; only faults in the new key itself may be fixed, and are listed.
+- **Success**: as before: no wrong or extra row says OK, and no missing action goes unlisted. Listing every paragraph left
+  out makes the second half easy, so the number of paragraphs the user has to read, and the right rows marked REVIEW, are
+  reported beside it.

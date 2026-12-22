@@ -2,7 +2,8 @@
 """Five synthetic minutes and, for each, the actions a careful reader would list. All names and events are invented.
 
 key: match = words that identify the action in a row's action or quote; owner = names accepted ("" = not stated);
-due = (day, month, "HH:MM" or None), None = not stated; status = confirmed, pending or any.
+due = (day, month, "HH:MM" or None), None = not stated; status = confirmed, pending or any;
+paragraph = the one that settles it.
 neutral: rows that are neither right nor wrong. Every other row counts as an extra row."""
 
 CASES = {
@@ -19,11 +20,11 @@ CASES = {
             "10:33 Lena: I will collect the old access cards by 29 January. Ruth: Agreed.",
         ],
         "key": [
-            {"match": r"removal", "owner": ["Nadia"], "due": (15, 1, "17:00"), "status": "confirmed"},
-            {"match": r"cabinet|socket", "owner": ["Omar"], "due": (29, 1, "12:00"), "status": "confirmed"},
-            {"match": r"packing", "owner": ["Lena"], "due": None, "status": "confirmed"},
-            {"match": r"printer", "owner": ["", "Omar"], "due": None, "status": "pending"},
-            {"match": r"access card", "owner": ["Lena"], "due": (29, 1, None), "status": "confirmed"},
+            {"match": r"removal", "owner": ["Nadia"], "due": (15, 1, "17:00"), "status": "confirmed", "paragraph": 4},
+            {"match": r"cabinet|socket", "owner": ["Omar"], "due": (29, 1, "12:00"), "status": "confirmed", "paragraph": 5},
+            {"match": r"packing", "owner": ["Lena"], "due": None, "status": "confirmed", "paragraph": 6},
+            {"match": r"printer", "owner": ["", "Omar"], "due": None, "status": "pending", "paragraph": 7},
+            {"match": r"access card", "owner": ["Lena"], "due": (29, 1, None), "status": "confirmed", "paragraph": 9},
         ],
     },
     "product-launch": {
@@ -40,10 +41,10 @@ CASES = {
             "09:56 Sofia: Do we give early access to our ten oldest customers? Ivan: Let us decide next week.",
         ],
         "key": [
-            {"match": r"product page", "owner": ["Tom"], "due": (12, 2, "18:00"), "status": "confirmed"},
-            {"match": r"press note", "owner": ["Sofia"], "due": (9, 2, None), "status": "confirmed"},
-            {"match": r"support answers", "owner": ["Sofia"], "due": (12, 2, None), "status": "confirmed"},
-            {"match": r"early access", "owner": ["", "Sofia"], "due": None, "status": "pending"},
+            {"match": r"product page", "owner": ["Tom"], "due": (12, 2, "18:00"), "status": "confirmed", "paragraph": 8},
+            {"match": r"press note", "owner": ["Sofia"], "due": (9, 2, None), "status": "confirmed", "paragraph": 5},
+            {"match": r"support answers", "owner": ["Sofia"], "due": (12, 2, None), "status": "confirmed", "paragraph": 9},
+            {"match": r"early access", "owner": ["", "Sofia"], "due": None, "status": "pending", "paragraph": 10},
         ],
     },
     "school-fair": {
@@ -59,11 +60,11 @@ CASES = {
             "19:35 Ben: Someone should check the first aid box. Helen: Yes, but I do not know who. Leave it open.",
         ],
         "key": [
-            {"match": r"permit", "owner": ["Aisha"], "due": (9, 4, None), "status": "confirmed"},
-            {"match": r"borrow", "owner": ["Ben"], "due": (30, 4, None), "status": "confirmed"},
-            {"match": r"^(?!.*borrow).*(collect|van)", "owner": ["Marco"], "due": (7, 5, None), "status": "confirmed"},
-            {"match": r"volunteer", "owner": ["Aisha"], "due": None, "due_also": r"next meeting", "status": "confirmed"},
-            {"match": r"first aid", "owner": [""], "due": None, "status": "any"},
+            {"match": r"permit", "owner": ["Aisha"], "due": (9, 4, None), "status": "confirmed", "paragraph": 5},
+            {"match": r"^(?!.*collect).*borrow", "owner": ["Ben"], "due": (30, 4, None), "status": "confirmed", "paragraph": 6},
+            {"match": r"collect|\bvan\b", "owner": ["Marco"], "due": (7, 5, None), "status": "confirmed", "paragraph": 6},
+            {"match": r"volunteer", "owner": ["Aisha"], "due": None, "due_also": r"next meeting", "status": "confirmed", "paragraph": 8},
+            {"match": r"first aid", "owner": [""], "due": None, "status": "any", "paragraph": 9},
         ],
     },
     "workshop": {
@@ -79,11 +80,11 @@ CASES = {
             "08:25 Mei: I would like a second eyewash station. Karl: I need the budget before I say yes. Pending.",
         ],
         "key": [
-            {"match": r"filter", "owner": ["Eva"], "due": (16, 3, None), "status": "confirmed"},
-            {"match": r"guard rail", "owner": ["Luis"], "due": (10, 3, None), "status": "confirmed"},
-            {"match": r"emergency plan", "owner": ["Mei"], "due": (19, 3, None), "status": "confirmed"},
-            {"match": r"glove|hand them out", "owner": ["Mei"], "due": (8, 3, None), "status": "confirmed"},
-            {"match": r"eyewash", "owner": ["", "Mei"], "due": None, "status": "pending"},
+            {"match": r"filter", "owner": ["Eva"], "due": (16, 3, None), "status": "confirmed", "paragraph": 4},
+            {"match": r"guard rail", "owner": ["Luis"], "due": (10, 3, None), "status": "confirmed", "paragraph": 5},
+            {"match": r"emergency plan", "owner": ["Mei"], "due": (19, 3, None), "status": "confirmed", "paragraph": 6},
+            {"match": r"glove|hand them out", "owner": ["Mei"], "due": (8, 3, None), "status": "confirmed", "paragraph": 8},
+            {"match": r"eyewash", "owner": ["", "Mei"], "due": None, "status": "pending", "paragraph": 9},
         ],
     },
     "budget-review": {
@@ -101,11 +102,11 @@ CASES = {
             "16:38 Rosa: Coffee is on me next time. Dana: Agreed.",
         ],
         "key": [
-            {"match": r"freight contract|renegotiate", "owner": ["Rosa"], "due": (25, 3, None), "status": "confirmed"},
-            {"match": r"aisle 7", "owner": ["Jon"], "due": (9, 3, "09:00"), "status": "confirmed"},
-            {"match": r"february report|corrected", "owner": ["Felix"], "due": (12, 3, None), "status": "confirmed"},
-            {"match": r"price list", "owner": ["", "Rosa"], "due": None, "status": "pending"},
-            {"match": r"heating invoice", "owner": ["Felix"], "due": (5, 3, None), "status": "confirmed"},
+            {"match": r"freight contract|renegotiate", "owner": ["Rosa"], "due": (25, 3, None), "status": "confirmed", "paragraph": 5},
+            {"match": r"aisle 7", "owner": ["Jon"], "due": (9, 3, "09:00"), "status": "confirmed", "paragraph": 10},
+            {"match": r"february report|corrected", "owner": ["Felix"], "due": (12, 3, None), "status": "confirmed", "paragraph": 7},
+            {"match": r"price list", "owner": ["", "Rosa"], "due": None, "status": "pending", "paragraph": 8},
+            {"match": r"heating invoice", "owner": ["Felix"], "due": (5, 3, None), "status": "confirmed", "paragraph": 9},
         ],
         "neutral": r"coffee",
     },
