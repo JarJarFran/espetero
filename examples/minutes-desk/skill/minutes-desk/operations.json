@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "script": "scripts/minutes.py",
+  "operations": {
+    "action_list": {
+      "description": "Write the action list workbook from your rows. Every row is compared with the minutes; rows that cannot be confirmed are marked REVIEW with the reason.",
+      "function": "action_list",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "minutes": {"type": "string", "minLength": 1, "description": "The minutes, e.g. inputs/minutes.docx"},
+          "output": {"type": "string", "minLength": 1, "description": "Output .xlsx path.", "suffix": ".xlsx"},
+          "rows": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "action": {"type": "string", "minLength": 1, "description": "What will be done."},
+                "owner": {"type": "string", "minLength": 1, "description": "Name as in the minutes, or: not stated"},
+                "deadline": {"type": "string", "minLength": 1, "description": "Date and time as in the minutes, or: not stated"},
+                "status": {"type": "string", "enum": ["confirmed", "pending"]},
+                "quote": {"type": "string", "minLength": 1, "description": "The supporting sentence, copied word for word."},
+                "paragraph": {"type": "string", "pattern": "^body/[0-9]+$", "description": "Locator of the paragraph, e.g. body/7"}
+              },
+              "required": ["action", "owner", "deadline", "status", "quote", "paragraph"],
+              "additionalProperties": false
+            }
+          },
+          "replace": {"type": "boolean", "description": "Set to true only to replace a file from before the task."}
+        },
+        "required": ["minutes", "output", "rows"],
+        "additionalProperties": false
+      },
+      "args": [
+        {"parameter": "minutes", "read": "path"},
+        {"parameter": "rows", "read": "inline"},
+        {"parameter": "output"}
+      ],
+      "kwargs": {
+        "base": {"parameter": "output", "read": "cwd"},
+        "replace_existing": {"parameter": "replace", "default": false}
+      },
+      "reads": ["minutes"],
+      "writes": ["output"],
+      "dependencies": [],
+      "summary_fields": ["rows", "confirmed_by_check", "to_review", "not_cited"],
+      "tool": "op_minutes_desk_action_list"
+    }
+  }
+}
