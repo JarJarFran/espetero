@@ -123,6 +123,13 @@ bool cut_after_final_content(std::string& text, const std::string& content,
   return true;
 }
 
+std::string reasoning_closing(const std::string& tail, const std::string& close) {
+  const size_t at = close.empty() ? std::string::npos : tail.find(close);
+  if (at == std::string::npos) return "";
+  const size_t end = tail.find_first_not_of(" \t\r\n", at + close.size());
+  return tail.substr(0, end == std::string::npos ? tail.size() : end);
+}
+
 std::string effort_level(const std::string& src, const std::string& asked) {
   static const char* const ladder[] = {"low", "medium", "high", "xhigh", "max"};
   constexpr size_t n = std::size(ladder);

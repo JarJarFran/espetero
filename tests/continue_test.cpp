@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
   // Spark-X2.6 (the template of XHToken/Spark-X2.6-1.7B-GGUF): SparkACEHarness ends a runaway thought
   // with a final assistant message that holds only the thought (reasoning_content, empty content) and
   // thinking off. The cut goes right after the thought, inside <think>: the generation prompt's header
-  // without its closed thought, then the thought, left open for the model to continue.
+  // without its closed thought, then the thought; thinking off, the template's closing follows.
   {
     auto t = tmpl::Template::parse(read_file(dir + "/XHToken__Spark-X2.6-1.7B-GGUF.jinja"));
     json::Value special = json::Value::object();
@@ -155,10 +155,14 @@ int main(int argc, char** argv) {
     check(gen.size() > closed.size() && gen.compare(gen.size() - closed.size(), closed.size(), closed) == 0,
           "spark: the generation prompt without thinking closes the thought: got " + show(gen));
     std::string text = tmpl::apply_chat_template(*t, two, json::Value(), false, nothink, special);
+    const std::string whole = text;
     check(tmpl::cut_after_final_content(text, thought), "spark: thought found");
+    check(tmpl::reasoning_closing(whole.substr(text.size()), closed) == closed, "spark: the closing is </think> alone");
     const std::string want = gen.substr(0, gen.size() - closed.size()) + "<think>" + thought;
     check(text == want, "spark: got " + show(text) + "\n  want " + show(want));
   }
+  check(tmpl::reasoning_closing("\n</think>\n\n<|im_end|>\n", "</think>") == "\n</think>\n\n", "qwen: the closing with its newlines");
+  check(tmpl::reasoning_closing("<|im_end|>\n", "</think>").empty() && tmpl::reasoning_closing("x", "").empty(), "no closing");
   // Not found / empty: nothing changes.
   {
     std::string text = "<|im_start|>assistant\nHello<|im_end|>\n";

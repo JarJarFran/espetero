@@ -131,6 +131,11 @@ std::string apply_chat_template(const Template& tmpl, const json::Value& message
 bool cut_after_final_content(std::string& text, const std::string& content,
                              std::vector<std::pair<size_t, size_t>>* data = nullptr);
 
+// How the template closes a reasoning block: `tail` is what it wrote after the reasoning (what
+// cut_after_final_content removed). Its start up to `close` ("</think>") and the whitespace after it, which
+// comes before the answer: "</think>" for Spark and GLM, "\n</think>\n\n" for Qwen. "" without a `close`.
+std::string reasoning_closing(const std::string& tail, const std::string& close);
+
 // A request's reasoning effort (low, medium, high, xhigh, max; none and minimal turn thinking
 // off instead) as one of the levels the chat template takes, which are the quoted level names
 // its source holds: Qwen3.8-Flash-Next 'xhigh', 'medium', 'low'; Qwen4 'xhigh', 'high', 'low',
