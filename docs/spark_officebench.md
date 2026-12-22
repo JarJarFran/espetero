@@ -17,8 +17,8 @@ Independent runs of XHToken's
 | File | Source and revision | Size | Public |
 |:--|:--|--:|:--|
 | 1.7B Q4_K_M | [XHToken/Spark-X2.6-1.7B-GGUF](https://huggingface.co/XHToken/Spark-X2.6-1.7B-GGUF) `547ea7e` | 1.77 GB | yes |
-| 1.7B LaneQuant EQ6 | made from [XHToken/Spark-X2.6-1.7B](https://huggingface.co/XHToken/Spark-X2.6-1.7B) `6850268` | 1.47 GB | not yet |
-| 1.7B LaneQuant EQ-C4 | made from the same | 1.23 GB | no |
+| 1.7B LaneQuant EQ6 | [Franjarjar/Spark-X2.6-1.7B-EQ6](https://huggingface.co/Franjarjar/Spark-X2.6-1.7B-EQ6) `6214b0e`, made from [XHToken/Spark-X2.6-1.7B](https://huggingface.co/XHToken/Spark-X2.6-1.7B) `6850268` | 1.47 GB | yes |
+| 1.7B LaneQuant EQ-C4 | made from the same base | 1.23 GB | no |
 | 4B LaneQuant EQ-C4 | [Franjarjar/Spark-X2.6-4B-EQ-C4](https://huggingface.co/Franjarjar/Spark-X2.6-4B-EQ-C4) `9031598` | 2.91 GB | yes |
 
 - **Model server**: Espetero at commit `5c3bba7` (in `main` since 22 December 2026) on a Mac Studio, M4 Max, 128 GB,
@@ -122,8 +122,10 @@ espetero quantize --model XHToken/Spark-X2.6-1.7B --out OUT \
   --calib default.calib.safetensors:0.5,chinese_chat.calib.safetensors:0.5
 ```
 
-Its calibration text is half Espetero's default set and half Chinese chat; no OfficeBench text is in it. Distance from
-the BF16 model in fp32 (mean KLD, lower is closer):
+Its calibration text is half Espetero's default set and half Chinese conversations from
+[allenai/tulu-3-sft-mixture](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture); no OfficeBench text is in it.
+
+Distance from the BF16 model in fp32 (mean KLD, lower is closer):
 
 | 1.7B file | Wikitext and code | Chinese, 2K | Agent output, 4K |
 |:--|--:|--:|--:|

@@ -155,8 +155,9 @@ KLD mean against the BF16 model in fp32:
 | EQ6, mixed calibration | 6.87 | 0.0028 | 0.0032 | 0.0024 | 98.4 % |
 
 "Mixed calibration" is half the default calibration set and half Chinese chat
-text; the EQ6 file is `*g_proj=bf16;model.embedding=affine:8:64:f16;*=eql:6:16+gptq`.
-Neither is published.
+text; the EQ6 file is `*g_proj=bf16;model.embedding=affine:8:64:f16;*=eql:6:16+gptq`,
+published as [Franjarjar/Spark-X2.6-1.7B-EQ6](https://huggingface.co/Franjarjar/Spark-X2.6-1.7B-EQ6).
+The EQ-C4 is not published.
 
 ### Repeated runs
 
