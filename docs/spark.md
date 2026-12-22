@@ -80,8 +80,10 @@ needs from the server, and Espetero does:
 (`OfficeBench_core20_V1.1`, rubric `EDGE-TIERED-WEIGHTED-14-V1.1-20261215`) is
 XHToken's set of 20 Chinese office tasks (documents, spreadsheets, meeting notes,
 file clean-up, knowledge-base answers) for SparkACEHarness. Run on Espetero
-through the harness itself, on a Mac Studio (M4 Max, 128 GB), one task at a
-time, 256K context:
+through the harness itself, one task at a time, 256K context, with the model
+on a Mac Studio (M4 Max, 128 GB) and the harness and its office tools on a
+second Mac (M1 Max) that reached it through an SSH tunnel. Setup, results by
+task and failures on one page: [spark_officebench.md](spark_officebench.md).
 
 | Model | Natural Delivery | Office-Usable | Strict Pass | Mean score | Latency median / mean | Tokens in / out (mean) | Tool calls (mean) |
 |:--|--:|--:|--:|--:|--:|--:|--:|
