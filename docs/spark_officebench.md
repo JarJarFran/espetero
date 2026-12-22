@@ -9,7 +9,7 @@ Independent runs of XHToken's
   Q4_K_M (1.77 GB) gave 13 to 17, 15.25 on average over four runs. **These few runs do not show that one file is
   better than the other**: the gap is within what the Q4_K_M alone varies from run to run.
 - The 4B LaneQuant gave 19 of 20 in its one run.
-- **Strict Pass is much lower than XHToken's figure** (3.25 to 7 of 20, against their 14). The two are not
+- **Strict Pass is much lower than XHToken's figure** (2.5 to 7 of 20, against their 14). The two are not
   comparable: their scorer is not part of the release, and ours is an AI judge that applies every check to the letter.
 
 ## What ran
