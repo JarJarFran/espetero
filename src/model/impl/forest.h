@@ -3132,7 +3132,9 @@ inline void run_forest(Model& m, PassMeta& meta, const std::vector<TreeSpec>& sp
       } else if (g > 0)
         E.flush();
       const bool pf = !gqa && !vec && !qsa && hsplit == 1 &&
-                      (m.attn_pf == 2 ? (Gk == 4 || Gk == 6 || Gk == 8) : m.attn_pf == 1 && Gk == 8);
+                      (m.attn_pf == 2 ? (Gk == 4 || Gk == 6 || Gk == 8) : m.attn_pf == 1 && Gk == 8) &&
+                      // the M1 Max gives flash_attention_pf_g8 448 threads, fewer than its 512: the plain kernel there
+                      [m.kernel("flash_attention_pf_g" + std::to_string(Gk)) maxTotalThreadsPerThreadgroup] >= size_t(64 * Gk);
       const std::string kname = (gqa ? "attn_decode_gqa_g" : vec ? "attn_decode_vec_g" : qsa ? "flash_attention_qsa_g"
                                  : pf ? "flash_attention_pf_g" : "flash_attention_g") +
                                 std::to_string(Gk) + (hsplit > 1 ? "s" + std::to_string(hsplit) : "");
